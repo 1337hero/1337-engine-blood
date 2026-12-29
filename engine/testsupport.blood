@@ -1,0 +1,83 @@
+namespace engine.testsupport
+
+// Fixture resolution for tests that open real model checkpoints or oracle dumps.
+//
+// No test hardcodes an absolute machine path. Every fixture resolves from an environment
+// variable: `fixture_dir` returns `.None` when the variable is unset, so CPU tests can skip
+// cleanly on a bare checkout, and `require_fixture` is the counterpart for tests that cannot
+// skip, whose failure message names the variable and the directory it wants.
+//
+// | Variable | Fixture |
+// |---|---|
+// | `QWEN4_MODEL_DIR` | Qwen4-35B-A3B-FITQ directory |
+// | `DFLASH_DIR` | Qwen4 DFlash2 drafter directory |
+// | `QWEN38_MODEL_DIR` | Qwen3.8-27B-FITQ directory |
+// | `QWEN38_HF_DIR` | HF Signal-3.8-27B directory (tokenizer and chat tests) |
+// | `FITQ_VECTORS_DIR` | FITQ conformance vectors directory |
+// | `QSA_ORACLE_DIR` | oracle dump directory (default `<temp>/qsa_oracle`) |
+// | `QWEN38_TOK_GOLDEN` | Qwen3.8 tokenizer/chat golden file (default `<temp>/qwen38_tok_golden.json`) |
+// | `QWEN4_TOK_GOLDEN` | Qwen4 tokenizer/chat golden file (default `<temp>/qwen4_tok_golden.json`) |
+
+pub fn fixture_dir(var: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(var) {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) }
+        .None => .None
+    }
+}
+
+pub enum MissingFixture {
+    Unset {
+        var: str
+        what: str
+    }
+}
+
+pub fn MissingFixture.format(f: MissingFixture) -> str {
+    match f {
+        .Unset { var, what } => {
+            let dollar = "$"
+            "${what} is not configured. Set ${dollar}${var} to ${what} and rerun"
+        }
+    }
+}
+
+// The Rust original panics; Blood fails with the same message so the test names the variable.
+pub fn require_fixture(var: str, what: str) -> str needs { std.sys.Env } fails { MissingFixture } {
+    match fixture_dir(var) {
+        .Some(path) => path
+        .None => fail MissingFixture.Unset { var: var.clone(), what: what.clone() }
+    }
+}
+
+// The Rust original is `std::env::temp_dir().join(name)`.
+pub fn temp_path(name: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    std.path.join(base, name)
+}
+
+// Oracle dump directory produced by `1337-engine qsa-oracle <model-dir> full <n>`:
+// `$QSA_ORACLE_DIR`, or `<temp>/qsa_oracle` when unset.
+pub fn qsa_oracle_dir() -> str needs { std.sys.Env } {
+    match fixture_dir("QSA_ORACLE_DIR") {
+        .Some(dir) => dir
+        .None => temp_path("qsa_oracle")
+    }
+}
+
+// Golden tokenizer/chat file for the Qwen3.8 tests: `$QWEN38_TOK_GOLDEN`, or
+// `<temp>/qwen38_tok_golden.json` when unset.
+pub fn qwen38_tok_golden_path() -> str needs { std.sys.Env } {
+    match fixture_dir("QWEN38_TOK_GOLDEN") {
+        .Some(path) => path
+        .None => temp_path("qwen38_tok_golden.json")
+    }
+}
+
+// Golden tokenizer/chat file for the Qwen4 tests: `$QWEN4_TOK_GOLDEN`, or
+// `<temp>/qwen4_tok_golden.json` when unset.
+pub fn qwen4_tok_golden_path() -> str needs { std.sys.Env } {
+    match fixture_dir("QWEN4_TOK_GOLDEN") {
+        .Some(path) => path
+        .None => temp_path("qwen4_tok_golden.json")
+    }
+}

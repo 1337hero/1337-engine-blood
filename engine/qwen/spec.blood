@@ -1,0 +1,917 @@
+namespace engine.qwen.spec
+
+// Port of `src/qwen/spec.rs` plus the `ServeBackend` impl of `src/qwen/engine.rs`: DFlash2
+// draft, verify block, commit and rollback, and the engine layer the scheduler drives.
+//
+// Adaptations:
+//
+// 1. Row runs. Rust's `run_verify(&[(usize, &[u32])])` becomes `run_verify(groups: [(u64,
+//    Vec<u32>)])` because Blood slices cannot carry per-group borrowed token slices; each
+//    group owns its token list.
+// 2. `draft_tokens_slots` takes `pos: [(u64, u32)]` (the same owned-pair shape as
+//    `DFlash2Drafter.upload_draft_inputs`).
+// 3. Errors are `engine.qwen.engine.EngineError`; the `ServeBackend` layer converts them to
+//    `engine.sched.SchedError.Device(message)` as `src/sched.rs` does.
+// 4. `step` consumes its `Vec<StepGroup>` (owned, per the Blood `ServeBackend` service).
+// 5. `EngineLayer` owns the `QwenEngine` inside a `std.sync.Mutex` (a Blood layer cannot
+//    capture a `mut` borrow) and closes it with a `defer` through `close_engine_mutex`.
+
+/// Draft `n` tokens for each `(slot, anchor)` entry, aligned with the input order.
+pub fn draft_tokens_slots(
+    mut e: engine.qwen.engine.QwenEngine,
+    pos: [(u64, u32)],
+    n: u64,
+) -> Vec<Vec<u32>>
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+    let empty_out: Vec<Vec<u32>> = Vec.with_capacity(pos.len())
+    if e.drafter.is_none() {
+        let ei: u64 = 0
+        while ei < pos.len() {
+            empty_out.push(Vec.new<u32>())
+            ei += 1
+        }
+        return empty_out
+    }
+    engine.qwen.engine.flush_pending_taps(mut e)
+    let n_eff = std.num.min(n, engine.qwen.dflash.DF2_DRAFT_K)
+    if n_eff == 0 {
+        let zi: u64 = 0
+        while zi < pos.len() {
+            empty_out.push(Vec.new<u32>())
+            zi += 1
+        }
+        return empty_out
+    }
+    let n_slots = e.n_slots
+    let n_drafts = n_slots * engine.qwen.dflash.DF2_DRAFT_K
+    let pos_rows: Vec<(u64, (u64, u32))> = Vec.with_capacity(pos.len())
+    for item in pos {
+        let (slot, anchor) = item
+        pos_rows.push((slot, (e.slot_pos[slot], anchor)))
+    }
+    match std.mem.take(mut e.drafter) {
+        .Some(dr) => {
+            engine.qwen.dflash.DFlash2Drafter.upload_draft_inputs(
+                mut dr,
+                pos_rows.view_of()
+            )
+            e.drafter = .Some(dr)
+        }
+        .None => {}
+    }
+
+    if e.draft_graphs.is_empty() {
+        engine.qwen.engine.sync_all(e)
+        let graphs: Vec<engine.hip.CapturedGraph> = Vec.with_capacity(e.ranks.len())
+        let ri: u64 = 0
+        while ri < e.ranks.len() {
+            let r: view engine.qwen.engine.RankState = e.ranks[ri]
+            engine.hip.set_device(r.dev)
+            match e.drafter {
+                .Some(dr) => {
+                    let g = engine.hip.CapturedGraph.capture(r.s, {
+                        _s => {
+                            engine.qwen.dflash.DFlash2Drafter.launch_rank_hidden(
+                                dr,
+                                ri,
+                                std.ffi.Ptr.as_const(r.w.embed_u8.ptr()),
+                                std.ffi.Ptr.as_const(r.w.embed_scale.ptr()),
+                                r.err.ptr(),
+                                n_slots
+                            )
+                            engine.qwen.engine.run_proj(
+                                r,
+                                r.w.lm_head,
+                                engine.qwen.dflash.DFlash2Drafter.h_draft_ptr(dr, ri),
+                                r.logits.ptr(),
+                                n_drafts,
+                                true
+                            )
+                            engine.hip.abi.KernelsAbi.fk_df2_top16(
+                                r.s,
+                                engine.qwen.engine.oc(r.logits.ptr()),
+                                n_drafts.to_i32(),
+                                r.w.vocab_n.to_i32(),
+                                r.w.vocab0.to_i32(),
+                                engine.qwen.engine.om(r.top16_part_i.ptr()),
+                                engine.qwen.engine.om(r.top16_part_v.ptr()),
+                                engine.qwen.engine.om(r.top16_cand.ptr()),
+                                engine.qwen.engine.om(r.top16_unary.ptr())
+                            )
+                            engine.qwen.dflash.DFlash2Drafter.launch_rank_top16_and_select(
+                                dr,
+                                ri,
+                                std.ffi.Ptr.as_const(r.top16_cand.ptr()),
+                                std.ffi.Ptr.as_const(r.top16_unary.ptr()),
+                                r.err.ptr(),
+                                n_slots
+                            )
+                        }
+                    })
+                    graphs.push(g)
+                }
+                .None => assert false
+            }
+            ri += 1
+        }
+        let _ = std.mem.replace(mut e.draft_graphs, move graphs)
+    }
+    let li: u64 = 0
+    while li < e.ranks.len() {
+        let r: view engine.qwen.engine.RankState = e.ranks[li]
+        engine.hip.set_device(r.dev)
+        e.draft_graphs[li].launch(r.s)
+        li += 1
+    }
+
+    let n_slots_out: u64 = match e.drafter {
+        .Some(d) => d.n_slots
+        .None => 0
+    }
+    let out_i32: Vec<i32> = Vec.filled(
+        n_slots_out * engine.qwen.dflash.DF2_DRAFT_K,
+        0
+    )
+    engine.hip.set_device(e.ranks[0].dev)
+    match e.drafter {
+        .Some(d) => engine.qwen.dflash.DFlash2Drafter.download_draft_ids(
+            d,
+            0,
+            mut out_i32,
+            e.ranks[0].s
+        )
+        .None => {}
+    }
+    engine.hip.sync(e.ranks[0].s)
+    let ri2: u64 = 1
+    while ri2 < e.ranks.len() {
+        engine.hip.set_device(e.ranks[ri2].dev)
+        engine.hip.sync(e.ranks[ri2].s)
+        ri2 += 1
+    }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(pos.len())
+    for item in pos {
+        let (slot, _anchor) = item
+        let base = slot * engine.qwen.dflash.DF2_DRAFT_K
+        let ids: Vec<u32> = Vec.with_capacity(n_eff)
+        let j: u64 = 0
+        while j < n_eff {
+            ids.push(out_i32[base + j].to_u32())
+            j += 1
+        }
+        out.push(ids)
+    }
+    out
+}
+
+pub fn draft_tokens(
+    mut e: engine.qwen.engine.QwenEngine,
+    anchor: u32,
+    n: u64,
+) -> Vec<u32>
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+    let p: Vec<(u64, u32)> = [(0, anchor)]
+    let all = draft_tokens_slots(mut e, p.view_of(), n)
+    match all.try_pop() {
+        .Some(v) => v
+        .None => Vec.new()
+    }
+}
+
+/// Does NOT advance `slot_pos` or commit PLE/GDN states; call `commit_verify` afterwards.
+pub fn verify_block(
+    mut e: engine.qwen.engine.QwenEngine,
+    tokens: [u32],
+) -> Vec<u32>
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError } {
+    verify_block_with_sample(mut e, tokens, engine.sched.SampleTopK.None)?
+}
+
+pub fn verify_block_with_sample(
+    mut e: engine.qwen.engine.QwenEngine,
+    tokens: [u32],
+    sample_k: engine.sched.SampleTopK,
+) -> Vec<u32>
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError } {
+    if tokens.is_empty() || tokens.len() > engine.qwen.engine.VERIFY_MAX_BATCH {
+        fail engine.qwen.engine.EngineError.Message {
+            message: "verify block len ${tokens.len()} out of 1..=${engine.qwen.engine.VERIFY_MAX_BATCH}"
+        }
+    }
+    let g: Vec<(u64, Vec<u32>)> = [(0, tokens.to_vec())]
+    run_verify(mut e, g.view_of(), sample_k)?
+}
+
+/// Run one verify forward over per-slot row runs. Each slot's rows must be its consecutive
+/// tokens; the returned argmax rows follow the concatenated group order.
+pub fn run_verify(
+    mut e: engine.qwen.engine.QwenEngine,
+    groups: [(u64, Vec<u32>)],
+    sample_k: engine.sched.SampleTopK,
+) -> Vec<u32>
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError } {
+    let rows: Vec<engine.qwen.engine.Row> = Vec.new()
+    let metas: Vec<engine.qwen.engine.VerifySlot> = Vec.with_capacity(groups.len())
+    let gi: u64 = 0
+    while gi < groups.len() {
+        let slot = groups[gi].0
+        let tokens = groups[gi].1
+        if slot >= e.n_slots {
+            fail engine.qwen.engine.EngineError.Message {
+                message: "verify slot $slot out of range (${e.n_slots} slots)"
+            }
+        }
+        if tokens.len() == 0 || tokens.len() > engine.qwen.engine.VERIFY_MAX_BATCH {
+            fail engine.qwen.engine.EngineError.Message {
+                message: "verify block len ${tokens.len()} out of 1..=${engine.qwen.engine.VERIFY_MAX_BATCH}"
+            }
+        }
+        let mi: u64 = 0
+        while mi < metas.len() {
+            if metas[mi].slot == slot {
+                fail engine.qwen.engine.EngineError.Message {
+                    message: "verify groups repeat slot $slot"
+                }
+            }
+            mi += 1
+        }
+        let pos0 = e.slot_pos[slot]
+        metas.push(engine.qwen.engine.VerifySlot {
+            slot
+            pos0
+            row_base: rows.len()
+            tokens: tokens.clone()
+        })
+        let ti: u64 = 0
+        while ti < tokens.len() {
+            rows.push(engine.qwen.engine.Row {
+                token: tokens[ti]
+                slot
+                pos: pos0 + ti
+            })
+            ti += 1
+        }
+        gi += 1
+    }
+    if rows.len() > engine.qwen.engine.MAX_VERIFY_ROWS {
+        fail engine.qwen.engine.EngineError.Message {
+            message: "verify forward rows ${rows.len()} exceed ${engine.qwen.engine.MAX_VERIFY_ROWS}"
+        }
+    }
+    let _ = std.mem.replace(mut e.last_verify, move metas)
+    let capture_taps = e.drafter.is_some()
+    let no_dumps = engine.qwen.engine.Dumps.disabled()
+    let res = engine.qwen.forward.forward_rows(
+        mut e,
+        rows.view_of(),
+        engine.qwen.forward.HeadMode.AllRows {
+            want_logits: false
+            sample_k
+        },
+        engine.qwen.forward.ForwardControl {
+            commit: false
+            capture_taps
+        },
+        mut no_dumps
+    )?
+    res.0
+}
+
+/// Commit the first `n_accept` tokens of `slot`'s rows from the last verify forward.
+pub fn accept_verify(
+    mut e: engine.qwen.engine.QwenEngine,
+    slot: u64,
+    n_accept: u64,
+) needs {
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe
+} {
+    let pos0: u64 = 0
+    let row_base: u64 = 0
+    let tokens: Vec<u32> = Vec.new()
+    let found = false
+    let i: u64 = 0
+    while i < e.last_verify.len() {
+        if e.last_verify[i].slot == slot {
+            pos0 = e.last_verify[i].pos0
+            row_base = e.last_verify[i].row_base
+            tokens = e.last_verify[i].tokens.clone()
+            found = true
+        }
+        i += 1
+    }
+    assert found
+    commit_slot(mut e, slot, n_accept, tokens.view_of(), pos0, row_base)
+}
+
+/// Commit the first `n_accept` (`1..=tokens.len()`) tokens of the last `verify_block` call.
+pub fn commit_verify(
+    mut e: engine.qwen.engine.QwenEngine,
+    tokens: [u32],
+    n_accept: u64,
+) needs {
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe
+} {
+    let lim = std.num.min(tokens.len(), engine.qwen.engine.VERIFY_MAX_BATCH)
+    assert n_accept >= 1 && n_accept <= lim
+    let pos0: u64 = e.slot_pos[0]
+    let row_base: u64 = 0
+    let i: u64 = 0
+    while i < e.last_verify.len() {
+        if e.last_verify[i].slot == 0 && e.last_verify[i].tokens.len() >= n_accept {
+            pos0 = e.last_verify[i].pos0
+            row_base = e.last_verify[i].row_base
+            break
+        }
+        i += 1
+    }
+    commit_slot(mut e, 0, n_accept, tokens, pos0, row_base)
+}
+
+priv fn commit_slot(
+    mut e: engine.qwen.engine.QwenEngine,
+    slot: u64,
+    n_accept: u64,
+    tokens: [u32],
+    pos0: u64,
+    row_base: u64,
+) needs {
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe
+} {
+    assert slot < e.n_slots
+    assert n_accept >= 1 && n_accept <= tokens.len()
+    match std.mem.take(mut e.ple_hasher) {
+        .Some(hashers) => {
+            let _ = hashers[slot].hash_tokens(tokens[0..n_accept], true)
+            e.ple_hasher = .Some(hashers)
+        }
+        .None => {}
+    }
+    let has_ple = e.geom.ple.is_some()
+    let hc_dim: i32 = if has_ple { e.geom.hc_dim().to_i32() } else { 0 }
+    let conv_ring = (e.geom.gdn_conv_k - 1).to_i32()
+    let pos0_i32 = pos0.to_i32()
+    let n_acc_i32 = n_accept.to_i32()
+    let row_base_i32 = row_base.to_i32()
+    let slot_i32 = slot.to_i32()
+
+    if e.commit_graphs.is_empty() {
+        let si: u64 = 0
+        while si < e.n_slots {
+            e.commit_graphs.push(Vec.new())
+            si += 1
+        }
+    }
+    if e.commit_graphs[slot].is_empty() {
+        engine.qwen.engine.sync_all(e)
+        let graphs: Vec<engine.hip.CapturedGraph> = Vec.with_capacity(e.ranks.len())
+        let ns = e.n_slots
+        let ri: u64 = 0
+        while ri < e.ranks.len() {
+            let r: view engine.qwen.engine.RankState = e.ranks[ri]
+            engine.hip.set_device(r.dev)
+            let ple_ptr: Option<std.ffi.MutPtr<f32>> = if has_ple {
+                engine.qwen.engine.om(r.ple_conv_state.ptr())
+            } else {
+                Option.None
+            }
+            let verify_ple_ptr: Option<std.ffi.Ptr<f32>> = if has_ple {
+                engine.qwen.engine.oc(r.verify_ple_gvn.ptr())
+            } else {
+                Option.None
+            }
+            let idx_ptr: Option<std.ffi.MutPtr<f32>> =
+                if r.n_qsa_layers > 0 && r.idx_tail_elems > 0 {
+                    engine.qwen.engine.om(r.idx_k_tail.ptr())
+                } else {
+                    Option.None
+                }
+            let verify_idx_ptr: Option<std.ffi.Ptr<f32>> =
+                if r.n_qsa_layers > 0 && r.idx_tail_elems > 0 {
+                    engine.qwen.engine.oc(r.verify_idx_tail_steps.ptr())
+                } else {
+                    Option.None
+                }
+            let meta_ptr = engine.hip.DevBuf.ptr(r.commit_meta_buf).add(slot * 4)
+            let g = engine.hip.CapturedGraph.capture(r.s, {
+                s2 => {
+                    engine.hip.abi.KernelsAbi.fk_commit_verify(
+                        s2,
+                        engine.qwen.engine.om(r.gdn_states.ptr()),
+                        engine.qwen.engine.om(r.gdn_conv_states.ptr()),
+                        engine.qwen.engine.oc(r.verify_gdn_conv_in.ptr()),
+                        engine.qwen.engine.oc(r.verify_gdn_k.ptr()),
+                        engine.qwen.engine.oc(r.verify_gdn_v.ptr()),
+                        engine.qwen.engine.oc(r.verify_gdn_db.ptr()),
+                        ple_ptr,
+                        verify_ple_ptr,
+                        idx_ptr,
+                        verify_idx_ptr,
+                        engine.qwen.engine.oc(meta_ptr),
+                        r.n_gdn_layers.to_i32(),
+                        r.gdn_hk_local.to_i32(),
+                        r.gdn_hv_local.to_i32(),
+                        r.gdn_conv_dim.to_i32(),
+                        conv_ring,
+                        hc_dim,
+                        r.n_qsa_layers.to_i32(),
+                        r.idx_tail_elems.to_i32(),
+                        engine.qwen.engine.MAX_VERIFY_ROWS.to_i32(),
+                        ns.to_i32()
+                    )
+                }
+            })
+            graphs.push(g)
+            ri += 1
+        }
+        let _ = std.mem.replace(mut e.commit_graphs[slot], move graphs)
+    }
+
+    let ri2: u64 = 0
+    while ri2 < e.ranks.len() {
+        let dev2 = e.ranks[ri2].dev
+        let s2 = e.ranks[ri2].s
+        engine.hip.set_device(dev2)
+        let base = slot * 4
+        e.ranks[ri2].host_commit_meta[base] = pos0_i32
+        e.ranks[ri2].host_commit_meta[base + 1] = n_acc_i32
+        e.ranks[ri2].host_commit_meta[base + 2] = row_base_i32
+        e.ranks[ri2].host_commit_meta[base + 3] = slot_i32
+        engine.hip.DevBuf.upload_at(
+            e.ranks[ri2].commit_meta_buf,
+            base,
+            e.ranks[ri2].host_commit_meta[base..base + 4],
+            s2
+        )
+        e.commit_graphs[slot][ri2].launch(s2)
+        ri2 += 1
+    }
+    match std.mem.take(mut e.drafter) {
+        .Some(dr) => {
+            let hidden = e.geom.hidden
+            let ri3: u64 = 0
+            while ri3 < e.ranks.len() {
+                let r: view engine.qwen.engine.RankState = e.ranks[ri3]
+                let taps = engine.hip.DevBuf.ptr(r.tap_buf).add(row_base * hidden)
+                engine.qwen.dflash.DFlash2Drafter.store_context_rank(
+                    mut dr,
+                    ri3,
+                    std.ffi.Ptr.as_const(taps),
+                    engine.qwen.engine.MAX_BATCH,
+                    n_accept,
+                    pos0,
+                    slot,
+                    false
+                )
+                ri3 += 1
+            }
+            e.drafter = .Some(dr)
+        }
+        .None => {}
+    }
+    e.slot_pos[slot] += n_accept
+}
+
+/// The concatenated logits of one scored row across every rank's vocab shard.
+pub fn row_logits(
+    e: view engine.qwen.engine.QwenEngine,
+    row: u64,
+) -> Vec<f32> needs { engine.hip.HipRt, std.Unsafe } {
+    assert row < e.last_scored_rows
+    let vocab = e.geom.vocab
+    let full: Vec<f32> = Vec.filled(vocab, 0.0)
+    let ri: u64 = 0
+    while ri < e.ranks.len() {
+        let r: view engine.qwen.engine.RankState = e.ranks[ri]
+        engine.hip.set_device(r.dev)
+        let v0 = r.w.vocab0
+        let vn = r.w.vocab_n
+        engine.hip.download_ptr(
+            mut full.slice_mut(v0, v0 + vn),
+            std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(r.logits).add(row * vn)),
+            r.s
+        )
+        engine.hip.sync(r.s)
+        ri += 1
+    }
+    full
+}
+
+/// Run one DFlash2 speculative decode step starting from `anchor`.
+/// Returns `(accepted_tokens, next_anchor)` where `accepted_tokens.len()` is `1..=8`.
+pub fn spec_step(
+    mut e: engine.qwen.engine.QwenEngine,
+    anchor: u32,
+) -> (Vec<u32>, u32)
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError } {
+    if !engine.qwen.engine.QwenEngine.has_drafter(e) {
+        fail engine.qwen.engine.EngineError.Message { message: "no drafter loaded" }
+    }
+    let drafts = draft_tokens(
+        mut e,
+        anchor,
+        engine.qwen.dflash.DF2_DRAFT_K
+    )
+    let block: Vec<u32> = Vec.with_capacity(engine.qwen.dflash.DF2_BLOCK)
+    block.push(anchor)
+    for t in drafts {
+        block.push(t)
+    }
+    let target_out = verify_block(mut e, block.view_of())?
+    let k: u64 = 0
+    while k < engine.qwen.dflash.DF2_DRAFT_K && drafts[k] == target_out[k] {
+        k += 1
+    }
+    let n_accept = k + 1
+    let next_anchor = target_out[k]
+    commit_verify(mut e, block.view_of(), n_accept)
+    let emitted: Vec<u32> = Vec.with_capacity(n_accept)
+    let j: u64 = 0
+    while j < k {
+        emitted.push(drafts[j])
+        j += 1
+    }
+    emitted.push(next_anchor)
+    (emitted, next_anchor)
+}
+
+// ---------------------------------------------------------------------------
+// `ServeBackend` over a loaded `QwenEngine`.
+// ---------------------------------------------------------------------------
+
+pub fn stepmode_debug(mode: engine.sched.StepMode) -> str {
+    match mode {
+        .PrefillOnly => "PrefillOnly"
+        .PrefillLast(k) => "PrefillLast(${sample_topk_debug(k)})"
+        .VerifyAll(k) => "VerifyAll(${sample_topk_debug(k)})"
+        .DecodeOne(k) => "DecodeOne(${sample_topk_debug(k)})"
+    }
+}
+
+pub fn sample_topk_debug(k: engine.sched.SampleTopK) -> str {
+    match k {
+        .None => "None"
+        .Top32 => "Top32"
+        .Top256 => "Top256"
+    }
+}
+
+/// Load the engine and, when a drafter path is given, attach the DFlash2 drafter; used by the
+/// serve host to build the value handed to `EngineLayer`.
+pub fn load_layer_engine(
+    dir: str,
+    max_ctx: u64,
+    tp: u64,
+    ple: engine.qwen.geom.PlePlacement,
+    n_slots: u64,
+    drafter_path: Option<str>,
+) -> engine.qwen.engine.QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { engine.qwen.engine.EngineError } {
+    let engine0 = engine.qwen.engine.QwenEngine.load_with_slots(
+        dir,
+        max_ctx,
+        tp,
+        ple,
+        n_slots
+    )?
+    match drafter_path {
+        .Some(dp) => engine.qwen.engine.QwenEngine.load_drafter(mut engine0, dp)?
+        .None => {}
+    }
+    engine0
+}
+
+/// Pure step-shape validation shared by the `ServeBackend` layer: the Rust batched-mode guard
+/// (`DecodeOne`/`VerifyAll` only), the verify row cap, and the `DecodeOne` single-token rule.
+pub fn validate_step_groups(
+    groups: [engine.sched.StepGroup],
+) -> () fails { engine.sched.SchedError } {
+    if groups.is_empty() {
+        return
+    }
+    let mode = groups[0].mode
+    if groups.len() > 1 && !(mode is .DecodeOne(_) || mode is .VerifyAll(_)) {
+        fail engine.sched.SchedError.Device(
+            "batched step supports DecodeOne and VerifyAll only, got ${stepmode_debug(mode)}"
+        )
+    }
+    match mode {
+        .VerifyAll(_) => {
+            let total: u64 = 0
+            for g in groups {
+                total += g.tokens.len()
+            }
+            if total > engine.qwen.engine.MAX_VERIFY_ROWS {
+                fail engine.sched.SchedError.Device(
+                    "verify step has $total rows across ${groups.len()} slots (max ${engine.qwen.engine.MAX_VERIFY_ROWS})"
+                )
+            }
+        }
+        .DecodeOne(_) => {
+            let single = groups.len() == 1 && groups[0].tokens.len() == 1
+            if !single {
+                for g in groups {
+                    if g.tokens.len() != 1 {
+                        fail engine.sched.SchedError.Device(
+                            "DecodeOne row for slot ${g.slot} has ${g.tokens.len()} tokens (expected 1)"
+                        )
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn close_engine_mutex(
+    move m: std.sync.Mutex<engine.qwen.engine.QwenEngine>,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    let e = std.sync.Mutex.into_inner(move m)
+    engine.qwen.engine.QwenEngine.close(move e)
+}
+
+/// The `ServeBackend` layer the scheduler drives: owns one `QwenEngine` (multi-slot), wrapped
+/// in a `Mutex` because a Blood layer op cannot capture a `mut` borrow.
+pub layer EngineLayer(
+    move engine0: engine.qwen.engine.QwenEngine,
+) : engine.sched.ServeBackend
+    needs {
+        std.sys.Env,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+    let st: std.sync.Mutex<engine.qwen.engine.QwenEngine> =
+        std.sync.Mutex.new(move engine0)
+    defer close_engine_mutex(move st)
+
+    fn reset(slot: u64) {
+        st.with { mut e => engine.qwen.engine.QwenEngine.reset_slot_state(mut e, slot) }
+    }
+
+    fn prefill_len(len: u64) {
+        st.with { mut e => {
+            e.prompt_len = .Some(len)
+        } }
+    }
+
+    fn accept(slot: u64, n: u64) {
+        st.with { mut e => accept_verify(mut e, slot, n) }
+    }
+
+    fn snapshot_bytes() -> u64 {
+        st.with { mut e => e.snap.bytes_per_snapshot }
+    }
+
+    fn snapshot_budget() -> u64 {
+        st.with { mut e => e.snap.budget_bytes }
+    }
+
+    fn pinned_tokens() -> u64 {
+        st.with { mut e => engine.qwen.engine.QwenEngine.pinned_kv_tokens(e) }
+    }
+
+    fn snapshot_free_tokens(id: u64) -> u64 {
+        st.with { mut e => engine.qwen.engine.QwenEngine.snapshot_free_tokens(e, id) }
+    }
+
+    fn snapshot_shares(id: u64) -> bool {
+        st.with { mut e => engine.qwen.engine.QwenEngine.snapshot_shares(e, id) }
+    }
+
+    fn snapshot(slot: u64, pos: u64) -> Option<u64> {
+        st.with { mut e => engine.qwen.engine.QwenEngine.snapshot_slot(mut e, slot, pos) }
+    }
+
+    fn restore(slot: u64, id: u64) -> bool {
+        st.with { mut e => engine.qwen.engine.QwenEngine.restore_snapshot(mut e, slot, id) }
+    }
+
+    fn drop_snapshot(id: u64) {
+        st.with { mut e => engine.qwen.engine.QwenEngine.release_snapshot(mut e, id) }
+    }
+
+    fn logits(row: u64) -> Vec<f32> {
+        st.with { e => row_logits(e, row) }
+    }
+
+    fn sample_row(
+        row: u64,
+        params: engine.sampler.SampleParams,
+        mut rng: engine.sampler.Rng,
+    ) -> Option<u32> {
+        st.with {
+            e => engine.qwen.engine.QwenEngine.sample_row_gpu(e, row, params, mut rng)
+        }
+    }
+
+    fn draft(
+        lasts: [engine.sched.DraftReq],
+        n: u64,
+    ) -> Vec<Vec<u32>> fails { engine.sched.SchedError } {
+        let pos: Vec<(u64, u32)> = Vec.with_capacity(lasts.len())
+        for req in lasts {
+            pos.push((req.slot, req.last))
+        }
+        st.with { mut e => draft_tokens_slots(mut e, pos.view_of(), n) }
+    }
+
+    fn step(
+        move groups: Vec<engine.sched.StepGroup>,
+    ) -> Vec<engine.sched.RowOut> fails { engine.sched.SchedError } {
+        if groups.is_empty() {
+            return Vec.new()
+        }
+        validate_step_groups(groups.view_of())?
+        let mode = groups[0].mode
+        match mode {
+            .PrefillOnly => {
+                assert groups.len() == 1
+                let slot = groups[0].slot
+                assert slot < st.with { mut e => e.n_slots }
+                st.with {
+                    mut e => {
+                        let tokens = groups[0].tokens.view_of()
+                        match try engine.qwen.engine.QwenEngine.prefill_chunks(
+                            mut e,
+                            slot,
+                            tokens,
+                            false,
+                            engine.sched.SampleTopK.None
+                        ) {
+                            .Ok(_) => {}
+                            .Err(err) => fail engine.sched.SchedError.Device(err.format())
+                        }
+                    }
+                }
+                Vec.new()
+            }
+            .PrefillLast(sample_k) => {
+                assert groups.len() == 1
+                let slot = groups[0].slot
+                assert slot < st.with { mut e => e.n_slots }
+                let tokens = groups[0].tokens.view_of()
+                st.with {
+                    mut e => {
+                        match try engine.qwen.engine.QwenEngine.prefill_chunks(
+                            mut e,
+                            slot,
+                            tokens,
+                            true,
+                            sample_k
+                        ) {
+                            .Ok(am) => {
+                                let out: Vec<engine.sched.RowOut> = Vec.with_capacity(am.len())
+                                for token in am {
+                                    out.push(engine.sched.RowOut { token })
+                                }
+                                out
+                            }
+                            .Err(err) => fail engine.sched.SchedError.Device(err.format())
+                        }
+                    }
+                }
+            }
+            .VerifyAll(sample_k) => {
+                let verifies: Vec<(u64, Vec<u32>)> = Vec.with_capacity(groups.len())
+                let gi: u64 = 0
+                while gi < groups.len() {
+                    let slot = groups[gi].slot
+                    assert slot < st.with { mut e => e.n_slots }
+                    verifies.push((slot, groups[gi].tokens.clone()))
+                    gi += 1
+                }
+                st.with {
+                    mut e => {
+                        match try run_verify(mut e, verifies.view_of(), sample_k) {
+                            .Ok(am) => {
+                                let out: Vec<engine.sched.RowOut> = Vec.with_capacity(am.len())
+                                for token in am {
+                                    out.push(engine.sched.RowOut { token })
+                                }
+                                out
+                            }
+                            .Err(err) => fail engine.sched.SchedError.Device(err.format())
+                        }
+                    }
+                }
+            }
+            .DecodeOne(sample_k) => {
+                let single = groups.len() == 1 && groups[0].tokens.len() == 1
+                if single {
+                    let slot = groups[0].slot
+                    assert slot < st.with { mut e => e.n_slots }
+                    let tok0 = groups[0].tokens[0]
+                    let token = st.with {
+                        mut e => {
+                            if slot == 0 {
+                                match try engine.qwen.engine.QwenEngine.decode_one(
+                                    mut e,
+                                    tok0,
+                                    sample_k
+                                ) {
+                                    .Ok(v) => v
+                                    .Err(err) => fail engine.sched.SchedError.Device(err.format())
+                                }
+                            } else {
+                                let rows: Vec<engine.qwen.engine.Row> = [engine.qwen.engine.Row {
+                                    token: tok0
+                                    slot
+                                    pos: e.slot_pos[slot]
+                                }]
+                                match try engine.qwen.engine.QwenEngine.decode_rows(
+                                    mut e,
+                                    rows.view_of(),
+                                    sample_k
+                                ) {
+                                    .Ok(am) => am[0]
+                                    .Err(err) => fail engine.sched.SchedError.Device(err.format())
+                                }
+                            }
+                        }
+                    }
+                    let out: Vec<engine.sched.RowOut> = [engine.sched.RowOut { token }]
+                    return out
+                }
+                let rows: Vec<engine.qwen.engine.Row> = Vec.with_capacity(groups.len())
+                let total: u64 = 0
+                let gi: u64 = 0
+                while gi < groups.len() {
+                    let slot = groups[gi].slot
+                    assert slot < st.with { mut e => e.n_slots }
+                    let pos = st.with { mut e => e.slot_pos[slot] }
+                    rows.push(engine.qwen.engine.Row {
+                        token: groups[gi].tokens[0]
+                        slot
+                        pos
+                    })
+                    total += 1
+                    gi += 1
+                }
+                let am = st.with {
+                    mut e => {
+                        match try engine.qwen.engine.QwenEngine.decode_rows(
+                            mut e,
+                            rows.view_of(),
+                            sample_k
+                        ) {
+                            .Ok(v) => v
+                            .Err(err) => fail engine.sched.SchedError.Device(err.format())
+                        }
+                    }
+                }
+                assert am.len() == total
+                let out: Vec<engine.sched.RowOut> = Vec.with_capacity(am.len())
+                for token in am {
+                    out.push(engine.sched.RowOut { token })
+                }
+                out
+            }
+        }
+    }
+}

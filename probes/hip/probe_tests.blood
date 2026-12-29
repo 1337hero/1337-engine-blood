@@ -1,0 +1,28 @@
+namespace hip_probe
+
+test "gpu vector add matches the cpu" {
+    provide { Kernels } {
+        let a: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.5, 6.25, 7.0, 8.0]
+        let b: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 0.5, 0.75, 1.0, 2.0]
+        let out: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert Kernels.probe_add_init(8) == 0
+        assert Kernels.probe_add_run(a, b, mut out) == 0
+        assert Kernels.probe_add_shutdown() == 0
+        for i in 0..8u64 { assert out[i] == a[i] + b[i] }
+    }
+}
+
+test "no device leaks across init and shutdown" {
+    provide { Kernels } {
+        for _ in 0..4u64 {
+            assert Kernels.probe_add_init(64) == 0
+            assert Kernels.probe_add_shutdown() == 0
+        }
+    }
+}
+
+test "raw device pointers through a stream" {
+    provide { std.Unsafe, hip_probe.HipDev, hip_probe.DevAdd } {
+        assert device_add()
+    }
+}

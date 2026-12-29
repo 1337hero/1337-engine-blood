@@ -1,0 +1,741 @@
+/// Port of 1337-engine's `src/api/anthropic.rs`: the Anthropic Messages API (`/v1/messages` and
+/// `/v1/messages/count_tokens`), supporting content blocks, tools, thinking, and streaming SSE.
+namespace engine.api.anthropic
+
+const SSE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+/// Parse an Anthropic messages request into a GenRequest.
+pub fn parse_request(
+    req: std.json.Value,
+    template: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    default_kwargs: std.json.Value,
+    defaults: engine.sampler.SampleParams,
+) -> engine.api.internal.GenRequest needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    engine.api.internal.reject_unsupported(req)?
+
+    let messages = convert_messages_to_openai(req)?
+    let tools: Option<std.json.Value> = if engine.api.internal.tools_allowed(req)? {
+        convert_tools(engine.api.internal.json_get(req, "tools"))
+    } else {
+        .None
+    }
+
+    // The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
+    // request without a `thinking` field gets none, whatever the server's own default is.
+    let kwargs = engine.api.internal.json_remove(default_kwargs.clone(), "reasoning_effort")
+    let wants_thinking = match engine.api.internal.json_pointer_get(req, "/thinking/type") {
+        .Some(found) => match std.json.Value.as_str(found) {
+            .Some(name) => name == "enabled"
+            .None => false
+        }
+        .None => false
+    }
+    let kwargs = engine.api.internal.json_set(
+        move kwargs,
+        "enable_thinking",
+        engine.api.internal.json_bool(wants_thinking)
+    )
+
+    let prompt_ids = match try template.encode(tok, messages, tools, kwargs) {
+        .Ok(ids) => ids
+        .Err(e) => fail engine.api.internal.chat_error(move e)
+    }
+    let thinking_enabled = template.thinking_enabled(kwargs)
+
+    let sampling = engine.api.internal.parse_sampling(req, defaults)?
+    let stop = engine.api.internal.parse_stop(req, "stop_sequences")?
+
+    let max_tokens = engine.api.internal.json_u64_at(req, "max_tokens") ?? 4096
+    let stream = engine.api.internal.json_bool_at(req, "stream") ?? false
+
+    engine.api.internal.GenRequest {
+        prompt: engine.api.internal.Prompt.Ids(prompt_ids)
+        max_tokens
+        sampling
+        stop
+        thinking: if thinking_enabled {
+            engine.api.internal.Thinking.Enabled
+        } else {
+            engine.api.internal.Thinking.Disabled
+        }
+        stream
+        stream_include_usage: false
+        echo: false
+        return_tokens: false
+        tools: engine.api.toolcall.ToolSchemas.new(tools)
+        logprobs: .None
+    }
+}
+
+/// The text blocks of `content` (which may be a string, or an array of `{"type": "text"}` parts).
+priv fn text_blocks(value: std.json.Value) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    match value {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let block = items[i].clone()
+                let is_text = match engine.api.internal.json_str_at(block, "type") {
+                    .Some(name) => name == "text"
+                    .None => false
+                }
+                if is_text {
+                    match engine.api.internal.json_str_at(block, "text") {
+                        .Some(text) => parts.push(text),
+                        .None => {}
+                    }
+                }
+                i += 1
+            }
+        }
+        other => {}
+    }
+    parts
+}
+
+/// Convert Anthropic messages format to OpenAI format.
+priv fn convert_messages_to_openai(req: std.json.Value) -> std.json.Value fails { engine.sched.SchedError } {
+    let messages: Vec<std.json.Value> = Vec.new()
+
+    match engine.api.internal.json_get(req, "system") {
+        .Some(system) => {
+            if system.is_str() {
+                messages.push(engine.api.internal.json_object([
+                    ("role", engine.api.internal.json_string("system")),
+                    ("content", engine.api.internal.json_string(std.json.Value.as_str(system) ?? "")),
+                ]))
+            } else if system.is_array() {
+                let text = std.text.join(text_blocks(system), "\n")
+                if !text.is_empty() {
+                    messages.push(engine.api.internal.json_object([
+                        ("role", engine.api.internal.json_string("system")),
+                        ("content", engine.api.internal.json_string(text)),
+                    ]))
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let msgs: Vec<std.json.Value> = match engine.api.internal.json_get(req, "messages") {
+        .Some(value) => match value {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let i: u64 = 0
+                while i < items.len() {
+                    out.push(items[i].clone())
+                    i += 1
+                }
+                out
+            }
+            other => fail engine.sched.SchedError.Invalid {
+                param: Option.Some("messages")
+                message: "missing messages"
+            }
+        }
+        .None => fail engine.sched.SchedError.Invalid {
+            param: Option.Some("messages")
+            message: "missing messages"
+        }
+    }
+
+    for msg in msgs {
+        let role = engine.api.internal.json_str_at(msg, "role") ?? "user"
+
+        match engine.api.internal.json_get(msg, "content") {
+            .Some(content) => {
+                if content.is_str() {
+                    messages.push(engine.api.internal.json_object([
+                        ("role", engine.api.internal.json_string(role)),
+                        ("content", content.clone()),
+                    ]))
+                } else if content.is_array() {
+                    let content_value = content.clone()
+                    let blocks = match content_value {
+                        .List { items } => {
+                            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                            let i: u64 = 0
+                            while i < items.len() {
+                                out.push(items[i].clone())
+                                i += 1
+                            }
+                            out
+                        }
+                        other => []
+                    }
+                    let parsed = parse_content_blocks(blocks)?
+                    let text = parsed.text.clone()
+                    if role == "assistant" {
+                        if !parsed.tool_calls.is_empty() {
+                            let tc: Vec<std.json.Value> = Vec.with_capacity(parsed.tool_calls.len())
+                            for call in parsed.tool_calls {
+                                tc.push(engine.api.internal.json_object([
+                                    ("id", engine.api.internal.json_string(call.0)),
+                                    ("type", engine.api.internal.json_string("function")),
+                                    (
+                                        "function",
+                                        engine.api.internal.json_object([
+                                            ("name", engine.api.internal.json_string(call.1)),
+                                            ("arguments", engine.api.internal.json_string(engine.api.internal.json_text(call.2)))
+                                        ])
+                                    ),
+                                ]))
+                            }
+                            let m = engine.api.internal.json_object([
+                                ("role", engine.api.internal.json_string("assistant")),
+                                ("tool_calls", engine.api.internal.json_array(tc)),
+                            ])
+                            let m = if !text.is_empty() {
+                                engine.api.internal.json_set(move m, "content", engine.api.internal.json_string(text))
+                            } else {
+                                m
+                            }
+                            messages.push(m)
+                        } else {
+                            messages.push(engine.api.internal.json_object([
+                                ("role", engine.api.internal.json_string("assistant")),
+                                ("content", engine.api.internal.json_string(text)),
+                            ]))
+                        }
+                    } else if role == "user" {
+                        for result in parsed.tool_results {
+                            messages.push(engine.api.internal.json_object([
+                                ("role", engine.api.internal.json_string("tool")),
+                                ("tool_call_id", engine.api.internal.json_string(result.0)),
+                                ("content", engine.api.internal.json_string(result.1)),
+                            ]))
+                        }
+                        if !text.is_empty() {
+                            messages.push(engine.api.internal.json_object([
+                                ("role", engine.api.internal.json_string("user")),
+                                ("content", engine.api.internal.json_string(text)),
+                            ]))
+                        }
+                    } else {
+                        if !text.is_empty() {
+                            messages.push(engine.api.internal.json_object([
+                                ("role", engine.api.internal.json_string(role)),
+                                ("content", engine.api.internal.json_string(text)),
+                            ]))
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    engine.api.internal.json_array(messages)
+}
+
+/// Text, tool calls and tool results pulled out of one message's content blocks.
+struct ContentBlocks {
+    text: str
+    tool_calls: Vec<(str, str, std.json.Value)>
+    tool_results: Vec<(str, str)>
+}
+
+priv fn parse_content_blocks(blocks: Vec<std.json.Value>) -> ContentBlocks fails { engine.sched.SchedError } {
+    let text_parts: Vec<str> = Vec.new()
+    let tool_calls: Vec<(str, str, std.json.Value)> = Vec.new()
+    let tool_results: Vec<(str, str)> = Vec.new()
+
+    for block in blocks {
+        match engine.api.internal.json_str_at(block, "type") {
+            .Some(kind) => {
+                if kind == "text" {
+                    match engine.api.internal.json_str_at(block, "text") {
+                        .Some(text) => text_parts.push(text),
+                        .None => {}
+                    }
+                } else if kind == "thinking" {
+                    // The template renders thinking, so request thinking blocks carry nothing.
+                } else if kind == "tool_use" {
+                    let id = engine.api.internal.json_str_at(block, "id") ?? ""
+                    let name = engine.api.internal.json_str_at(block, "name") ?? ""
+                    let input = match engine.api.internal.json_get(block, "input") {
+                        .Some(value) => value
+                        .None => engine.api.internal.json_object([("type", engine.api.internal.json_string("object"))])
+                    }
+                    tool_calls.push((id, name, input))
+                } else if kind == "tool_result" {
+                    let id = engine.api.internal.json_str_at(block, "tool_use_id") ?? ""
+                    let content = match engine.api.internal.json_get(block, "content") {
+                        .Some(value) => {
+                            if value.is_str() {
+                                std.json.Value.as_str(value) ?? ""
+                            } else if value.is_array() {
+                                std.text.join(text_blocks(value), "\n")
+                            } else {
+                                ""
+                            }
+                        }
+                        .None => ""
+                    }
+                    tool_results.push((id, content))
+                } else if kind == "image" {
+                    fail engine.sched.SchedError.Unsupported {
+                        param: "messages"
+                        message: "image input is not supported; this model is text-only"
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    ContentBlocks { text: std.text.join(text_parts, "\n"), tool_calls, tool_results }
+}
+
+/// Anthropic tool definitions in the shape the chat template expects.
+priv fn convert_tools(tools: Option<std.json.Value>) -> Option<std.json.Value> {
+    let items: Vec<std.json.Value> = match tools {
+        .Some(value) => match value {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let i: u64 = 0
+                while i < items.len() {
+                    out.push(items[i].clone())
+                    i += 1
+                }
+                out
+            }
+            other => return .None
+        }
+        .None => return .None
+    }
+    let converted: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        let t = items[i].clone()
+        match engine.api.internal.json_str_at(t, "name") {
+            .Some(name) => {
+                let description = engine.api.internal.json_str_at(t, "description") ?? ""
+                let schema = match engine.api.internal.json_get(t, "input_schema") {
+                    .Some(value) => value
+                    .None => engine.api.internal.json_object([("type", engine.api.internal.json_string("object"))])
+                }
+                converted.push(engine.api.internal.json_object([
+                    ("type", engine.api.internal.json_string("function")),
+                    (
+                        "function",
+                        engine.api.internal.json_object([
+                            ("name", engine.api.internal.json_string(name)),
+                            ("description", engine.api.internal.json_string(description)),
+                            ("parameters", schema),
+                        ])
+                    ),
+                ]))
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    if converted.is_empty() { .None } else { .Some(engine.api.internal.json_array(converted)) }
+}
+
+priv fn gen_id() -> str needs { std.sys.Clock } {
+    let now = engine.api.internal.unix_nanos()
+    let hex = std.text.Builder.new()
+    hex.push_hex(now, 0, std.enc.Case.Lower)
+    "msg_${hex.finish()}"
+}
+
+priv fn usage(d: engine.sched.Done) -> std.json.Value {
+    engine.api.internal.json_object([
+        ("input_tokens", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("output_tokens", engine.api.internal.json_u64(d.completion_tokens)),
+        ("cache_creation_input_tokens", engine.api.internal.json_u64(0)),
+        ("cache_read_input_tokens", engine.api.internal.json_u64(d.cached_tokens)),
+    ])
+}
+
+priv fn stop_reason(d: engine.sched.Done, has_tool_calls: bool) -> str {
+    if has_tool_calls {
+        return "tool_use"
+    }
+    if d.finish_reason == "stop" {
+        "end_turn"
+    } else if d.finish_reason == "length" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
+/// Handle non-streaming message.
+pub fn handle_sync(
+    events: [engine.sched.Event],
+    model: str,
+    mut parser: engine.api.parser.ResponseParser,
+) -> std.json.Value needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    let id = gen_id()
+
+    let total = engine.api.parser.ResponseDelta.empty()
+    let done_info: Option<engine.sched.Done> = .None
+
+    for ev in events {
+        match ev {
+            .Text(_) => {
+                match parser.push_event(ev) {
+                    .Some(delta) => total.extend(delta)
+                    .None => {}
+                }
+            }
+            .Special { .. } => {
+                match parser.push_event(ev) {
+                    .Some(delta) => total.extend(delta)
+                    .None => {}
+                }
+            }
+            .Logprobs(_) => {}
+            .Done(d) => done_info = .Some(d.clone()),
+            .Error(e) => fail e.clone()
+        }
+    }
+
+    total.extend(parser.finish())
+    let reasoning = total.reasoning.clone()
+    let content = total.content.clone()
+    let calls = total.calls.clone()
+
+    let d = match done_info {
+        .Some(done) => done
+        .None => fail engine.sched.SchedError.Stopped
+    }
+
+    let blocks: Vec<std.json.Value> = Vec.new()
+
+    if !reasoning.is_empty() {
+        blocks.push(engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("thinking")),
+            ("thinking", engine.api.internal.json_string(reasoning)),
+            ("signature", engine.api.internal.json_string("")),
+        ]))
+    }
+
+    if !content.is_empty() {
+        blocks.push(engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("text")),
+            ("text", engine.api.internal.json_string(content)),
+        ]))
+    }
+
+    for block in engine.api.toolcall.tool_calls_to_anthropic(calls) {
+        blocks.push(block.clone())
+    }
+
+    engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(id)),
+        ("type", engine.api.internal.json_string("message")),
+        ("role", engine.api.internal.json_string("assistant")),
+        ("model", engine.api.internal.json_string(model)),
+        ("content", engine.api.internal.json_array(blocks)),
+        ("stop_reason", engine.api.internal.json_string(stop_reason(d, !calls.is_empty()))),
+        ("stop_sequence", std.json.Value.Null),
+        ("usage", usage(d)),
+    ])
+}
+
+fn push_sse(mut frames: Vec<str>, event: str, data: std.json.Value) {
+    frames.push("event: $event\ndata: ${engine.api.internal.json_text(data)}\n\n")
+}
+
+/// Content blocks emitted so far in a streaming message.
+struct StreamBlocks {
+    idx: u64
+    thinking_started: bool
+    text_started: bool
+    calls: Vec<engine.api.toolcall.ToolCall>
+}
+
+fn StreamBlocks.emit(
+    mut b: StreamBlocks,
+    mut frames: Vec<str>,
+    delta: engine.api.parser.ResponseDelta,
+) {
+    if !delta.reasoning.is_empty() {
+        if !b.thinking_started {
+            push_sse(
+                mut frames,
+                "content_block_start",
+                engine.api.internal.json_object([
+                    ("type", engine.api.internal.json_string("content_block_start")),
+                    ("index", engine.api.internal.json_u64(b.idx)),
+                    (
+                        "content_block",
+                        engine.api.internal.json_object([
+                            ("type", engine.api.internal.json_string("thinking")),
+                            ("thinking", engine.api.internal.json_string("")),
+                            ("signature", engine.api.internal.json_string("")),
+                        ])
+                    ),
+                ])
+            )
+            b.thinking_started = true
+        }
+        push_sse(
+            mut frames,
+            "content_block_delta",
+            engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("content_block_delta")),
+                ("index", engine.api.internal.json_u64(b.idx)),
+                (
+                    "delta",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("thinking_delta")),
+                        ("thinking", engine.api.internal.json_string(delta.reasoning)),
+                    ])
+                ),
+            ])
+        )
+    }
+
+    if !delta.content.is_empty() {
+        if !b.text_started {
+            if b.thinking_started {
+                push_sse(
+                    mut frames,
+                    "content_block_stop",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("content_block_stop")),
+                        ("index", engine.api.internal.json_u64(b.idx)),
+                    ])
+                )
+                b.idx += 1
+            }
+            push_sse(
+                mut frames,
+                "content_block_start",
+                engine.api.internal.json_object([
+                    ("type", engine.api.internal.json_string("content_block_start")),
+                    ("index", engine.api.internal.json_u64(b.idx)),
+                    (
+                        "content_block",
+                        engine.api.internal.json_object([
+                            ("type", engine.api.internal.json_string("text")),
+                            ("text", engine.api.internal.json_string("")),
+                        ])
+                    ),
+                ])
+            )
+            b.text_started = true
+        }
+        push_sse(
+            mut frames,
+            "content_block_delta",
+            engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("content_block_delta")),
+                ("index", engine.api.internal.json_u64(b.idx)),
+                (
+                    "delta",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("text_delta")),
+                        ("text", engine.api.internal.json_string(delta.content)),
+                    ])
+                ),
+            ])
+        )
+    }
+
+    std.Vec.append_cloned(mut b.calls, delta.calls)
+}
+
+fn StreamBlocks.finish(mut b: StreamBlocks, mut frames: Vec<str>, d: engine.sched.Done) {
+    if b.text_started || b.thinking_started {
+        push_sse(
+            mut frames,
+            "content_block_stop",
+            engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("content_block_stop")),
+                ("index", engine.api.internal.json_u64(b.idx)),
+            ])
+        )
+        b.idx += 1
+    }
+
+    for call in b.calls {
+        push_sse(
+            mut frames,
+            "content_block_start",
+            engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("content_block_start")),
+                ("index", engine.api.internal.json_u64(b.idx)),
+                (
+                    "content_block",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("tool_use")),
+                        ("id", engine.api.internal.json_string(call.id)),
+                        ("name", engine.api.internal.json_string(call.name)),
+                        ("input", engine.api.internal.json_object([])),
+                    ])
+                ),
+            ])
+        )
+        push_sse(
+            mut frames,
+            "content_block_delta",
+            engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("content_block_delta")),
+                ("index", engine.api.internal.json_u64(b.idx)),
+                (
+                    "delta",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("input_json_delta")),
+                        (
+                            "partial_json",
+                            engine.api.internal.json_string(engine.api.internal.json_text(call.arguments))
+                        ),
+                    ])
+                ),
+            ])
+        )
+        push_sse(
+            mut frames,
+            "content_block_stop",
+            engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("content_block_stop")),
+                ("index", engine.api.internal.json_u64(b.idx)),
+            ])
+        )
+        b.idx += 1
+    }
+
+    push_sse(
+        mut frames,
+        "message_delta",
+        engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("message_delta")),
+            (
+                "delta",
+                engine.api.internal.json_object([
+                    (
+                        "stop_reason",
+                        engine.api.internal.json_string(stop_reason(d, !b.calls.is_empty()))
+                    ),
+                    ("stop_sequence", std.json.Value.Null),
+                ])
+            ),
+            (
+                "usage",
+                engine.api.internal.json_object([
+                    ("output_tokens", engine.api.internal.json_u64(d.completion_tokens))
+                ])
+            ),
+        ])
+    )
+    push_sse(
+        mut frames,
+        "message_stop",
+        engine.api.internal.json_object([("type", engine.api.internal.json_string("message_stop"))])
+    )
+}
+
+/// Handle streaming message with SSE events.
+///
+/// Blood has no socket here: the Rust writes each frame to a `TcpStream` and flushes, so this
+/// returns the frames it would write, in order.
+pub fn handle_stream(
+    events: [engine.sched.Event],
+    model: str,
+    mut parser: engine.api.parser.ResponseParser,
+) -> Vec<str> needs { std.sys.Clock } {
+    let id = gen_id()
+
+    let frames: Vec<str> = Vec.new()
+    frames.push(SSE_HEADER.clone())
+
+    push_sse(
+        mut frames,
+        "message_start",
+        engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("message_start")),
+            (
+                "message",
+                engine.api.internal.json_object([
+                    ("id", engine.api.internal.json_string(id)),
+                    ("type", engine.api.internal.json_string("message")),
+                    ("role", engine.api.internal.json_string("assistant")),
+                    ("model", engine.api.internal.json_string(model)),
+                    ("content", engine.api.internal.json_array([])),
+                    ("stop_reason", std.json.Value.Null),
+                    ("stop_sequence", std.json.Value.Null),
+                    (
+                        "usage",
+                        engine.api.internal.json_object([
+                            ("input_tokens", engine.api.internal.json_u64(0)),
+                            ("output_tokens", engine.api.internal.json_u64(0)),
+                        ])
+                    ),
+                ])
+            ),
+        ])
+    )
+
+    let blocks = StreamBlocks { idx: 0, thinking_started: false, text_started: false, calls: Vec.new() }
+    for ev in events {
+        match ev {
+            .Text(_) => {
+                match parser.push_event(ev) {
+                    .Some(delta) => blocks.emit(mut frames, delta)
+                    .None => {}
+                }
+            }
+            .Special { .. } => {
+                match parser.push_event(ev) {
+                    .Some(delta) => blocks.emit(mut frames, delta)
+                    .None => {}
+                }
+            }
+            .Logprobs(_) => {}
+            .Error(e) => {
+                push_sse(mut frames, "error", engine.api.internal.anthropic_error_body(e))
+                return frames
+            }
+            .Done(d) => {
+                let tail = parser.finish()
+                blocks.emit(mut frames, tail)
+                blocks.finish(mut frames, d)
+            }
+        }
+    }
+
+    frames
+}
+
+/// Count tokens for the `/v1/messages/count_tokens` endpoint.
+pub fn count_tokens(
+    req: std.json.Value,
+    template: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    default_kwargs: std.json.Value,
+) -> std.json.Value fails { engine.sched.SchedError } {
+    let messages = convert_messages_to_openai(req)?
+    let tools = convert_tools(engine.api.internal.json_get(req, "tools"))
+
+    let kwargs = default_kwargs.clone()
+    let kwargs = match engine.api.internal.json_get(req, "thinking") {
+        .Some(thinking) => match engine.api.internal.json_bool_at(thinking, "enabled") {
+            .Some(enabled) => {
+                let stripped = engine.api.internal.json_remove(move kwargs, "reasoning_effort")
+                engine.api.internal.json_set(
+                    move stripped,
+                    "enable_thinking",
+                    engine.api.internal.json_bool(enabled)
+                )
+            }
+            .None => kwargs
+        }
+        .None => kwargs
+    }
+
+    let tokens = match try template.encode(tok, messages, tools, kwargs) {
+        .Ok(ids) => ids
+        .Err(e) => fail engine.api.internal.chat_error(move e)
+    }
+
+    engine.api.internal.json_object([
+        ("input_tokens", engine.api.internal.json_u64(tokens.len()))
+    ])
+}

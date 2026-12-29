@@ -1,0 +1,150 @@
+namespace engine.oracle
+
+// Tests for the oracle front end: `QsaMode`, `top_n`, `check_len`, the dump layout and the
+// PLE hash-meta loader. Ground truth comes from a throwaway Rust binary that compiles
+// verbatim copies of the same `src/oracle/mod.rs` items.
+
+test "qsa_mode_parses_and_formats_like_rust" {
+    assert QsaMode.Full.default_tokens() == 6000
+    assert QsaMode.Parity.default_tokens() == 4110
+    assert QsaMode.Full.min_tokens() == 1
+    assert QsaMode.Parity.min_tokens() == 21
+    assert QsaMode.Full.to_str() == "full"
+    assert QsaMode.Parity.to_str() == "parity"
+    assert QsaMode.from_str("full")? is .Full
+    assert QsaMode.from_str("parity")? is .Parity
+    match try QsaMode.from_str("bogus") {
+        .Err(e) => assert e.format() == "unknown QSA oracle mode \"bogus\" (full | parity)"
+        .Ok(_) => assert false
+    }
+    match try QsaMode.from_str("") {
+        .Err(e) => assert e.format() == "unknown QSA oracle mode \"\" (full | parity)"
+        .Ok(_) => assert false
+    }
+}
+
+test "top_n_ranks_descending_and_truncates_to_ten" {
+    // 14 logits, index 3 and 11 tied at 2.0.
+    let logits: [f32; 14] = [
+        -1.0, 0.0, 1.0, 2.0, 0.5, -1.0, 0.0, 1.0, -0.5, 0.5, -1.0, 2.0, 1.0, -0.5,
+    ]
+    let top = top_n(logits)
+    assert top.len() == 10
+    let want_ids: [u32; 10] = [3, 11, 2, 7, 12, 4, 9, 1, 6, 8]
+    let want_vals: [u32; 10] = [
+        0x40000000, 0x40000000, 0x3F800000, 0x3F800000, 0x3F800000, 0x3F000000, 0x3F000000,
+        0x00000000, 0x00000000, 0xBF000000,
+    ]
+    for i in 0..10 {
+        assert top[i].0 == want_ids[i]
+        assert std.f32.to_bits(top[i].1) == want_vals[i]
+    }
+    let empty: [f32; 0] = []
+    assert top_n(empty).len() == 0
+}
+
+test "check_len_reports_short_prompts" {
+    let ok: [u32; 3] = [1, 2, 3]
+    check_len(ok, 3)?
+    let short: [u32; 2] = [1, 2]
+    match try check_len(short, 3) {
+        .Err(e) => assert e.format() == "prompt has 2 tokens, need 3..=2147483647"
+        .Ok(_) => assert false
+    }
+    match try check_len(short, 1) {
+        .Err(_) => assert false
+        .Ok(_) => assert true
+    }
+}
+
+test "dumps_write_lays_out_little_endian_blobs_and_meta" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("oracle-dumps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = dumps_new()
+        let f32s: Vec<f32> = [1.0, -2.5]
+        dumps_put(mut d, "a", move Blob.F32(f32s))
+        let f16s: Vec<u16> = [0x3C00, 0xFFFF]
+        dumps_put(mut d, "b", move Blob.F16(f16s))
+        let i32s: Vec<i32> = [-1, 7]
+        dumps_put(mut d, "c", move Blob.I32(i32s))
+        let meta = engine.chat.object_value([
+            ("mode", std.json.Value.Str { value: "full" }),
+        ])
+        dumps_write(d, tmp.path(), meta)?
+
+        let a = std.sys.Fs.read(std.path.join(tmp.path(), "a.f32"))?
+        assert a.len() == 8
+        assert a[0] == 0x00 && a[1] == 0x00 && a[2] == 0x80 && a[3] == 0x3f
+        assert a[4] == 0x00 && a[5] == 0x00 && a[6] == 0x20 && a[7] == 0xc0
+        let b = std.sys.Fs.read(std.path.join(tmp.path(), "b.f16"))?
+        assert b.len() == 4
+        assert b[0] == 0x00 && b[1] == 0x3c && b[2] == 0xff && b[3] == 0xff
+        let c = std.sys.Fs.read(std.path.join(tmp.path(), "c.i32"))?
+        assert c.len() == 8
+        assert c[0] == 0xff && c[1] == 0xff && c[2] == 0xff && c[3] == 0xff
+        assert c[4] == 0x07 && c[5] == 0x00 && c[6] == 0x00 && c[7] == 0x00
+        // Byte-for-byte the same stream Rust's `Blob::bytes` produces.
+        let h: u64 = 0xCBF2_9CE4_8422_2325
+        let prime: u64 = 0x100000001B3
+        for i in 0..a.len() {
+            h = std.u64.wrapping_mul(h ^ a[i].to_u64(), prime)
+        }
+        for i in 0..b.len() {
+            h = std.u64.wrapping_mul(h ^ b[i].to_u64(), prime)
+        }
+        for i in 0..c.len() {
+            h = std.u64.wrapping_mul(h ^ c[i].to_u64(), prime)
+        }
+        assert h == 0x98581FC39349DC19
+
+        // `meta.to_string()` in Rust: compact, keys in insertion order.
+        let meta_text = std.sys.Fs.read_text(std.path.join(tmp.path(), "meta.json"))?
+        assert meta_text == "{\"mode\":\"full\"}"
+    }
+}
+
+priv fn meta_fixture_payload(header: str, payload: [u8]) -> Vec<u8> {
+    let raw_len = header.len()
+    let used = 16 + raw_len
+    let remainder = used % 64
+    let payload_offset = if remainder == 0 { used } else { used + (64 - remainder) }
+    let h_len = payload_offset - 16
+    let out = std.bytes.Bytes.with_capacity(payload_offset + payload.len())
+    out.push_bytes(b"FITQ")
+    out.push_u32_le(1)
+    out.push_u64_le(h_len)
+    out.push_str(header)
+    for _ in raw_len..h_len {
+        out.push_byte(' ')
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// `layer_multipliers` holds two entries instead of three.
+priv const BAD_MULT_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"p.layers.0.ple.ple_embedding.layer_multipliers":{"kind":"exact","dtype":"I64","layer":0,"role":"meta","shape":[2],"parts":{"data":[0,16]}},"p.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes":{"kind":"exact","dtype":"I64","layer":0,"role":"meta","shape":[16],"parts":{"data":[64,128]}},"p.layers.0.ple.ple_embedding.ngram_heads_offsets":{"kind":"exact","dtype":"I64","layer":0,"role":"meta","shape":[16],"parts":{"data":[192,128]}}}}"#
+
+priv const MISSING_OFFS_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"p.layers.0.ple.ple_embedding.layer_multipliers":{"kind":"exact","dtype":"I64","layer":0,"role":"meta","shape":[3],"parts":{"data":[0,24]}},"p.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes":{"kind":"exact","dtype":"I64","layer":0,"role":"meta","shape":[16],"parts":{"data":[64,128]}}}}"#
+
+test "load_ple_hash_meta_reports_bad_i64_lengths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("oracle-ple-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let payload: Vec<u8> = Vec.filled<u8>(320, 0)
+        let path = tmp.join("bad-mult.fitq")?
+        std.sys.Fs.write(path, meta_fixture_payload(BAD_MULT_HEADER, payload.view_of()))?
+        let fq = engine.fitq.Fitq.open(path)?
+        match try engine.qwen.weights.load_ple_hash_meta_at(fq, "p.", 0) {
+            .Err(e) => assert e.format() == "layer_multipliers len != 3"
+            .Ok(_) => assert false
+        }
+        let missing = tmp.join("missing-offs.fitq")?
+        std.sys.Fs.write(missing, meta_fixture_payload(MISSING_OFFS_HEADER, payload.view_of()))?
+        let fq_missing = engine.fitq.Fitq.open(missing)?
+        match try engine.qwen.weights.load_ple_hash_meta_at(fq_missing, "p.", 0) {
+            .Err(e) => assert e.format().contains("ngram_heads_offsets")
+            .Ok(_) => assert false
+        }
+    }
+}

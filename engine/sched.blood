@@ -1,0 +1,1523 @@
+/// Port of 1337-engine's `src/sched.rs`: the driver that owns the engine, multiplexes
+/// requests onto sequence slots, runs the draft -> verify -> accept loop, and streams text
+/// back.
+///
+/// Structural divergences from the Rust source (all forced by Blood having no threads,
+/// atomics, `mpsc`, RAII `Drop`, or trait default methods):
+///
+/// 1. Synchronous state machine instead of threads and `mpsc`. `job_queue(capacity)` returns
+///    a `JobSender` that owns the explicit bounded queue (capacity, waiting places, queued
+///    jobs, cancellation set, stopped flag); Rust's returned `mpsc::Receiver<Queued>` has no
+///    separate object here. `Driver.run` consumes the driver and the queue and returns
+///    `RunOutcome { results, queue, step_stats }`. After `run` returns, `queue.stopped` is
+///    set and a later `send` returns `Err(Stopped)`, matching a disconnected channel.
+/// 2. Cancellation: `CancelFlag` is a copyable `{ id: u64 }` handle assigned at `send`;
+///    `JobSender.cancel(flag)` marks it. There is no `Arc<AtomicBool>`.
+/// 3. `QueuePlace`'s `Drop` decrement is explicit: `release_place` runs whenever a queued job
+///    leaves the queue (admitted, rejected, cancelled, or stopped), preserving `waiting`.
+/// 4. A job's `tx: Sender<Event>` becomes its numeric id; events are buffered in the active
+///    job and returned as `JobResult { id, events }` in submission-id order after `run`.
+///    Per-job event order and content are identical; events are not streamed mid-run. A
+///    queued job cancelled before admission yields no result (its sender was dropped with no
+///    event, so the client sees a closed channel). A buffered send cannot fail, so Rust's
+///    `ok == false` path in `emit`/`emit_slices` (receiver dropped mid-emit -> finish
+///    "abort") is not exercised; client loss is observed through `CancelFlag` at loop
+///    boundaries, as in Rust's `stop_cancelled`.
+/// 5. `ServeBackend` is a Blood `service` in this namespace; every `layer` implements all
+///    operations explicitly because Blood service ops have no default bodies. `step` takes
+///    owned `Vec<StepGroup>` (slot, tokens, mode) and `draft` takes `[DraftReq]` structs
+///    instead of tuples; `sample_row` takes `mut rng: Rng` instead of `&mut Rng`; `step` and
+///    `draft` fail `SchedError` (a device fault is `SchedError.Device`) instead of returning
+///    `Result<_, Error>`. `Driver::new` no longer stores the engine value: the engine is
+///    ambient through `needs { ServeBackend }`.
+/// 6. Driver-internal operations that Rust keeps private (`admit`, `admit_waiting`, `tick`,
+///    `prefill`, `decode`, `emit`, `finish`, `reserved`, `free`, `make_room`,
+///    `drop_snapshots`, `snapshot_slot`, `evict_snapshots`, `stop_cancelled`) are free
+///    `priv fn`s in this file so sibling tests can step the state machine without threads.
+/// 7. Timings read `std.sys.Clock.now()` (monotonic nanoseconds) instead of
+///    `std::time::Instant`, so driver functions add `needs { std.sys.Clock }`.
+///    `LEET_STEP_STATS` is factored out: `StepTiming.report(...)` returns the exact formatted
+///    line instead of writing stderr, and the driver records one line per finished job in
+///    `RunOutcome.step_stats`; the host layer prints them when the environment variable is
+///    set. (Rust computed the line only when the variable was set; the text is identical.)
+/// 8. The sampler types used by `choose` (`SampleParams`, `Rng`, `TokenLogprob`, `sample`,
+///    `token_logprob`) come from `engine.sampler`, the port of `src/sampler.rs`.
+/// 9. `Error` is named `SchedError` per the port's per-module error convention; variants,
+///    `status()` and `format()` (Rust `Display`) are identical. `Event` payloads use `str`
+///    instead of `String`; `logprobs`/`max_tokens` use `u64` instead of `usize`.
+/// 10. Snapshot-pool storage (`SnapshotPool`, `SnapshotEntry`) lives in `qwen/engine.rs` in
+///     Rust; sched.rs only holds the driver-side `Snapshot` records and calls the backend
+///     query/mutation operations pinned_tokens, snapshot_free_tokens, snapshot_shares,
+///     snapshot, restore and drop_snapshot. This port keeps that exact seam; tests model the
+///     pool with pages/holds/pins to exercise eviction and pinning.
+namespace engine.sched
+
+const BMAX: u64 = 64
+const SHARED_CHUNK: u64 = 256
+
+pub enum SchedError {
+    Invalid { param: Option<str>, message: str }
+    Unsupported { param: str, message: str }
+    PromptTooLong { got: u64, max: u64 }
+    BodyTooLarge { got: u64, max: u64 }
+    Device(str)
+    AtCapacity
+    QueueFull
+    Stopped
+}
+
+pub fn SchedError.status(e: SchedError) -> u16 {
+    match e {
+        .Invalid { .. } => 400
+        .Unsupported { .. } => 400
+        .PromptTooLong { .. } => 400
+        .BodyTooLarge { .. } => 413
+        .QueueFull => 429
+        .Device(_) => 500
+        .AtCapacity => 503
+        .Stopped => 503
+    }
+}
+
+pub fn SchedError.format(move e: SchedError) -> str {
+    match e {
+        .Invalid { message, .. } => message
+        .Unsupported { message, .. } => message
+        .Device(message) => message
+        .PromptTooLong { got, max } => "prompt is $got tokens, longer than the model's $max"
+        .BodyTooLarge { got, max } => "request body is $got bytes, larger than the $max byte limit"
+        .AtCapacity => "engine is at capacity"
+        .QueueFull => "request queue is full"
+        .Stopped => "engine stopped"
+    }
+}
+
+
+@derive(Copy, Eq, Show)
+pub struct RowOut {
+    pub token: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum SampleTopK {
+    None
+    Top32
+    Top256
+}
+
+pub fn SampleTopK.for_job(sampling: engine.sampler.SampleParams, logprobs: Option<u64>) -> SampleTopK {
+    if sampling.greedy() || logprobs.is_some() || sampling.top_k > 256 {
+        SampleTopK.None
+    } else if sampling.top_k > 0 && sampling.top_k <= 32 {
+        SampleTopK.Top32
+    } else {
+        SampleTopK.Top256
+    }
+}
+
+pub fn SampleTopK.k_req(k: SampleTopK) -> u64 {
+    match k {
+        .None => 0
+        .Top32 => 32
+        .Top256 => 256
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StepMode {
+    PrefillOnly
+    PrefillLast(SampleTopK)
+    VerifyAll(SampleTopK)
+    DecodeOne(SampleTopK)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DraftReq {
+    pub slot: u64
+    pub last: u32
+}
+
+pub struct StepGroup {
+    pub slot: u64
+    pub tokens: Vec<u32>
+    pub mode: StepMode
+}
+
+pub service ServeBackend {
+    fn reset(slot: u64);
+    fn step(move groups: Vec<StepGroup>) -> Vec<RowOut> fails { SchedError };
+    fn draft(lasts: [DraftReq], n: u64) -> Vec<Vec<u32>> fails { SchedError };
+    fn accept(slot: u64, n: u64);
+    fn prefill_len(len: u64);
+    fn logits(row: u64) -> Vec<f32>;
+    fn sample_row(row: u64, params: engine.sampler.SampleParams, mut rng: engine.sampler.Rng) -> Option<u32>;
+    fn snapshot_bytes() -> u64;
+    fn snapshot_budget() -> u64;
+    fn pinned_tokens() -> u64;
+    fn snapshot_free_tokens(id: u64) -> u64;
+    fn snapshot_shares(id: u64) -> bool;
+    fn snapshot(slot: u64, pos: u64) -> Option<u64>;
+    fn restore(slot: u64, id: u64) -> bool;
+    fn drop_snapshot(id: u64);
+}
+
+@derive(Copy)
+pub struct StepTiming {
+    pub steps: u64
+    pub rows: u64
+    pub draft_s: f64
+    pub verify_s: f64
+}
+
+pub fn StepTiming.add(mut t: StepTiming, rows: u64, draft_s: f64, verify_s: f64) {
+    t.steps += 1
+    t.rows += rows
+    t.draft_s += draft_s
+    t.verify_s += verify_s
+}
+
+pub fn StepTiming.report(t: StepTiming, drafted: u64, accepted: u64, tokens: u64, decode_s: f64) -> str {
+    let steps_u = if t.steps > 1 { t.steps } else { 1 }
+    let s = steps_u.to_f64()
+    let out = "[step] "
+    out.push(std.text.fmt_f64_fixed_ties_even(s, 0))
+    out.push(" steps  rows/step ")
+    out.push(std.text.fmt_f64_fixed_ties_even(t.rows.to_f64() / s, 2))
+    out.push("  draft ")
+    out.push(std.text.fmt_f64_fixed_ties_even(t.draft_s * 1000000.0 / s, 0))
+    out.push(" us/step  verify ")
+    out.push(std.text.fmt_f64_fixed_ties_even(t.verify_s * 1000000.0 / s, 0))
+    out.push(" us/step  accept ")
+    out.push(std.text.fmt_f64_fixed_ties_even(accepted.to_f64() / s, 2))
+    out.push("/")
+    out.push(std.text.fmt_f64_fixed_ties_even(drafted.to_f64() / s, 2))
+    out.push(" (")
+    let drafted_denom = if drafted > 1 { drafted.to_f64() } else { 1.0 }
+    out.push(std.text.fmt_f64_fixed_ties_even(100.0 * accepted.to_f64() / drafted_denom, 1))
+    out.push("%)  tok/step ")
+    out.push(std.text.fmt_f64_fixed_ties_even((accepted + t.steps).to_f64() / s, 2))
+    out.push("  ")
+    std.text.push_u64(mut out, tokens)
+    out.push(" tok in ")
+    out.push(std.text.fmt_f64_fixed_ties_even(decode_s * 1000.0, 0))
+    out.push(" ms = ")
+    let decode_denom = if decode_s > 1e-9 { decode_s } else { 1e-9 }
+    out.push(std.text.fmt_f64_fixed_ties_even(tokens.to_f64() / decode_denom, 1))
+    out.push(" tok/s")
+    out
+}
+
+pub struct Done {
+    pub finish_reason: str
+    pub prompt_tokens: u64
+    pub cached_tokens: u64
+    pub completion_tokens: u64
+    pub prefill_s: f64
+    pub decode_s: f64
+    pub drafted: u64
+    pub accepted: u64
+}
+
+pub enum Event {
+    Text(str)
+    Special { id: u32, text: str }
+    Logprobs(Vec<engine.sampler.TokenLogprob>)
+    Done(Done)
+    Error(SchedError)
+}
+
+pub struct Job {
+    pub prompt: Vec<u32>
+    pub max_tokens: u64
+    pub sampling: engine.sampler.SampleParams
+    pub stop: Vec<str>
+    pub logprobs: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct CancelFlag {
+    pub id: u64
+}
+
+@derive(Copy)
+priv struct QueuePlace {
+    held: bool
+}
+
+pub struct Queued {
+    id: u64
+    job: Job
+    cancel: CancelFlag
+    place: QueuePlace
+}
+
+pub struct JobSender {
+    capacity: u64
+    waiting: u64
+    next_id: u64
+    items: Vec<Queued>
+    cancelled: Vec<u64>
+    stopped: bool
+}
+
+pub fn job_queue(capacity: u64) -> JobSender {
+    JobSender {
+        capacity
+        waiting: 0
+        next_id: 0
+        items: Vec.new()
+        cancelled: Vec.new()
+        stopped: false
+    }
+}
+
+pub fn JobSender.send(mut q: JobSender, move job: Job) -> Result<CancelFlag, SchedError> {
+    let taken = q.waiting
+    q.waiting += 1
+    if taken >= q.capacity {
+        q.waiting -= 1
+        return .Err(SchedError.QueueFull)
+    }
+    if q.stopped {
+        q.waiting -= 1
+        return .Err(SchedError.Stopped)
+    }
+    let id = q.next_id
+    q.next_id += 1
+    let flag = CancelFlag { id }
+    q.items.push(Queued { id, job, cancel: flag, place: QueuePlace { held: true } })
+    .Ok(flag)
+}
+
+pub fn JobSender.cancel(mut q: JobSender, flag: CancelFlag) {
+    if !q.cancelled.contains(flag.id) {
+        q.cancelled.push(flag.id)
+    }
+}
+
+pub fn JobSender.is_cancelled(q: JobSender, flag: CancelFlag) -> bool {
+    q.cancelled.contains(flag.id)
+}
+
+pub fn JobSender.waiting(q: JobSender) -> u64 {
+    q.waiting
+}
+
+pub fn JobSender.len(q: JobSender) -> u64 {
+    q.items.len()
+}
+
+pub fn JobSender.capacity(q: JobSender) -> u64 {
+    q.capacity
+}
+
+pub fn JobSender.is_stopped(q: JobSender) -> bool {
+    q.stopped
+}
+
+priv fn release_place(mut q: JobSender, place: QueuePlace) {
+    if place.held {
+        q.waiting -= 1
+    }
+}
+
+priv fn pop_front(mut q: JobSender) -> Option<Queued> {
+    if q.items.is_empty() {
+        return Option.None
+    }
+    match try { std.Vec.remove(mut q.items, 0)? } {
+        .Ok(item) => Option.Some(item)
+        .Err(_) => Option.None
+    }
+}
+
+priv fn push_front(mut q: JobSender, move item: Queued) {
+    match try { std.Vec.insert(mut q.items, 0, move item)? } {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn retain_uncancelled(mut q: JobSender) {
+    let kept: Vec<Queued> = Vec.new()
+    loop {
+        match pop_front(mut q) {
+            .Some(item) => {
+                let cancelled = q.cancelled.contains(item.cancel.id)
+                if cancelled {
+                    let Queued { place, .. } = item
+                    release_place(mut q, place)
+                } else {
+                    kept.push(item)
+                }
+            }
+            .None => break
+        }
+    }
+    q.items = kept
+}
+
+@derive(Copy)
+priv struct SpecialSpan {
+    start: u64
+    end: u64
+    id: u32
+}
+
+priv struct HeldLogprob {
+    start: u64
+    logprob: engine.sampler.TokenLogprob
+}
+
+priv struct Active {
+    id: u64
+    job: Job
+    cancel: CancelFlag
+    fed: u64
+    cached_tokens: u64
+    last: Option<u32>
+    n_gen: u64
+    rng: engine.sampler.Rng
+    pending: Vec<u8>
+    text: str
+    sent: u64
+    held_specials: Vec<SpecialSpan>
+    held_logprobs: Vec<HeldLogprob>
+    t0: u64
+    t_first: Option<u64>
+    drafted: u64
+    accepted: u64
+    timing: StepTiming
+    events: Vec<Event>
+}
+
+priv struct Slot {
+    cached: Vec<u32>
+    active: Option<Active>
+}
+
+priv struct Snapshot {
+    id: u64
+    tokens: Vec<u32>
+    bytes: u64
+    used: u64
+}
+
+@derive(Copy)
+pub struct Config {
+    pub draft_n: u64
+    pub ctx: u64
+    pub chunk: u64
+}
+
+pub struct JobResult {
+    pub id: u64
+    pub events: Vec<Event>
+}
+
+pub struct RunOutcome {
+    pub results: Vec<JobResult>
+    pub queue: JobSender
+    pub step_stats: Vec<str>
+}
+
+pub struct Driver {
+    tok: engine.tokenizer.Tokenizer
+    slots: Vec<Slot>
+    snaps: Vec<Snapshot>
+    snap_clock: u64
+    cfg: Config
+    stop_ids: Vec<u32>
+    prefill_turn: bool
+    results: Vec<JobResult>
+    stats_reports: Vec<str>
+}
+
+pub fn Driver.new(move tok: engine.tokenizer.Tokenizer, n_slots: u64, move cfg: Config) -> Driver {
+    let slots: Vec<Slot> = Vec.with_capacity(n_slots)
+    let i: u64 = 0
+    while i < n_slots {
+        slots.push(Slot { cached: Vec.new(), active: Option.None })
+        i += 1
+    }
+    let stop_ids: Vec<u32> = []
+    stop_ids.push(tok.eos)
+    stop_ids.push(tok.bos)
+    Driver {
+        tok
+        slots
+        snaps: Vec.new()
+        snap_clock: 0
+        cfg
+        stop_ids
+        prefill_turn: false
+        results: Vec.new()
+        stats_reports: Vec.new()
+    }
+}
+
+pub fn Driver.run(mut d: Driver, move queue: JobSender) -> RunOutcome needs { ServeBackend, std.sys.Clock } {
+    loop {
+        if queue.items.is_empty() && all_idle(d) {
+            break
+        }
+        retain_uncancelled(mut queue)
+        stop_cancelled(mut d, queue)
+        admit_waiting(mut d, mut queue)
+        match try tick(mut d) {
+            .Ok(_) => {}
+            .Err(err) => {
+                fail_queued(mut d, mut queue)
+                fail_stop(mut d, move err)
+                break
+            }
+        }
+    }
+    queue.stopped = true
+    let results = std.mem.take(mut d.results)
+    sort_results_by_id(mut results)
+    let step_stats = std.mem.take(mut d.stats_reports)
+    RunOutcome { results, queue, step_stats }
+}
+
+priv fn sort_results_by_id(mut results: Vec<JobResult>) {
+    // Insertion sort: job counts are bounded by submissions and ids are dense.
+    let i: u64 = 1
+    while i < results.len() {
+        let j = i
+        while j > 0 && results[j - 1].id > results[j].id {
+            std.Vec.swap(mut results, j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn all_idle(d: Driver) -> bool {
+    let i: u64 = 0
+    while i < d.slots.len() {
+        if d.slots[i].active.is_some() {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn has_idle(d: Driver) -> bool {
+    let i: u64 = 0
+    while i < d.slots.len() {
+        if d.slots[i].active.is_none() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn idle_least(d: Driver) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    let best_len: u64 = 0
+    let i: u64 = 0
+    while i < d.slots.len() {
+        if d.slots[i].active.is_none() {
+            let l = d.slots[i].cached.len()
+            if best.is_none() || l < best_len {
+                best = Option.Some(i)
+                best_len = l
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn is_prefix(xs: [u32], prefix: [u32]) -> bool {
+    if prefix.len() > xs.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if xs[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn slot_reserved(s: Slot) -> u64 {
+    let unfed: u64 = 0
+    if s.active is .Some(a) {
+        if a.last.is_none() {
+            unfed = a.job.prompt.len() - a.fed
+        }
+    }
+    s.cached.len() + unfed
+}
+
+priv fn reserved(d: Driver) -> u64 {
+    let total: u64 = 0
+    for s in d.slots {
+        total += slot_reserved(s)
+    }
+    total
+}
+
+priv fn free(d: Driver) -> u64 needs { ServeBackend } {
+    d.cfg.ctx.saturating_sub(reserved(d) + ServeBackend.pinned_tokens())
+}
+
+priv fn fail_queued(mut d: Driver, mut q: JobSender) {
+    loop {
+        match pop_front(mut q) {
+            .Some(item) => {
+                let Queued { id, place, .. } = item
+                let events: Vec<Event> = []
+                events.push(Event.Error(SchedError.Stopped))
+                d.results.push(JobResult { id, events })
+                release_place(mut q, place)
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn fail_stop(mut d: Driver, move err: SchedError) {
+    let i: u64 = 0
+    while i < d.slots.len() {
+        let a_opt = std.mem.take(mut d.slots[i].active)
+        if a_opt is .Some(a) {
+            let events = std.mem.take(mut a.events)
+            events.push(Event.Error(err.clone()))
+            let id = a.id
+            d.results.push(JobResult { id, events })
+        }
+        i += 1
+    }
+}
+
+priv fn stop_cancelled(mut d: Driver, q: JobSender) needs { ServeBackend, std.sys.Clock } {
+    let i: u64 = 0
+    while i < d.slots.len() {
+        let cancelled = false
+        if d.slots[i].active is .Some(a) {
+            cancelled = JobSender.is_cancelled(q, a.cancel)
+        }
+        if cancelled {
+            finish(mut d, i, "abort")
+        }
+        i += 1
+    }
+}
+
+priv fn admit_waiting(mut d: Driver, mut q: JobSender) needs { ServeBackend, std.sys.Clock } {
+    loop {
+        if !has_idle(d) {
+            break
+        }
+        match pop_front(mut q) {
+            .Some(next) => {
+                match admit(mut d, mut q, move next) {
+                    .Some(waiting) => {
+                        push_front(mut q, move waiting)
+                        break
+                    }
+                    .None => {}
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn admit(mut d: Driver, mut q: JobSender, move queued: Queued) -> Option<Queued> needs { ServeBackend, std.sys.Clock } {
+    let prompt_len = queued.job.prompt.len()
+    if queued.job.max_tokens == 0 {
+        let events: Vec<Event> = []
+        events.push(Event.Done(Done {
+            finish_reason: "length"
+            prompt_tokens: prompt_len
+            cached_tokens: 0
+            completion_tokens: 0
+            prefill_s: 0.0
+            decode_s: 0.0
+            drafted: 0
+            accepted: 0
+        }))
+        let id = queued.id
+        d.results.push(JobResult { id, events })
+        let Queued { place, .. } = queued
+        release_place(mut q, place)
+        return Option.None
+    }
+    if prompt_len == 0 {
+        let events: Vec<Event> = []
+        events.push(Event.Error(SchedError.Invalid { param: Option.None, message: "prompt is empty" }))
+        let id = queued.id
+        d.results.push(JobResult { id, events })
+        let Queued { place, .. } = queued
+        release_place(mut q, place)
+        return Option.None
+    }
+    if prompt_len + 1 > d.cfg.ctx {
+        let events: Vec<Event> = []
+        events.push(Event.Error(SchedError.PromptTooLong { got: prompt_len, max: d.cfg.ctx.saturating_sub(1) }))
+        let id = queued.id
+        d.results.push(JobResult { id, events })
+        let Queued { place, .. } = queued
+        release_place(mut q, place)
+        return Option.None
+    }
+    let must_share = !all_idle(d)
+    let active_reserved: u64 = 0
+    let si: u64 = 0
+    while si < d.slots.len() {
+        if d.slots[si].active.is_some() {
+            active_reserved += slot_reserved(d.slots[si])
+        }
+        si += 1
+    }
+    if must_share && active_reserved + prompt_len + 1 > d.cfg.ctx {
+        return Option.Some(queued)
+    }
+    let slot_pick_idx: Option<u64> = Option.None
+    let slot_pick_len: u64 = 0
+    let i: u64 = 0
+    while i < d.slots.len() {
+        if d.slots[i].active.is_none()
+            && d.slots[i].cached.len() < prompt_len
+            && is_prefix(queued.job.prompt.view_of(), d.slots[i].cached.view_of())
+        {
+            let l = d.slots[i].cached.len()
+            if slot_pick_idx.is_none() || l >= slot_pick_len {
+                slot_pick_idx = Option.Some(i)
+                slot_pick_len = l
+            }
+        }
+        i += 1
+    }
+    let snap_pick_idx: Option<u64> = Option.None
+    let snap_pick_len: u64 = 0
+    let k: u64 = 0
+    while k < d.snaps.len() {
+        let matches = !d.snaps[k].tokens.is_empty()
+            && d.snaps[k].tokens.len() < prompt_len
+            && is_prefix(queued.job.prompt.view_of(), d.snaps[k].tokens.view_of())
+        if matches {
+            let l = d.snaps[k].tokens.len()
+            if snap_pick_idx.is_none() || l >= snap_pick_len {
+                snap_pick_idx = Option.Some(k)
+                snap_pick_len = l
+            }
+        }
+        k += 1
+    }
+    let restore_snap = match slot_pick_idx {
+        .Some(_) => match snap_pick_idx {
+            .Some(_) => snap_pick_len > slot_pick_len
+            .None => false
+        }
+        .None => snap_pick_idx.is_some()
+    }
+    let target_slot: u64 = 0
+    let est_keep: u64 = 0
+    if restore_snap {
+        let t = idle_least(d)
+        if t is .None {
+            return Option.Some(queued)
+        }
+        target_slot = t ?? 0
+        est_keep = snap_pick_len
+    } else if slot_pick_idx.is_some() && slot_pick_len > 0 {
+        target_slot = slot_pick_idx ?? 0
+        est_keep = slot_pick_len
+    } else {
+        let t = idle_least(d)
+        if t is .None {
+            return Option.Some(queued)
+        }
+        target_slot = t ?? 0
+        est_keep = 0
+    }
+    let est_need = prompt_len - est_keep + 1
+    let idle_reclaim: u64 = 0
+    let j: u64 = 0
+    while j < d.slots.len() {
+        if d.slots[j].active.is_none() && (j != target_slot || restore_snap || est_keep == 0) {
+            idle_reclaim += d.slots[j].cached.len()
+        }
+        j += 1
+    }
+    if free(d) + idle_reclaim + ServeBackend.pinned_tokens() < est_need {
+        if must_share {
+            return Option.Some(queued)
+        }
+        let events: Vec<Event> = []
+        events.push(Event.Error(SchedError.AtCapacity))
+        let id = queued.id
+        d.results.push(JobResult { id, events })
+        let Queued { place, .. } = queued
+        release_place(mut q, place)
+        return Option.None
+    }
+    let i: u64 = 0
+    let keep: u64 = 0
+    if restore_snap {
+        let k = snap_pick_idx ?? 0
+        i = target_slot
+        d.snap_clock += 1
+        d.snaps[k].used = d.snap_clock
+        let snap_id = d.snaps[k].id
+        let snap_tokens = d.snaps[k].tokens.clone()
+        if ServeBackend.restore(i, snap_id) {
+            d.slots[i].cached = snap_tokens
+            keep = snap_pick_len
+        } else {
+            ServeBackend.reset(i)
+            d.slots[i].cached.clear()
+            keep = 0
+        }
+    } else if slot_pick_idx.is_some() && slot_pick_len > 0 {
+        i = slot_pick_idx ?? 0
+        keep = slot_pick_len
+    } else {
+        i = target_slot
+        ServeBackend.reset(i)
+        d.slots[i].cached.clear()
+        keep = 0
+    }
+    let need = prompt_len - keep + 1
+    if make_room(mut d, need, Option.Some(i)) < need {
+        if must_share {
+            return Option.Some(queued)
+        }
+        let events: Vec<Event> = []
+        events.push(Event.Error(SchedError.AtCapacity))
+        let id = queued.id
+        d.results.push(JobResult { id, events })
+        let Queued { place, .. } = queued
+        release_place(mut q, place)
+        return Option.None
+    }
+    let Queued { id, job, cancel, place } = queued
+    release_place(mut q, place)
+    let seed = job.sampling.seed
+    d.slots[i].active = Option.Some(Active {
+        id
+        job
+        cancel
+        fed: keep
+        cached_tokens: keep
+        last: Option.None
+        n_gen: 0
+        rng: engine.sampler.Rng.new(seed)
+        pending: Vec.new()
+        text: ""
+        sent: 0
+        held_specials: Vec.new()
+        held_logprobs: Vec.new()
+        t0: std.sys.Clock.now()
+        t_first: Option.None
+        drafted: 0
+        accepted: 0
+        timing: StepTiming { steps: 0, rows: 0, draft_s: 0.0, verify_s: 0.0 }
+        events: Vec.new()
+    })
+    Option.None
+}
+
+priv fn make_room(mut d: Driver, rows: u64, keep: Option<u64>) -> u64 needs { ServeBackend } {
+    drop_snapshots(mut d, rows)
+    while free(d) < rows {
+        let best: Option<u64> = Option.None
+        let best_len: u64 = 0
+        let j: u64 = 0
+        while j < d.slots.len() {
+            let is_keep = match keep {
+                .Some(kp) => kp == j
+                .None => false
+            }
+            if !is_keep && d.slots[j].active.is_none() && !d.slots[j].cached.is_empty() {
+                let l = d.slots[j].cached.len()
+                if best.is_none() || l >= best_len {
+                    best = Option.Some(j)
+                    best_len = l
+                }
+            }
+            j += 1
+        }
+        match best {
+            .Some(j) => {
+                ServeBackend.reset(j)
+                d.slots[j].cached.clear()
+            }
+            .None => break
+        }
+    }
+    drop_snapshots(mut d, rows)
+    free(d)
+}
+
+priv fn drop_snapshots(mut d: Driver, rows: u64) needs { ServeBackend } {
+    while free(d) < rows {
+        let pick = pick_snapshot_to_drop(d)
+        match pick {
+            .Some(idx) => {
+                match try { std.Vec.remove(mut d.snaps, idx)? } {
+                    .Ok(gone) => ServeBackend.drop_snapshot(gone.id)
+                    .Err(_) => break
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn pick_snapshot_to_drop(d: Driver) -> Option<u64> needs { ServeBackend } {
+    let best: Option<u64> = Option.None
+    let best_used: u64 = 0
+    let i: u64 = 0
+    while i < d.snaps.len() {
+        if ServeBackend.snapshot_free_tokens(d.snaps[i].id) > 0 {
+            if best.is_none() || d.snaps[i].used < best_used {
+                best = Option.Some(i)
+                best_used = d.snaps[i].used
+            }
+        }
+        i += 1
+    }
+    if best.is_some() {
+        return best
+    }
+    if ServeBackend.pinned_tokens() == 0 {
+        return Option.None
+    }
+    let shared: Option<u64> = Option.None
+    let shared_used: u64 = 0
+    i = 0
+    while i < d.snaps.len() {
+        if ServeBackend.snapshot_shares(d.snaps[i].id) {
+            if shared.is_none() || d.snaps[i].used < shared_used {
+                shared = Option.Some(i)
+                shared_used = d.snaps[i].used
+            }
+        }
+        i += 1
+    }
+    if shared.is_some() {
+        return shared
+    }
+    let lru: Option<u64> = Option.None
+    let lru_used: u64 = 0
+    i = 0
+    while i < d.snaps.len() {
+        if lru.is_none() || d.snaps[i].used < lru_used {
+            lru = Option.Some(i)
+            lru_used = d.snaps[i].used
+        }
+        i += 1
+    }
+    lru
+}
+
+priv fn snapshot_slot(mut d: Driver, i: u64) needs { ServeBackend } {
+    let cost = ServeBackend.snapshot_bytes()
+    let budget = ServeBackend.snapshot_budget()
+    if cost == 0 || cost > budget || d.slots[i].cached.is_empty() {
+        return
+    }
+    evict_snapshots(mut d, budget - cost)
+    let pos = d.slots[i].cached.len()
+    match ServeBackend.snapshot(i, pos) {
+        .Some(snap_id) => {
+            d.snap_clock += 1
+            let tokens = d.slots[i].cached.clone()
+            let used = d.snap_clock
+            d.snaps.push(Snapshot { id: snap_id, tokens, bytes: cost, used })
+        }
+        .None => {}
+    }
+}
+
+priv fn evict_snapshots(mut d: Driver, keep_bytes: u64) needs { ServeBackend } {
+    let total: u64 = 0
+    for s in d.snaps {
+        total += s.bytes
+    }
+    while total > keep_bytes {
+        let best: Option<u64> = Option.None
+        let best_used: u64 = 0
+        let i: u64 = 0
+        while i < d.snaps.len() {
+            if best.is_none() || d.snaps[i].used < best_used {
+                best = Option.Some(i)
+                best_used = d.snaps[i].used
+            }
+            i += 1
+        }
+        match best {
+            .Some(idx) => {
+                match try { std.Vec.remove(mut d.snaps, idx)? } {
+                    .Ok(gone) => {
+                        total -= gone.bytes
+                        ServeBackend.drop_snapshot(gone.id)
+                    }
+                    .Err(_) => break
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn tick(mut d: Driver) -> () needs { ServeBackend, std.sys.Clock } fails { SchedError } {
+    let prefilling: Vec<u64> = Vec.new()
+    let decoding: Vec<u64> = Vec.new()
+    let k: u64 = 0
+    while k < d.slots.len() {
+        if d.slots[k].active is .Some(a) {
+            if a.last.is_none() {
+                prefilling.push(k)
+            } else {
+                decoding.push(k)
+            }
+        }
+        k += 1
+    }
+    let do_prefill = !prefilling.is_empty() && (decoding.is_empty() || d.prefill_turn)
+    d.prefill_turn = !d.prefill_turn
+    if do_prefill {
+        let rows = if decoding.is_empty() { d.cfg.chunk } else { std.num.min(d.cfg.chunk, SHARED_CHUNK) }
+        try {
+            prefill(mut d, prefilling[0], rows)?
+        } catch { e => fail e }
+    } else if !decoding.is_empty() {
+        try {
+            decode(mut d, move decoding)?
+        } catch { e => fail e }
+    }
+    ()
+}
+
+priv fn prefill(mut d: Driver, i: u64, max_rows: u64) needs { ServeBackend, std.sys.Clock } fails { SchedError } {
+    let a_opt = std.mem.take(mut d.slots[i].active)
+    if a_opt is .Some(a) {
+        let want = std.num.min(max_rows, a.job.prompt.len() - a.fed)
+        let chunk = a.job.prompt.slice(a.fed, a.fed + want)
+        let is_final = a.fed + chunk.len() == a.job.prompt.len()
+        let mode = if is_final {
+            StepMode.PrefillLast(SampleTopK.for_job(a.job.sampling, a.job.logprobs))
+        } else {
+            StepMode.PrefillOnly
+        }
+        ServeBackend.prefill_len(a.job.prompt.len())
+        let groups: Vec<StepGroup> = []
+        groups.push(StepGroup { slot: i, tokens: chunk.clone(), mode })
+        let out = try {
+            ServeBackend.step(move groups)?
+        } catch { e => {
+            d.slots[i].active = Option.Some(move a)
+            fail e
+        } }
+        for t in chunk {
+            d.slots[i].cached.push(t)
+        }
+        a.fed += chunk.len()
+        if is_final {
+            assert !out.is_empty()
+            let row = out.len() - 1
+            let rng = a.rng
+            let (tok, logprob) = choose(mut rng, a.job, out[row], row)
+            a.rng = rng
+            a.t_first = Option.Some(std.sys.Clock.now())
+            d.slots[i].active = Option.Some(move a)
+            let toks: Vec<u32> = []
+            toks.push(tok)
+            let logprobs: Vec<engine.sampler.TokenLogprob> = []
+            if logprob is .Some(lp) {
+                logprobs.push(lp)
+            }
+            emit(mut d, i, move toks, move logprobs, 0)
+        } else {
+            d.slots[i].active = Option.Some(move a)
+        }
+    }
+    ()
+}
+
+priv fn decode(mut d: Driver, move slots: Vec<u64>) needs { ServeBackend, std.sys.Clock } fails { SchedError } {
+    let count = slots.len()
+    let n_draft_cap = std.num.min(d.cfg.draft_n, BMAX / count - 1)
+    let room = make_room(mut d, count * (1 + n_draft_cap), Option.None)
+    if room < count {
+        for i in slots {
+            finish(mut d, i, "length")
+        }
+        return
+    }
+    let n_draft = std.num.min(n_draft_cap, room / count - 1)
+    let sample_topk: SampleTopK = SampleTopK.None
+    let best_k: u64 = 0
+    let si: u64 = 0
+    while si < count {
+        let slot_i = slots[si]
+        let tk = if d.slots[slot_i].active is .Some(a) {
+            SampleTopK.for_job(a.job.sampling, a.job.logprobs)
+        } else {
+            SampleTopK.None
+        }
+        let kr = SampleTopK.k_req(tk)
+        if kr > best_k {
+            best_k = kr
+            sample_topk = tk
+        }
+        si += 1
+    }
+    let mode = if n_draft == 0 { StepMode.DecodeOne(sample_topk) } else { StepMode.VerifyAll(sample_topk) }
+    let lasts: Vec<DraftReq> = Vec.with_capacity(count)
+    si = 0
+    while si < count {
+        let slot_i = slots[si]
+        if d.slots[slot_i].active is .Some(a) {
+            if a.last is .Some(t) {
+                lasts.push(DraftReq { slot: slot_i, last: t })
+            }
+        }
+        si += 1
+    }
+    assert lasts.len() == count
+    let td = std.sys.Clock.now()
+    let drafts: Vec<Vec<u32>> = if n_draft > 0 {
+        try {
+            ServeBackend.draft(lasts.view_of(), n_draft)?
+        } catch { e => fail e }
+    } else {
+        let empty: Vec<Vec<u32>> = Vec.with_capacity(count)
+        let e: u64 = 0
+        while e < count {
+            empty.push(Vec.new())
+            e += 1
+        }
+        empty
+    }
+    let draft_s = (std.sys.Clock.now() - td).to_f64() / 1000000000.0
+    let rows: Vec<Vec<u32>> = Vec.with_capacity(count)
+    let k: u64 = 0
+    while k < count {
+        let row: Vec<u32> = Vec.with_capacity(1 + drafts[k].len())
+        row.push(lasts[k].last)
+        for t in drafts[k] {
+            row.push(t)
+        }
+        rows.push(move row)
+        k += 1
+    }
+    let groups: Vec<StepGroup> = Vec.with_capacity(count)
+    k = 0
+    while k < count {
+        groups.push(StepGroup { slot: slots[k], tokens: rows[k].clone(), mode })
+        k += 1
+    }
+    let tv = std.sys.Clock.now()
+    let out = try {
+        ServeBackend.step(move groups)?
+    } catch { e => fail e }
+    let verify_s = (std.sys.Clock.now() - tv).to_f64() / 1000000000.0
+    let row0: u64 = 0
+    k = 0
+    while k < count {
+        let i = slots[k]
+        let r_len = rows[k].len()
+        let d_len = drafts[k].len()
+        let a_opt = std.mem.take(mut d.slots[i].active)
+        if a_opt is .Some(a) {
+            StepTiming.add(mut a.timing, r_len, draft_s, verify_s)
+            let toks: Vec<u32> = Vec.with_capacity(r_len)
+            let logprobs: Vec<engine.sampler.TokenLogprob> = Vec.with_capacity(r_len)
+            let rng = a.rng
+            let j: u64 = 0
+            while j < r_len {
+                let (t, logprob) = choose(mut rng, a.job, out[row0 + j], row0 + j)
+                toks.push(t)
+                if logprob is .Some(lp) {
+                    logprobs.push(lp)
+                }
+                if j >= d_len || drafts[k][j] != t {
+                    break
+                }
+                j += 1
+            }
+            a.rng = rng
+            a.drafted += d_len
+            if n_draft == 0 {
+                d.slots[i].cached.push(rows[k][0])
+            }
+            d.slots[i].active = Option.Some(move a)
+            let step_rows = if n_draft == 0 { 0 } else { r_len }
+            emit(mut d, i, move toks, move logprobs, step_rows)
+        }
+        row0 += r_len
+        k += 1
+    }
+    ()
+}
+
+priv fn emit(mut d: Driver, i: u64, move toks: Vec<u32>, move logprobs: Vec<engine.sampler.TokenLogprob>, step_rows: u64) needs { ServeBackend, std.sys.Clock } {
+    let a_opt = std.mem.take(mut d.slots[i].active)
+    if a_opt is .Some(a) {
+        let prev_last = a.last
+        let finish_reason: Option<str> = Option.None
+        let used: u64 = 0
+        let lp_next: u64 = 0
+        let n_toks = toks.len()
+        while used < n_toks {
+            let t = toks[used]
+            used += 1
+            let logprob: Option<engine.sampler.TokenLogprob> = if lp_next < logprobs.len() {
+                let lp = logprobs[lp_next].clone()
+                lp_next += 1
+                Option.Some(lp)
+            } else {
+                Option.None
+            }
+            if d.stop_ids.contains(t) {
+                finish_reason = Option.Some("stop")
+                break
+            }
+            a.n_gen += 1
+            match d.tok.token_kind(t) {
+                .Normal => {
+                    if logprob is .Some(lp) {
+                        let start = a.text.len() + a.pending.len()
+                        a.held_logprobs.push(HeldLogprob { start, logprob: lp })
+                    }
+                    let data = d.tok.decode_id(t)
+                    a.pending.push_bytes(data.view_of())
+                }
+                .Special => {
+                    flush_all_utf8(mut a)
+                    let start = a.text.len()
+                    if logprob is .Some(lp) {
+                        a.held_logprobs.push(HeldLogprob { start, logprob: lp })
+                    }
+                    let data = d.tok.decode_id(t)
+                    let piece = std.text.from_utf8_lossy(data.view_of())
+                    a.text.push(piece)
+                    let end = a.text.len()
+                    if end > start {
+                        a.held_specials.push(SpecialSpan { start, end, id: t })
+                    }
+                }
+                .SilentControl => {
+                    if logprob is .Some(lp) {
+                        let start = a.text.len() + a.pending.len()
+                        a.held_logprobs.push(HeldLogprob { start, logprob: lp })
+                    }
+                }
+            }
+            a.last = Option.Some(t)
+            if a.n_gen >= a.job.max_tokens {
+                finish_reason = Option.Some("length")
+                break
+            }
+        }
+        if step_rows > 0 {
+            ServeBackend.accept(i, used)
+            a.accepted += used - 1
+            if prev_last is .Some(p) {
+                d.slots[i].cached.push(p)
+            }
+            let c: u64 = 0
+            while c + 1 < used {
+                d.slots[i].cached.push(toks[c])
+                c += 1
+            }
+        }
+        drain_complete_utf8(mut a)
+        let hold: u64 = 0
+        for s in a.job.stop {
+            if s.len() > hold {
+                hold = s.len()
+            }
+        }
+        let found: Option<u64> = Option.None
+        for s in a.job.stop {
+            match try { std.text.find_from(a.text, s, a.sent)? } {
+                .Ok(at) => {
+                    let rel = at - a.sent
+                    if found is .None || rel < (found ?? 0) {
+                        found = Option.Some(rel)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        if found is .Some(pos) {
+            let kept = a.sent + pos
+            a.text = a.text[0..kept].clone()
+            a.pending.clear()
+            // Held logprobs and special spans are ascending in start/end offset.
+            let lp_keep: u64 = 0
+            while lp_keep < a.held_logprobs.len() && a.held_logprobs[lp_keep].start < kept {
+                lp_keep += 1
+            }
+            a.held_logprobs.truncate(lp_keep)
+            let sp_keep: u64 = 0
+            while sp_keep < a.held_specials.len() && a.held_specials[sp_keep].end <= kept {
+                sp_keep += 1
+            }
+            a.held_specials.truncate(sp_keep)
+            finish_reason = Option.Some("stop")
+        }
+        let upto = if finish_reason.is_some() {
+            a.text.len()
+        } else {
+            let held = a.text.len().saturating_sub(hold)
+            if held > a.sent { held } else { a.sent }
+        }
+        while !a.text.is_char_boundary(upto) {
+            upto -= 1
+        }
+        let sp_i: u64 = 0
+        let cut_to: Option<u64> = Option.None
+        while sp_i < a.held_specials.len() {
+            let span = a.held_specials[sp_i]
+            if span.start < upto && upto < span.end {
+                let floor = if span.start > a.sent { span.start } else { a.sent }
+                cut_to = Option.Some(floor)
+                break
+            }
+            sp_i += 1
+        }
+        if cut_to is .Some(c) {
+            upto = c
+        }
+        let due: u64 = 0
+        while due < a.held_logprobs.len() && a.held_logprobs[due].start < upto {
+            due += 1
+        }
+        if due > 0 {
+            let batch: Vec<engine.sampler.TokenLogprob> = Vec.with_capacity(due)
+            let b: u64 = 0
+            while b < due {
+                batch.push(a.held_logprobs[b].logprob.clone())
+                b += 1
+            }
+            a.held_logprobs.drop_front(due)
+            a.events.push(Event.Logprobs(batch))
+        }
+        if upto > a.sent {
+            let _ = emit_slices(mut a, upto)
+        }
+        d.slots[i].active = Option.Some(move a)
+        if finish_reason is .Some(reason) {
+            finish(mut d, i, reason)
+        }
+    }
+}
+
+priv fn emit_slices(mut a: Active, upto: u64) -> bool {
+    let cursor = a.sent
+    loop {
+        if a.held_specials.is_empty() {
+            break
+        }
+        let span = a.held_specials[0]
+        if span.end > upto {
+            break
+        }
+        a.held_specials.drop_front(1)
+        if span.start > cursor {
+            let piece = a.text[cursor..span.start].clone()
+            a.events.push(Event.Text(piece))
+        }
+        let piece = a.text[span.start..span.end].clone()
+        a.events.push(Event.Special { id: span.id, text: piece })
+        cursor = span.end
+    }
+    if cursor < upto {
+        let piece = a.text[cursor..upto].clone()
+        a.events.push(Event.Text(piece))
+    }
+    a.sent = upto
+    true
+}
+
+priv fn finish(mut d: Driver, i: u64, move reason: str) needs { ServeBackend, std.sys.Clock } {
+    let a_opt = std.mem.take(mut d.slots[i].active)
+    if a_opt is .Some(a) {
+        if reason != "abort" {
+            flush_all_utf8(mut a)
+            if !a.held_logprobs.is_empty() {
+                let rest: Vec<engine.sampler.TokenLogprob> = Vec.with_capacity(a.held_logprobs.len())
+                let hi: u64 = 0
+                while hi < a.held_logprobs.len() {
+                    rest.push(a.held_logprobs[hi].logprob.clone())
+                    hi += 1
+                }
+                a.held_logprobs.clear()
+                a.events.push(Event.Logprobs(rest))
+            }
+            if a.sent < a.text.len() {
+                let end = a.text.len()
+                let _ = emit_slices(mut a, end)
+            }
+        }
+        let now = std.sys.Clock.now()
+        let t_first = match a.t_first {
+            .Some(v) => v
+            .None => now
+        }
+        let decode_s = (now - t_first).to_f64() / 1000000000.0
+        let prefill_s = (t_first - a.t0).to_f64() / 1000000000.0
+        let line = StepTiming.report(a.timing, a.drafted, a.accepted, a.n_gen, decode_s)
+        d.stats_reports.push(line)
+        a.events.push(Event.Done(Done {
+            finish_reason: reason
+            prompt_tokens: a.job.prompt.len()
+            cached_tokens: a.cached_tokens
+            completion_tokens: a.n_gen
+            prefill_s
+            decode_s
+            drafted: a.drafted
+            accepted: a.accepted
+        }))
+        let id = a.id
+        let last_some = a.last.is_some()
+        let events = std.mem.take(mut a.events)
+        d.results.push(JobResult { id, events })
+        if last_some {
+            snapshot_slot(mut d, i)
+        }
+    }
+}
+
+priv fn choose(mut rng: engine.sampler.Rng, job: Job, out: RowOut, row: u64) -> (u32, Option<engine.sampler.TokenLogprob>) needs { ServeBackend } {
+    let sampling = job.sampling
+    let logprobs = job.logprobs
+    let greedy = sampling.greedy()
+    if greedy && logprobs.is_none() {
+        return (out.token, Option.None)
+    }
+    if !greedy && logprobs.is_none() {
+        match ServeBackend.sample_row(row, sampling, mut rng) {
+            .Some(token) => return (token, Option.None)
+            .None => {}
+        }
+    }
+    let logits = ServeBackend.logits(row)
+    let token = if greedy { out.token } else { engine.sampler.sample(logits.view_of(), sampling, mut rng) }
+    let logprob: Option<engine.sampler.TokenLogprob> = match logprobs {
+        .Some(top_n) => Option.Some(engine.sampler.token_logprob(logits.view_of(), token, top_n))
+        .None => Option.None
+    }
+    (token, logprob)
+}
+
+@derive(Copy)
+priv struct Utf8Err {
+    valid_up_to: u64
+    error_len: Option<u64>
+}
+
+// Matches `std::str::from_utf8`'s `Utf8Error::{valid_up_to, error_len}` (Rust core's
+// validation rules: `error_len` is None only for a valid prefix cut off by end of input).
+priv fn utf8_err(bytes: [u8]) -> Option<Utf8Err> {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            i += 1
+        } else if b >= 0xC2 && b <= 0xDF {
+            if i + 1 >= n {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.None })
+            }
+            let b1 = bytes[i + 1]
+            if b1 < 0x80 || b1 > 0xBF {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(1) })
+            }
+            i += 2
+        } else if b >= 0xE0 && b <= 0xEF {
+            let lo: u8 = if b == 0xE0 { 0xA0 } else { 0x80 }
+            let hi: u8 = if b == 0xED { 0x9F } else { 0xBF }
+            if i + 1 >= n {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.None })
+            }
+            let b1 = bytes[i + 1]
+            if b1 < lo || b1 > hi {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(1) })
+            }
+            if i + 2 >= n {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.None })
+            }
+            let b2 = bytes[i + 2]
+            if b2 < 0x80 || b2 > 0xBF {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(2) })
+            }
+            i += 3
+        } else if b >= 0xF0 && b <= 0xF4 {
+            let lo: u8 = if b == 0xF0 { 0x90 } else { 0x80 }
+            let hi: u8 = if b == 0xF4 { 0x8F } else { 0xBF }
+            if i + 1 >= n {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.None })
+            }
+            let b1 = bytes[i + 1]
+            if b1 < lo || b1 > hi {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(1) })
+            }
+            if i + 2 >= n {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.None })
+            }
+            let b2 = bytes[i + 2]
+            if b2 < 0x80 || b2 > 0xBF {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(2) })
+            }
+            if i + 3 >= n {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.None })
+            }
+            let b3 = bytes[i + 3]
+            if b3 < 0x80 || b3 > 0xBF {
+                return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(3) })
+            }
+            i += 4
+        } else {
+            return Option.Some(Utf8Err { valid_up_to: i, error_len: Option.Some(1) })
+        }
+    }
+    Option.None
+}
+
+priv fn drain_complete_utf8(mut a: Active) {
+    loop {
+        if a.pending.is_empty() {
+            break
+        }
+        match utf8_err(a.pending.view_of()) {
+            .None => {
+                let piece = std.text.from_utf8_lossy(a.pending.view_of())
+                a.text.push(piece)
+                a.pending.clear()
+                break
+            }
+            .Some(err) => {
+                let step = err.valid_up_to + (err.error_len ?? 0)
+                if step == 0 {
+                    break
+                }
+                let piece = std.text.from_utf8_lossy(a.pending.view_range(0, step))
+                a.text.push(piece)
+                a.pending.drop_front(step)
+            }
+        }
+    }
+}
+
+priv fn flush_all_utf8(mut a: Active) {
+    if !a.pending.is_empty() {
+        let piece = std.text.from_utf8_lossy(a.pending.view_of())
+        a.text.push(piece)
+        a.pending.clear()
+    }
+}

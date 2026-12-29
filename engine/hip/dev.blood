@@ -1,0 +1,801 @@
+namespace engine.hip
+
+// Port of the device half of 1337-engine's `src/hip/mod.rs`: streams, events, captured graphs,
+// device and host-mapped buffers, the scalar bound and the copy entry points.
+//
+// Ownership: Rust frees every allocation in `Drop`. Blood has no destructors, so each resource
+// type exposes an explicit consuming `close` (`stream_destroy` / `event_destroy` keep their
+// Rust names) that the owner calls once, normally through `defer`:
+//
+//     let b = DevBuf.new<f32>(len)
+//     defer DevBuf.close(b)
+//
+// The buffer types and `CapturedGraph` are affine (not `linear`): Blood still derives a
+// structural `.clone()` from their `Copy` fields, and cloning one would duplicate the device
+// handle, so never clone a buffer or a captured graph. (`Stream` and `Event` are plain `Copy`
+// handles, copied freely as the Rust `*mut c_void` aliases were.)
+//
+// Rust's `unsafe fn`s (`upload`, `upload_at`, `download`, `download_ptr`, `copy_d2d`,
+// `copy_peer`, `upload_raw`, `download_raw`, `stream_destroy`, `CapturedGraph.capture`/`launch`)
+// carry `needs { std.Unsafe }` so the caller opts in the way Rust's `unsafe` block demands;
+// the safe-in-Rust methods need only the `HipRt` capability.
+//
+// Typed dispatch: a typed device pointer (`std.ffi.MutPtr<T>`) cannot be cast to another
+// element type without `std.Unsafe`, and a host slice reaches C only as `@ptr x: [T]` on a
+// parameter of the matching element type. `DeviceScalar` therefore has pure methods that pack
+// the typed pointer, host slice and device pointer into the `Typed*` enums below; the generic
+// buffer methods match on those enums and call the matching typed `HipRt` declaration, keeping
+// every cast out of the safe API. `ScalarKind` picks the allocation family the same way.
+
+/// Element kinds `DeviceScalar` covers (Rust's sealed `scalar` list).
+@derive(Copy)
+pub enum ScalarKind {
+    U8
+    I8
+    U16
+    I32
+    U32
+    I64
+    U64
+    F32
+}
+
+/// A typed device pointer, tagged by element type.
+pub enum TypedPtr {
+    U8(std.ffi.MutPtr<u8>)
+    I8(std.ffi.MutPtr<i8>)
+    U16(std.ffi.MutPtr<u16>)
+    I32(std.ffi.MutPtr<i32>)
+    U32(std.ffi.MutPtr<u32>)
+    I64(std.ffi.MutPtr<i64>)
+    U64(std.ffi.MutPtr<u64>)
+    F32(std.ffi.MutPtr<f32>)
+}
+
+/// A typed device pointer paired with the host slice to upload from.
+pub enum TypedCopyIn {
+    U8(std.ffi.MutPtr<u8>, [u8])
+    I8(std.ffi.MutPtr<i8>, [i8])
+    U16(std.ffi.MutPtr<u16>, [u16])
+    I32(std.ffi.MutPtr<i32>, [i32])
+    U32(std.ffi.MutPtr<u32>, [u32])
+    I64(std.ffi.MutPtr<i64>, [i64])
+    U64(std.ffi.MutPtr<u64>, [u64])
+    F32(std.ffi.MutPtr<f32>, [f32])
+}
+
+/// The host slice to download into paired with the typed device pointer to read.
+pub enum TypedCopyOut {
+    U8([u8], std.ffi.Ptr<u8>)
+    I8([i8], std.ffi.Ptr<i8>)
+    U16([u16], std.ffi.Ptr<u16>)
+    I32([i32], std.ffi.Ptr<i32>)
+    U32([u32], std.ffi.Ptr<u32>)
+    I64([i64], std.ffi.Ptr<i64>)
+    U64([u64], std.ffi.Ptr<u64>)
+    F32([f32], std.ffi.Ptr<f32>)
+}
+
+/// Kernel scalar types with no ownership and no invalid bit patterns (Rust's `DeviceScalar`).
+///
+/// The six methods beyond Rust's empty marker trait are the typed-dispatch seam described at
+/// the top of this file; every method is pure, so an `impl` per scalar stays capability-free.
+pub trait DeviceScalar {
+    /// `size_of::<Self>()` in bytes.
+    fn width() -> u64
+    /// The tag the allocation families dispatch on.
+    fn kind() -> ScalarKind
+    /// Tag a device pointer of this element type.
+    fn wrap_ptr(p: std.ffi.MutPtr<Self>) -> TypedPtr
+    /// Recover the typed device pointer `wrap_ptr` tagged (traps on a mismatched tag).
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<Self>
+    /// Pair a destination device pointer with the host slice to upload.
+    fn pack_in(dst: std.ffi.MutPtr<Self>, xs: [Self]) -> TypedCopyIn from { xs }
+    /// Pair the host slice to download into with a source device pointer.
+    fn pack_out(mut xs: [Self], src: std.ffi.Ptr<Self>) -> TypedCopyOut from { xs }
+}
+
+/// Trap: a `TypedPtr` tag disagreed with the scalar type recovering it (pack/unpack mismatch).
+priv fn bad_ptr_tag<T>() -> std.ffi.MutPtr<T> {
+    assert false
+    std.ffi.MutPtr.null<T>()
+}
+
+impl DeviceScalar for u8 {
+    fn width() -> u64 { std.mem.size_of<u8>() }
+    fn kind() -> ScalarKind { ScalarKind.U8 }
+    fn wrap_ptr(p: std.ffi.MutPtr<u8>) -> TypedPtr { TypedPtr.U8(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<u8> {
+        match t {
+            .U8(p) => p,
+            _ => bad_ptr_tag<u8>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<u8>, xs: [u8]) -> TypedCopyIn { TypedCopyIn.U8(dst, xs) }
+    fn pack_out(mut xs: [u8], src: std.ffi.Ptr<u8>) -> TypedCopyOut { TypedCopyOut.U8(xs, src) }
+}
+
+impl DeviceScalar for i8 {
+    fn width() -> u64 { std.mem.size_of<i8>() }
+    fn kind() -> ScalarKind { ScalarKind.I8 }
+    fn wrap_ptr(p: std.ffi.MutPtr<i8>) -> TypedPtr { TypedPtr.I8(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<i8> {
+        match t {
+            .I8(p) => p,
+            _ => bad_ptr_tag<i8>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<i8>, xs: [i8]) -> TypedCopyIn { TypedCopyIn.I8(dst, xs) }
+    fn pack_out(mut xs: [i8], src: std.ffi.Ptr<i8>) -> TypedCopyOut { TypedCopyOut.I8(xs, src) }
+}
+
+impl DeviceScalar for u16 {
+    fn width() -> u64 { std.mem.size_of<u16>() }
+    fn kind() -> ScalarKind { ScalarKind.U16 }
+    fn wrap_ptr(p: std.ffi.MutPtr<u16>) -> TypedPtr { TypedPtr.U16(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<u16> {
+        match t {
+            .U16(p) => p,
+            _ => bad_ptr_tag<u16>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<u16>, xs: [u16]) -> TypedCopyIn { TypedCopyIn.U16(dst, xs) }
+    fn pack_out(mut xs: [u16], src: std.ffi.Ptr<u16>) -> TypedCopyOut { TypedCopyOut.U16(xs, src) }
+}
+
+impl DeviceScalar for i32 {
+    fn width() -> u64 { std.mem.size_of<i32>() }
+    fn kind() -> ScalarKind { ScalarKind.I32 }
+    fn wrap_ptr(p: std.ffi.MutPtr<i32>) -> TypedPtr { TypedPtr.I32(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<i32> {
+        match t {
+            .I32(p) => p,
+            _ => bad_ptr_tag<i32>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<i32>, xs: [i32]) -> TypedCopyIn { TypedCopyIn.I32(dst, xs) }
+    fn pack_out(mut xs: [i32], src: std.ffi.Ptr<i32>) -> TypedCopyOut { TypedCopyOut.I32(xs, src) }
+}
+
+impl DeviceScalar for u32 {
+    fn width() -> u64 { std.mem.size_of<u32>() }
+    fn kind() -> ScalarKind { ScalarKind.U32 }
+    fn wrap_ptr(p: std.ffi.MutPtr<u32>) -> TypedPtr { TypedPtr.U32(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<u32> {
+        match t {
+            .U32(p) => p,
+            _ => bad_ptr_tag<u32>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<u32>, xs: [u32]) -> TypedCopyIn { TypedCopyIn.U32(dst, xs) }
+    fn pack_out(mut xs: [u32], src: std.ffi.Ptr<u32>) -> TypedCopyOut { TypedCopyOut.U32(xs, src) }
+}
+
+impl DeviceScalar for i64 {
+    fn width() -> u64 { std.mem.size_of<i64>() }
+    fn kind() -> ScalarKind { ScalarKind.I64 }
+    fn wrap_ptr(p: std.ffi.MutPtr<i64>) -> TypedPtr { TypedPtr.I64(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<i64> {
+        match t {
+            .I64(p) => p,
+            _ => bad_ptr_tag<i64>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<i64>, xs: [i64]) -> TypedCopyIn { TypedCopyIn.I64(dst, xs) }
+    fn pack_out(mut xs: [i64], src: std.ffi.Ptr<i64>) -> TypedCopyOut { TypedCopyOut.I64(xs, src) }
+}
+
+impl DeviceScalar for u64 {
+    fn width() -> u64 { std.mem.size_of<u64>() }
+    fn kind() -> ScalarKind { ScalarKind.U64 }
+    fn wrap_ptr(p: std.ffi.MutPtr<u64>) -> TypedPtr { TypedPtr.U64(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<u64> {
+        match t {
+            .U64(p) => p,
+            _ => bad_ptr_tag<u64>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<u64>, xs: [u64]) -> TypedCopyIn { TypedCopyIn.U64(dst, xs) }
+    fn pack_out(mut xs: [u64], src: std.ffi.Ptr<u64>) -> TypedCopyOut { TypedCopyOut.U64(xs, src) }
+}
+
+impl DeviceScalar for f32 {
+    fn width() -> u64 { std.mem.size_of<f32>() }
+    fn kind() -> ScalarKind { ScalarKind.F32 }
+    fn wrap_ptr(p: std.ffi.MutPtr<f32>) -> TypedPtr { TypedPtr.F32(p) }
+    fn unwrap_ptr(t: TypedPtr) -> std.ffi.MutPtr<f32> {
+        match t {
+            .F32(p) => p,
+            _ => bad_ptr_tag<f32>()
+        }
+    }
+    fn pack_in(dst: std.ffi.MutPtr<f32>, xs: [f32]) -> TypedCopyIn { TypedCopyIn.F32(dst, xs) }
+    fn pack_out(mut xs: [f32], src: std.ffi.Ptr<f32>) -> TypedCopyOut { TypedCopyOut.F32(xs, src) }
+}
+
+/// `hipMalloc` for one scalar type, dispatched on `T.kind()`.
+priv fn alloc_ptr<T: DeviceScalar>(bytes: u64) -> std.ffi.MutPtr<T> needs { HipRt } {
+    let tagged = match T.kind() {
+        .U8 => {
+            let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+            ck(HipRt.hipMalloc_u8(mut p, bytes))
+            TypedPtr.U8(p)
+        }
+        .I8 => {
+            let p: std.ffi.MutPtr<i8> = std.ffi.MutPtr.null<i8>()
+            ck(HipRt.hipMalloc_i8(mut p, bytes))
+            TypedPtr.I8(p)
+        }
+        .U16 => {
+            let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.null<u16>()
+            ck(HipRt.hipMalloc_u16(mut p, bytes))
+            TypedPtr.U16(p)
+        }
+        .I32 => {
+            let p: std.ffi.MutPtr<i32> = std.ffi.MutPtr.null<i32>()
+            ck(HipRt.hipMalloc_i32(mut p, bytes))
+            TypedPtr.I32(p)
+        }
+        .U32 => {
+            let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.null<u32>()
+            ck(HipRt.hipMalloc_u32(mut p, bytes))
+            TypedPtr.U32(p)
+        }
+        .I64 => {
+            let p: std.ffi.MutPtr<i64> = std.ffi.MutPtr.null<i64>()
+            ck(HipRt.hipMalloc_i64(mut p, bytes))
+            TypedPtr.I64(p)
+        }
+        .U64 => {
+            let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.null<u64>()
+            ck(HipRt.hipMalloc_u64(mut p, bytes))
+            TypedPtr.U64(p)
+        }
+        .F32 => {
+            let p: std.ffi.MutPtr<f32> = std.ffi.MutPtr.null<f32>()
+            ck(HipRt.hipMalloc_f32(mut p, bytes))
+            TypedPtr.F32(p)
+        }
+    }
+    T.unwrap_ptr(tagged)
+}
+
+/// `hipExtMallocWithFlags` for one scalar type, dispatched on `T.kind()`.
+priv fn ext_alloc_ptr<T: DeviceScalar>(bytes: u64, flags: u32) -> std.ffi.MutPtr<T> needs { HipRt } {
+    let tagged = match T.kind() {
+        .U8 => {
+            let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+            ck(HipRt.hipExtMallocWithFlags_u8(mut p, bytes, flags))
+            TypedPtr.U8(p)
+        }
+        .I8 => {
+            let p: std.ffi.MutPtr<i8> = std.ffi.MutPtr.null<i8>()
+            ck(HipRt.hipExtMallocWithFlags_i8(mut p, bytes, flags))
+            TypedPtr.I8(p)
+        }
+        .U16 => {
+            let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.null<u16>()
+            ck(HipRt.hipExtMallocWithFlags_u16(mut p, bytes, flags))
+            TypedPtr.U16(p)
+        }
+        .I32 => {
+            let p: std.ffi.MutPtr<i32> = std.ffi.MutPtr.null<i32>()
+            ck(HipRt.hipExtMallocWithFlags_i32(mut p, bytes, flags))
+            TypedPtr.I32(p)
+        }
+        .U32 => {
+            let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.null<u32>()
+            ck(HipRt.hipExtMallocWithFlags_u32(mut p, bytes, flags))
+            TypedPtr.U32(p)
+        }
+        .I64 => {
+            let p: std.ffi.MutPtr<i64> = std.ffi.MutPtr.null<i64>()
+            ck(HipRt.hipExtMallocWithFlags_i64(mut p, bytes, flags))
+            TypedPtr.I64(p)
+        }
+        .U64 => {
+            let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.null<u64>()
+            ck(HipRt.hipExtMallocWithFlags_u64(mut p, bytes, flags))
+            TypedPtr.U64(p)
+        }
+        .F32 => {
+            let p: std.ffi.MutPtr<f32> = std.ffi.MutPtr.null<f32>()
+            ck(HipRt.hipExtMallocWithFlags_f32(mut p, bytes, flags))
+            TypedPtr.F32(p)
+        }
+    }
+    T.unwrap_ptr(tagged)
+}
+
+/// `hipFree` for one scalar type. `check` traps when the call fails (Rust's `FinegrainedBuf`
+/// `Drop` checks its `hipFree`); without it the code is dropped (Rust's `DevBuf` `Drop`).
+priv fn free_ptr<T: DeviceScalar>(p: std.ffi.MutPtr<T>, check: bool) needs { HipRt } {
+    let rc = match T.wrap_ptr(p) {
+        .U8(q) => HipRt.hipFree_u8(q),
+        .I8(q) => HipRt.hipFree_i8(q),
+        .U16(q) => HipRt.hipFree_u16(q),
+        .I32(q) => HipRt.hipFree_i32(q),
+        .U32(q) => HipRt.hipFree_u32(q),
+        .I64(q) => HipRt.hipFree_i64(q),
+        .U64(q) => HipRt.hipFree_u64(q),
+        .F32(q) => HipRt.hipFree_f32(q)
+    }
+    if check {
+        ck(rc)
+    }
+}
+
+/// `hipMemsetAsync(p, 0, bytes, s)` for one scalar type.
+priv fn memset_ptr<T: DeviceScalar>(p: std.ffi.MutPtr<T>, bytes: u64, s: Stream) needs { HipRt } {
+    match T.wrap_ptr(p) {
+        .U8(q) => ck(HipRt.hipMemsetAsync_u8(q, 0, bytes, s)),
+        .I8(q) => ck(HipRt.hipMemsetAsync_i8(q, 0, bytes, s)),
+        .U16(q) => ck(HipRt.hipMemsetAsync_u16(q, 0, bytes, s)),
+        .I32(q) => ck(HipRt.hipMemsetAsync_i32(q, 0, bytes, s)),
+        .U32(q) => ck(HipRt.hipMemsetAsync_u32(q, 0, bytes, s)),
+        .I64(q) => ck(HipRt.hipMemsetAsync_i64(q, 0, bytes, s)),
+        .U64(q) => ck(HipRt.hipMemsetAsync_u64(q, 0, bytes, s)),
+        .F32(q) => ck(HipRt.hipMemsetAsync_f32(q, 0, bytes, s))
+    }
+}
+
+/// `hipMemcpyAsync(p, data.as_ptr(), bytes, HOST_TO_DEVICE, s)` for one scalar type.
+///
+/// `upload` (Rust `unsafe fn`) and `from_slice` (which synchronizes before returning) are the
+/// public entry points; the primitive itself needs only `HipRt`.
+priv fn copy_in_ptr<T: DeviceScalar>(p: std.ffi.MutPtr<T>, data: [T], bytes: u64, s: Stream) needs { HipRt } {
+    match T.pack_in(p, data) {
+        .U8(dst, xs) => ck(HipRt.hipMemcpy_h2d_u8(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .I8(dst, xs) => ck(HipRt.hipMemcpy_h2d_i8(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .U16(dst, xs) => ck(HipRt.hipMemcpy_h2d_u16(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .I32(dst, xs) => ck(HipRt.hipMemcpy_h2d_i32(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .U32(dst, xs) => ck(HipRt.hipMemcpy_h2d_u32(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .I64(dst, xs) => ck(HipRt.hipMemcpy_h2d_i64(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .U64(dst, xs) => ck(HipRt.hipMemcpy_h2d_u64(dst, xs, bytes, HOST_TO_DEVICE, s)),
+        .F32(dst, xs) => ck(HipRt.hipMemcpy_h2d_f32(dst, xs, bytes, HOST_TO_DEVICE, s))
+    }
+}
+
+/// `hipMemcpyAsync(dst.as_mut_ptr(), src, bytes, DEVICE_TO_HOST, s)` for one scalar type.
+///
+/// The public entry points take the host destination as a `mut` slice, which enforces
+/// exclusivity at the call site, but Blood cannot re-borrow a `mut` slice out of an enum
+/// payload, so the typed `d2h` declarations in `rt.blood` take the destination as a read `@ptr`
+/// view and Blood emits `ptr readonly` on that call argument. `@inline(never)` keeps that
+/// attribute inside this helper, which never reads or writes the destination itself: an
+/// optimized caller therefore cannot forward a load or store across the queued copy (verified
+/// in emitted IR: without it, LLVM folded a destination read to its pre-copy value).
+@inline(never)
+priv fn copy_out_ptr<T: DeviceScalar>(mut dst: [T], src: std.ffi.Ptr<T>, bytes: u64, s: Stream) needs { HipRt } {
+    match T.pack_out(mut dst, src) {
+        .U8(xs, p) => ck(HipRt.hipMemcpy_d2h_u8(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .I8(xs, p) => ck(HipRt.hipMemcpy_d2h_i8(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .U16(xs, p) => ck(HipRt.hipMemcpy_d2h_u16(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .I32(xs, p) => ck(HipRt.hipMemcpy_d2h_i32(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .U32(xs, p) => ck(HipRt.hipMemcpy_d2h_u32(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .I64(xs, p) => ck(HipRt.hipMemcpy_d2h_i64(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .U64(xs, p) => ck(HipRt.hipMemcpy_d2h_u64(xs, p, bytes, DEVICE_TO_HOST, s)),
+        .F32(xs, p) => ck(HipRt.hipMemcpy_d2h_f32(xs, p, bytes, DEVICE_TO_HOST, s))
+    }
+}
+
+/// `hipHostGetDevicePointer` for one scalar type, dispatched on `T.kind()`.
+priv fn host_dev_ptr<T: DeviceScalar>(host: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<T> needs { HipRt } fails { HipError } {
+    let tagged = match T.kind() {
+        .U8 => {
+            let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+            let rc = HipRt.hipHostGetDevicePointer_u8(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.U8(p)
+        }
+        .I8 => {
+            let p: std.ffi.MutPtr<i8> = std.ffi.MutPtr.null<i8>()
+            let rc = HipRt.hipHostGetDevicePointer_i8(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.I8(p)
+        }
+        .U16 => {
+            let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.null<u16>()
+            let rc = HipRt.hipHostGetDevicePointer_u16(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.U16(p)
+        }
+        .I32 => {
+            let p: std.ffi.MutPtr<i32> = std.ffi.MutPtr.null<i32>()
+            let rc = HipRt.hipHostGetDevicePointer_i32(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.I32(p)
+        }
+        .U32 => {
+            let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.null<u32>()
+            let rc = HipRt.hipHostGetDevicePointer_u32(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.U32(p)
+        }
+        .I64 => {
+            let p: std.ffi.MutPtr<i64> = std.ffi.MutPtr.null<i64>()
+            let rc = HipRt.hipHostGetDevicePointer_i64(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.I64(p)
+        }
+        .U64 => {
+            let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.null<u64>()
+            let rc = HipRt.hipHostGetDevicePointer_u64(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.U64(p)
+        }
+        .F32 => {
+            let p: std.ffi.MutPtr<f32> = std.ffi.MutPtr.null<f32>()
+            let rc = HipRt.hipHostGetDevicePointer_f32(mut p, host, 0)
+            if rc != 0 {
+                fail HipError.HostGetDevicePointer { rc: rc }
+            }
+            TypedPtr.F32(p)
+        }
+    }
+    std.ffi.Ptr.as_const<T>(T.unwrap_ptr(tagged))
+}
+
+/// Create a HIP stream on the active device.
+pub fn stream_create() -> Stream needs { HipRt } {
+    let raw: u64 = 0
+    ck(HipRt.hipStreamCreate(mut raw))
+    Stream.from_raw(raw)
+}
+
+/// Destroy a stream created by `stream_create`.
+///
+/// Rust marks this function `unsafe` (the caller must ensure no later submissions); Blood spells
+/// that as `needs { std.Unsafe }`. Rust destroys it through an explicit call, not `Drop`.
+pub fn stream_destroy(s: Stream) needs { HipRt, std.Unsafe } {
+    ck(HipRt.hipStreamDestroy(s))
+}
+
+/// Wait for every operation queued on `s`.
+pub fn sync(s: Stream) needs { HipRt } {
+    ck(HipRt.hipStreamSynchronize(s))
+}
+
+/// Create a timing-enabled HIP event.
+pub fn event_create() -> Event needs { HipRt } {
+    let raw: u64 = 0
+    ck(HipRt.hipEventCreate(mut raw))
+    Event.from_raw(raw)
+}
+
+/// Create an event with `HIP_EVENT_DISABLE_TIMING` (cheaper record/wait, no elapsed time).
+pub fn event_create_notiming() -> Event needs { HipRt } {
+    let raw: u64 = 0
+    ck(HipRt.hipEventCreateWithFlags(mut raw, HIP_EVENT_DISABLE_TIMING))
+    Event.from_raw(raw)
+}
+
+/// Destroy an event. Rust destroys events through an explicit `event_destroy` call, not `Drop`.
+pub fn event_destroy(e: Event) needs { HipRt } {
+    ck(HipRt.hipEventDestroy(e))
+}
+
+/// Record `e` on `s`.
+pub fn event_record(e: Event, s: Stream) needs { HipRt } {
+    ck(HipRt.hipEventRecord(e, s))
+}
+
+/// Make `s` wait for `e` (flags 0).
+pub fn stream_wait_event(s: Stream, e: Event) needs { HipRt } {
+    ck(HipRt.hipStreamWaitEvent(s, e, 0))
+}
+
+/// Milliseconds between two recorded events; synchronizes `stop` first.
+pub fn event_elapsed_ms(start: Event, stop: Event) -> f32 needs { HipRt } {
+    let ms: f32 = 0.0
+    ck(HipRt.hipEventSynchronize(stop))
+    ck(HipRt.hipEventElapsedTime(mut ms, start, stop))
+    ms
+}
+
+/// Owned instantiated HIP graph captured from a stream.
+///
+/// Replaying the graph executes the captured kernel sequence against the same device pointers
+/// recorded during capture.
+///
+/// Rust frees the executable graph in `Drop`; Blood has no destructor, so the owner must call
+/// `CapturedGraph.close` once when the graph is no longer launched.
+pub struct CapturedGraph {
+    priv dev: i32
+    priv exec: GraphExec
+}
+
+/// Capture the operations `record` enqueues on `s` and instantiate an executable graph.
+///
+/// The closure's own capabilities are charged to the caller of `capture`, which must hold
+/// whatever the recorded launches need.
+///
+/// Rust marks this function `unsafe` (every device allocation the recording references must
+/// outlive the graph, and `s` must be idle and not already capturing); Blood spells that as
+/// `needs { std.Unsafe }`.
+pub fn CapturedGraph.capture(s: Stream, record: Stream -> ()) -> CapturedGraph needs { HipRt, std.Unsafe } {
+    let dev: i32 = 0
+    ck(HipRt.hipGetDevice(mut dev))
+    ck(HipRt.hipStreamBeginCapture(s, STREAM_CAPTURE_MODE_THREAD_LOCAL))
+    record(s)
+    let graph_raw: u64 = 0
+    ck(HipRt.hipStreamEndCapture(s, mut graph_raw))
+    let graph = Graph.from_raw(graph_raw)
+    let exec_raw: u64 = 0
+    ck(HipRt.hipGraphInstantiate(mut exec_raw, graph, 0, 0, 0))
+    ck(HipRt.hipGraphDestroy(graph))
+    CapturedGraph { dev: dev, exec: GraphExec.from_raw(exec_raw) }
+}
+
+/// Launch the captured graph on `s`.
+///
+/// Rust marks this function `unsafe` (all buffers referenced during capture must still be live
+/// and properly ordered on `s`); Blood spells that as `needs { std.Unsafe }`.
+pub fn CapturedGraph.launch(g: CapturedGraph, s: Stream) needs { HipRt, std.Unsafe } {
+    ck(HipRt.hipGraphLaunch(g.exec, s))
+}
+
+/// Release the instantiated graph on the device that captured it (Rust's `Drop` for
+/// `CapturedGraph`).
+pub fn CapturedGraph.close(move g: CapturedGraph) needs { HipRt } {
+    ck(HipRt.hipSetDevice(g.dev))
+    ck(HipRt.hipGraphExecDestroy(g.exec))
+}
+
+/// Owned device memory on whichever device was current when it was allocated.
+///
+/// Rust frees the allocation in `Drop`; call `DevBuf.close` exactly once instead (for example
+/// `defer DevBuf.close(b)`). Never `.clone()` a `DevBuf`: the structural clone copies the device
+/// pointer and the second `close` would free it twice.
+pub struct DevBuf<T: DeviceScalar> {
+    priv ptr: std.ffi.MutPtr<T>
+    priv len: u64
+}
+
+/// Allocate `len` elements. `len * size_of::<T>()` traps on overflow (Rust's
+/// `checked_mul(...).expect("allocation overflow")`), and at least one byte is allocated so a
+/// zero-length buffer still has a non-null device pointer.
+pub fn DevBuf.new<T: DeviceScalar>(len: u64) -> DevBuf<T> needs { HipRt } {
+    let bytes = std.num.max(len * T.width(), 1)
+    DevBuf { ptr: alloc_ptr<T>(bytes), len: len }
+}
+
+/// Allocate `len` zeroed elements on `s` (Rust: `new` followed by `zero`).
+pub fn DevBuf.zeroed<T: DeviceScalar>(len: u64, s: Stream) -> DevBuf<T> needs { HipRt } {
+    let b = DevBuf.new<T>(len)
+    DevBuf.zero<T>(b, s)
+    b
+}
+
+/// Allocate `data.len()` elements and upload `data` into them, synchronizing `s` before
+/// returning so the host slice may be dropped.
+pub fn DevBuf.from_slice<T: DeviceScalar>(data: [T], s: Stream) -> DevBuf<T> needs { HipRt } {
+    let b = DevBuf.new<T>(data.len())
+    copy_in_ptr<T>(b.ptr, data, data.len() * T.width(), s)
+    sync(s)
+    b
+}
+
+/// The device pointer behind the buffer (a launcher takes `std.ffi.Ptr.as_const(b.ptr())`).
+pub fn DevBuf.ptr<T: DeviceScalar>(b: DevBuf<T>) -> std.ffi.MutPtr<T> { b.ptr }
+
+/// The element count the buffer was allocated for.
+pub fn DevBuf.len<T: DeviceScalar>(b: DevBuf<T>) -> u64 { b.len }
+
+/// Zero every element on `s`.
+pub fn DevBuf.zero<T: DeviceScalar>(b: DevBuf<T>, s: Stream) needs { HipRt } {
+    let bytes = b.len * T.width()
+    if bytes > 0 {
+        memset_ptr<T>(b.ptr, bytes, s)
+    }
+}
+
+/// Zero `len` elements starting at element `offset` on `s`.
+pub fn DevBuf.zero_at<T: DeviceScalar>(b: DevBuf<T>, offset: u64, len: u64, s: Stream) needs { HipRt, std.Unsafe } {
+    assert offset + len <= b.len
+    let bytes = len * T.width()
+    if bytes > 0 {
+        memset_ptr<T>(b.ptr.add(offset), bytes, s)
+    }
+}
+
+/// Queue `data` into the buffer starting at element 0.
+///
+/// Rust marks this function `unsafe`: `s` must belong to this buffer's device and order
+/// conflicting device accesses, and both the allocation and `data` must stay live and `data`
+/// unmodified until `s` completes the copy.
+pub fn DevBuf.upload<T: DeviceScalar>(b: DevBuf<T>, data: [T], s: Stream) needs { HipRt, std.Unsafe } {
+    assert data.len() <= b.len
+    copy_in_ptr<T>(b.ptr, data, data.len() * T.width(), s)
+}
+
+/// Queue `data` into the buffer starting at element `offset`.
+///
+/// Rust marks this function `unsafe` with the same contract as `upload`.
+pub fn DevBuf.upload_at<T: DeviceScalar>(b: DevBuf<T>, offset: u64, data: [T], s: Stream) needs { HipRt, std.Unsafe } {
+    assert offset + data.len() <= b.len
+    copy_in_ptr<T>(b.ptr.add(offset), data, data.len() * T.width(), s)
+}
+
+/// Queue a copy of up to `out.len()` elements out of the buffer, on `s`.
+///
+/// Rust marks this function `unsafe`: the source must be initialized, the stream must belong to
+/// the buffer's device, and the allocation, `out` and the stream ordering must hold until `s`
+/// completes the copy.
+pub fn DevBuf.download<T: DeviceScalar>(b: DevBuf<T>, mut out: [T], s: Stream) needs { HipRt, std.Unsafe } {
+    assert out.len() <= b.len
+    let bytes = out.len() * T.width()
+    copy_out_ptr<T>(mut out, std.ffi.Ptr.as_const<T>(b.ptr), bytes, s)
+}
+
+/// Free the device allocation (Rust's `Drop for DevBuf`).
+pub fn DevBuf.close<T: DeviceScalar>(move b: DevBuf<T>) needs { HipRt } {
+    free_ptr<T>(b.ptr, false)
+}
+
+/// Same-device copy of `n` elements, queued on `s`.
+///
+/// Rust marks this function `unsafe`: both ranges must lie inside live allocations on the
+/// stream's device. Blood's plain `<T>` bound requires `Discard` (linear types excluded),
+/// because reading the address for the byte-typed `hipMemcpyAsync` goes through
+/// `std.ffi.MutPtr.raw`.
+pub fn copy_d2d<T>(dst: std.ffi.MutPtr<T>, src: std.ffi.Ptr<T>, n: u64, s: Stream) needs { HipRt, std.Unsafe } {
+    let bytes = n * std.mem.size_of<T>()
+    ck(HipRt.hipMemcpy_d2d(std.ffi.MutPtr.from_raw<u8>(dst.raw()), std.ffi.Ptr.from_raw<u8>(src.raw()), bytes, DEVICE_TO_DEVICE, s))
+}
+
+/// Copy `dst.len()` elements from a device pointer into `dst`, queued on `s`.
+///
+/// Rust marks this function `unsafe`: `src` must cover `dst.len()` initialized elements on `s`'s
+/// device and both ranges must stay valid until `s` completes.
+pub fn download_ptr<T: DeviceScalar>(mut dst: [T], src: std.ffi.Ptr<T>, s: Stream) needs { HipRt, std.Unsafe } {
+    let bytes = dst.len() * T.width()
+    copy_out_ptr<T>(mut dst, src, bytes, s)
+}
+
+/// Copy `n` elements from one card's buffer to another's, queued on `s`.
+///
+/// Rust marks this function `unsafe`: both ranges must lie inside live allocations of the named
+/// devices. As with `copy_d2d`, Blood's plain `<T>` bound requires `Discard`.
+pub fn copy_peer<T>(dst: std.ffi.MutPtr<T>, dst_dev: u64, src: std.ffi.Ptr<T>, src_dev: u64, n: u64, s: Stream) needs { HipRt, std.Unsafe } {
+    let bytes = n * std.mem.size_of<T>()
+    ck(HipRt.hipMemcpyPeerAsync(std.ffi.MutPtr.from_raw<u8>(dst.raw()), dst_dev.to_i32(), std.ffi.Ptr.from_raw<u8>(src.raw()), src_dev.to_i32(), bytes, s))
+}
+
+/// Fine-grained BAR1-accessible device memory on the active device, used by the P2P exchanges.
+///
+/// Rust frees the allocation (and checks the `hipFree` result) in `Drop`; call
+/// `FinegrainedBuf.close` exactly once instead (for example `defer FinegrainedBuf.close(b)`).
+/// Never `.clone()` one: the structural clone duplicates the device pointer.
+pub struct FinegrainedBuf<T: DeviceScalar> {
+    priv ptr: std.ffi.MutPtr<T>
+    priv len: u64
+}
+
+/// Allocate `len` fine-grained elements on the active device and zero them before returning, so
+/// peer GPUs may write into `ptr()` immediately without racing the zero fill.
+///
+/// `len * size_of::<T>()` traps on overflow (Rust's `checked_mul(...).expect("FinegrainedBuf
+/// byte size overflow")`), and at least one byte is allocated.
+pub fn FinegrainedBuf.zeroed<T: DeviceScalar>(len: u64, s: Stream) -> FinegrainedBuf<T> needs { HipRt } {
+    let bytes = len * T.width()
+    let p = ext_alloc_ptr<T>(std.num.max(bytes, 1), DEVICE_MALLOC_FINEGRAINED)
+    if bytes > 0 {
+        memset_ptr<T>(p, bytes, s)
+        sync(s)
+    }
+    FinegrainedBuf { ptr: p, len: len }
+}
+
+/// The fine-grained device pointer behind the buffer.
+pub fn FinegrainedBuf.ptr<T: DeviceScalar>(b: FinegrainedBuf<T>) -> std.ffi.MutPtr<T> { b.ptr }
+
+/// Zero every element on `s`.
+pub fn FinegrainedBuf.zero<T: DeviceScalar>(b: FinegrainedBuf<T>, s: Stream) needs { HipRt } {
+    let bytes = b.len * T.width()
+    if bytes > 0 {
+        memset_ptr<T>(b.ptr, bytes, s)
+    }
+}
+
+/// Free the fine-grained allocation (Rust's `Drop for FinegrainedBuf`, which checks `hipFree`).
+pub fn FinegrainedBuf.close<T: DeviceScalar>(move b: FinegrainedBuf<T>) needs { HipRt } {
+    free_ptr<T>(b.ptr, true)
+}
+
+/// Raw host-to-device copy of `bytes` bytes, queued on `s`.
+///
+/// Rust takes raw host and device pointers (`*mut u8`, `*const u8`); the port takes the typed
+/// device pointer and the host bytes as `[u8]`, so a buffer of another scalar is passed as its
+/// byte view.
+///
+/// Rust marks this function `unsafe`: both sides must cover `bytes` valid memory until `s`
+/// completes.
+pub fn upload_raw(dst: std.ffi.MutPtr<u8>, src: [u8], bytes: u64, s: Stream) needs { HipRt, std.Unsafe } {
+    ck(HipRt.hipMemcpy_h2d_u8(dst, src, bytes, HOST_TO_DEVICE, s))
+}
+
+/// Raw device-to-host copy of `bytes` bytes into `dst`, queued on `s`.
+///
+/// Rust marks this function `unsafe`: both sides must cover `bytes` valid memory until `s`
+/// completes.
+pub fn download_raw(mut dst: [u8], src: std.ffi.Ptr<u8>, bytes: u64, s: Stream) needs { HipRt, std.Unsafe } {
+    ck(HipRt.hipMemcpy_raw_d2h(mut dst, src, bytes, DEVICE_TO_HOST, s))
+}
+
+/// Pinned host memory from `hipHostMalloc(HOST_MALLOC_PORTABLE | HOST_MALLOC_MAPPED)`, readable
+/// by the device through `dev_ptr`.
+///
+/// `T` is the element type `from_slice` fills it from and `dev_ptr` hands out; the allocation
+/// itself is held as a byte pointer because HIP maps host memory as `void*`.
+///
+/// Rust frees the allocation in `Drop`; call `HostMappedBuf.close` exactly once instead (for
+/// example `defer HostMappedBuf.close(b)`). Never `.clone()` one: the structural clone
+/// duplicates the host allocation handle.
+pub struct HostMappedBuf<T: DeviceScalar> {
+    priv ptr: std.ffi.MutPtr<u8>
+}
+
+/// `len * width` bytes for a host-mapped buffer, or `HostMappedOverflow`.
+priv fn host_mapped_bytes(width: u64, len: u64) -> u64 fails { HipError } {
+    if len > std.u64.MAX / width {
+        fail HipError.HostMappedOverflow
+    }
+    len * width
+}
+
+/// Copy `src` into a fresh host-mapped allocation.
+///
+/// Blood has no `ptr::copy_nonoverlapping`, so the elements are written one at a time through
+/// the typed host pointer, which is why this safe-in-Rust constructor needs `std.Unsafe`. The
+/// `Copy` bound is what `std.ffi.MutPtr.write_at` demands; all eight scalars satisfy it.
+pub fn HostMappedBuf.from_slice<T: DeviceScalar + Copy>(src: [T]) -> HostMappedBuf<T> needs { HipRt, std.Unsafe } fails { HipError } {
+    let len = src.len()
+    let bytes = host_mapped_bytes(DeviceScalar.width<T>(), len)?
+    if bytes == 0 {
+        return HostMappedBuf { ptr: std.ffi.MutPtr.null<u8>() }
+    }
+    let raw: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+    let rc = HipRt.hipHostMalloc(mut raw, bytes, HOST_MALLOC_PORTABLE | HOST_MALLOC_MAPPED)
+    if rc != 0 {
+        fail HipError.HostMalloc { bytes: bytes, rc: rc }
+    }
+    let host = std.ffi.MutPtr.from_raw<T>(raw.raw())
+    let i: u64 = 0
+    while i < len {
+        let x: T = src[i]
+        host.write_at(i, x)
+        i += 1
+    }
+    HostMappedBuf { ptr: raw }
+}
+
+/// The device pointer HIP maps the host allocation to (the null pointer for an empty buffer).
+pub fn HostMappedBuf.dev_ptr<T: DeviceScalar>(b: HostMappedBuf<T>) -> std.ffi.Ptr<T> needs { HipRt } fails { HipError } {
+    if b.ptr.is_null() {
+        return std.ffi.Ptr.null<T>()
+    }
+    host_dev_ptr<T>(b.ptr)?
+}
+
+/// Free the host-mapped allocation (Rust's `Drop for HostMappedBuf`, which ignores the
+/// `hipHostFree` result).
+pub fn HostMappedBuf.close<T: DeviceScalar>(move b: HostMappedBuf<T>) needs { HipRt } {
+    if !b.ptr.is_null() {
+        let _ = HipRt.hipHostFree(b.ptr)
+    }
+}

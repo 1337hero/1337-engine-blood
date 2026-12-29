@@ -1,0 +1,11 @@
+Package {
+    name: "hip_probe"
+    entry: "hip_probe.main"
+    ffi: Ffi {
+        symbols: ["hip*", "probe_*"]
+        linux: Link {
+            libs: ["probe_kernels", "amdhip64"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

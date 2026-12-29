@@ -1,0 +1,1111 @@
+namespace engine.fitq
+
+@derive(Copy)
+pub struct Span {
+    pub offset: u64
+    pub len: u64
+}
+
+@derive(Copy)
+pub enum CodeName {
+    T2
+    T2p5
+    T3
+    T3p5
+    T4
+    T5
+    T6
+}
+
+@derive(Copy)
+pub struct CodeType {
+    pub name: CodeName
+    pub v: u64
+    pub l: u64
+    pub ks: u64
+    pub w: u64
+    pub c256: u32
+    pub ks_c: u64
+    pub f_bits: u64
+    pub is_q2: bool
+    pub sc: u32
+    pub delta: u32
+}
+
+priv fn CodeType.sya(name: CodeName, ks: u64, w: u64) -> CodeType {
+    CodeType {
+        name
+        v: 4
+        l: 32
+        ks
+        w
+        c256: 32347
+        ks_c: 0
+        f_bits: 0
+        is_q2: false
+        sc: 0
+        delta: 0
+    }
+}
+
+priv fn CodeType.split(
+    name: CodeName,
+    l: u64,
+    ks: u64,
+    w: u64,
+    c256: u32,
+    ks_c: u64,
+    f_bits: u64,
+    is_q2: bool,
+    sc: u32,
+    delta: u32,
+) -> CodeType {
+    CodeType { name, v: 4, l, ks, w, c256, ks_c, f_bits, is_q2, sc, delta }
+}
+
+priv fn code_centre(ct: CodeType) -> f32 {
+    ct.c256.to_f32() / 256.0
+}
+
+priv fn div_ceil_32(x: u64) -> u64 {
+    x / 32 + if x % 32 == 0 { 0 } else { 1 }
+}
+
+priv fn code_row_words(ct: CodeType, d: u64) -> u64 {
+    let nfull = d / 256
+    let r = d % 256
+    let tail = (r / ct.v) * ct.ks
+    nfull.wrapping_mul(ct.w).wrapping_add(div_ceil_32(tail))
+}
+
+pub fn code_type_from_str(s: str) -> Option<CodeType> {
+    if s == "t2" {
+        return .Some(CodeType.sya(CodeName.T2, 8, 16))
+    }
+    if s == "t2p5" {
+        return .Some(CodeType.sya(CodeName.T2p5, 10, 20))
+    }
+    if s == "t3" {
+        return .Some(CodeType.sya(CodeName.T3, 12, 24))
+    }
+    if s == "t3p5" {
+        return .Some(CodeType.split(CodeName.T3p5, 24, 14, 28, 5376, 6, 2, true, 1, 4))
+    }
+    if s == "t4" {
+        return .Some(CodeType.split(CodeName.T4, 32, 16, 32, 7296, 8, 2, false, 1, 4))
+    }
+    if s == "t5" {
+        return .Some(CodeType.split(CodeName.T5, 32, 20, 40, 29312, 8, 3, false, 4, 7))
+    }
+    if s == "t6" {
+        return .Some(CodeType.split(CodeName.T6, 32, 24, 48, 28800, 8, 4, false, 4, 3))
+    }
+    .None
+}
+
+pub enum RecordKind {
+    Packed {
+        code: CodeType
+        unit: f32
+        rot_in: u64
+        rot_out: u64
+        sign_in: Option<str>
+        s_row: Span
+        streams: Span
+        out_signs: Option<Span>
+    }
+    Plain8 {
+        rot_in: u64
+        rot_out: u64
+        sign_in: Option<str>
+        s_row: Span
+        u8_part: Span
+        out_signs: Option<Span>
+    }
+    Int8Row {
+        scale: Span
+        u8_part: Span
+    }
+    PackedRow {
+        code: CodeType
+        unit: f32
+        scale: Span
+        streams: Span
+    }
+    Exact {
+        dtype: str
+        data: Span
+    }
+    Signs {
+        n: u64
+        block: u64
+        bits: Span
+    }
+}
+
+pub struct TensorRec {
+    pub name: str
+    pub layer: i64
+    pub role: str
+    pub shape: Vec<u64>
+    pub kind: RecordKind
+}
+
+pub struct Fitq {
+    pub path: str
+    pub file_len: u64
+    pub payload_offset: u64
+    pub tensors: Vec<TensorRec>
+}
+
+pub enum FitqError {
+    Io { path: str }
+    FileTooShort
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    HeaderLengthOverflow
+    InvalidHeaderBoundary { payload_offset: u64, file_len: u64 }
+    HeaderRead
+    NonMinimalHeaderPadding
+    InvalidJson { message: str }
+    HeaderNotObject
+    UnexpectedFormatVersion
+    MissingMeta
+    MissingTensors
+    InvalidRecord { message: str }
+    InvalidSpan { part: str }
+    SpanOutOfBounds { part: str, offset: u64, len: u64, payload_len: u64 }
+    NoFitq { path: str }
+    MultipleFitq { path: str, count: u64 }
+    ArithmeticOverflow
+}
+
+pub fn Fitq.get(fq: Fitq, name: str) -> TensorRec fails { FitqError } {
+    for rec in fq.tensors {
+        if rec.name == name {
+            return rec.clone()
+        }
+    }
+    fail FitqError.InvalidRecord { message: "missing FITQ tensor $name" }
+}
+
+pub fn FitqError.format(move e: FitqError) -> str {
+    match e {
+        .Io { path } => "open $path: I/O error",
+        .FileTooShort => "file shorter than 64 bytes",
+        .BadMagic => "bad FITQ magic",
+        .UnsupportedVersion { version } => "unsupported FITQ container version $version",
+        .HeaderLengthOverflow => "header length overflow",
+        .InvalidHeaderBoundary { payload_offset, file_len } =>
+            "invalid header boundary $payload_offset (file_len=$file_len)",
+        .HeaderRead => "could not read FITQ header",
+        .NonMinimalHeaderPadding => "non-minimal header space padding",
+        .InvalidJson { message } => "header JSON: $message",
+        .HeaderNotObject => "header is not a JSON object",
+        .UnexpectedFormatVersion => "unexpected FITQ format/version in header",
+        .MissingMeta => "missing meta",
+        .MissingTensors => "missing tensors object",
+        .InvalidRecord { message } => message,
+        .InvalidSpan { part } => "missing or malformed part $part",
+        .SpanOutOfBounds { part, offset, len, payload_len } =>
+            "part $part span [$offset, $len] out of bounds (payload_len=$payload_len)",
+        .NoFitq { path } => "no .fitq file in $path",
+        .MultipleFitq { path, count } => "multiple .fitq files in $path ($count found)",
+        .ArithmeticOverflow => "tensor summary size overflow",
+    }
+}
+
+priv fn io_value<T: ?Discard>(move r: Result<T, std.sys.IoError>, path: str) -> T fails { FitqError } {
+    match r {
+        .Ok(v) => v
+        .Err(_) => fail FitqError.Io { path: path.clone() }
+    }
+}
+
+priv fn required(v: std.json.Value, key: str) -> std.json.Value fails { FitqError } {
+    match try std.json.Value.get(v, key) {
+        .Ok(x) => x
+        .Err(_) => fail FitqError.InvalidRecord { message: "missing field $key" }
+    }
+}
+
+priv fn required_str(v: std.json.Value, key: str) -> str fails { FitqError } {
+    let x = required(v, key)?
+    match x.as_str() {
+        .Some(s) => s
+        .None => fail FitqError.InvalidRecord { message: "field $key is not a string" }
+    }
+}
+
+priv fn required_i64(v: std.json.Value, key: str) -> i64 fails { FitqError } {
+    let x = required(v, key)?
+    match x.as_i64() {
+        .Some(n) => n
+        .None => fail FitqError.InvalidRecord { message: "field $key is not an integer" }
+    }
+}
+
+priv fn required_f64(v: std.json.Value, key: str) -> f64 fails { FitqError } {
+    let x = required(v, key)?
+    match x.as_f64() {
+        .Some(n) => n
+        .None => fail FitqError.InvalidRecord { message: "field $key is not a number" }
+    }
+}
+
+priv fn optional_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match try std.json.Value.get(v, key) {
+        .Ok(x) => match x.as_u64() {
+            .Some(n) => n
+            .None => fallback
+        }
+        .Err(_) => fallback
+    }
+}
+
+priv fn optional_str(v: std.json.Value, key: str) -> Option<str> {
+    match try std.json.Value.get(v, key) {
+        .Ok(x) => x.as_str()
+        .Err(_) => Option.None
+    }
+}
+
+priv fn span_number(arr: std.json.Value, index: u64, part: str) -> u64 fails { FitqError } {
+    match try std.json.Value.at(arr, index) {
+        .Ok(x) => match x.as_u64() {
+            .Some(n) => n
+            .None => fail FitqError.InvalidSpan { part: part.clone() }
+        }
+        .Err(_) => fail FitqError.InvalidSpan { part: part.clone() }
+    }
+}
+
+priv fn parse_span(parts: std.json.Value, key: str, payload_len: u64) -> Span fails { FitqError } {
+    let arr = match try std.json.Value.get(parts, key) {
+        .Ok(x) => x
+        .Err(_) => fail FitqError.InvalidSpan { part: key.clone() }
+    }
+    if !arr.is_array() || arr.len() != 2 {
+        fail FitqError.InvalidSpan { part: key.clone() }
+    }
+    let offset = span_number(arr, 0, key)?
+    let len = span_number(arr, 1, key)?
+    if offset % 64 != 0 || offset > payload_len {
+        fail FitqError.SpanOutOfBounds { part: key.clone(), offset, len, payload_len }
+    }
+    if len > payload_len - offset {
+        fail FitqError.SpanOutOfBounds { part: key.clone(), offset, len, payload_len }
+    }
+    Span { offset, len }
+}
+
+priv fn parse_shape(name: str, v: std.json.Value) -> Vec<u64> fails { FitqError } {
+    if !v.is_array() {
+        fail FitqError.InvalidRecord { message: "tensor $name: bad shape" }
+    }
+    let out: Vec<u64> = []
+    for i in 0..v.len() {
+        match try std.json.Value.at(v, i) {
+            .Ok(x) => match x.as_u64() {
+                .Some(n) => out.push(n)
+                .None => fail FitqError.InvalidRecord { message: "tensor $name: bad shape" }
+            }
+            .Err(_) => fail FitqError.InvalidRecord { message: "tensor $name: bad shape" }
+        }
+    }
+    out
+}
+
+priv fn parse_record(name: str, v: std.json.Value, payload_len: u64) -> TensorRec fails { FitqError } {
+    if !v.is_object() {
+        fail FitqError.InvalidRecord { message: "tensor $name: not an object" }
+    }
+    let kind_str = required_str(v, "kind")?
+    let layer = required_i64(v, "layer")?
+    let role = required_str(v, "role")?
+    let shape_value = required(v, "shape")?
+    let shape = parse_shape(name, shape_value)?
+    let parts = required(v, "parts")?
+    if !parts.is_object() {
+        fail FitqError.InvalidRecord { message: "tensor $name: missing parts" }
+    }
+    let kind: RecordKind = if kind_str == "packed" {
+        let code_s = required_str(v, "code")?
+        let code = match code_type_from_str(code_s) {
+            .Some(c) => c
+            .None => fail FitqError.InvalidRecord { message: "tensor $name: unknown code $code_s" }
+        }
+        let unit = required_f64(v, "unit")?.to_f32()
+        let rot_in = optional_u64(v, "rot_in", 1)
+        let rot_out = optional_u64(v, "rot_out", 1)
+        let sign_in = optional_str(v, "sign_in")
+        let out_signs: Option<Span> = if rot_out > 1 {
+            .Some(parse_span(parts, "out_signs", payload_len)?)
+        } else {
+            .None
+        }
+        RecordKind.Packed {
+            code
+            unit
+            rot_in
+            rot_out
+            sign_in
+            s_row: parse_span(parts, "s_row", payload_len)?
+            streams: parse_span(parts, "streams", payload_len)?
+            out_signs
+        }
+    } else if kind_str == "plain8" {
+        let rot_in = optional_u64(v, "rot_in", 1)
+        let rot_out = optional_u64(v, "rot_out", 1)
+        let sign_in = optional_str(v, "sign_in")
+        let out_signs: Option<Span> = if rot_out > 1 {
+            .Some(parse_span(parts, "out_signs", payload_len)?)
+        } else {
+            .None
+        }
+        RecordKind.Plain8 {
+            rot_in
+            rot_out
+            sign_in
+            s_row: parse_span(parts, "s_row", payload_len)?
+            u8_part: parse_span(parts, "u8", payload_len)?
+            out_signs
+        }
+    } else if kind_str == "int8row" {
+        RecordKind.Int8Row {
+            scale: parse_span(parts, "scale", payload_len)?
+            u8_part: parse_span(parts, "u8", payload_len)?
+        }
+    } else if kind_str == "packedrow" {
+        let code_s = required_str(v, "code")?
+        let code = match code_type_from_str(code_s) {
+            .Some(c) => c
+            .None => fail FitqError.InvalidRecord { message: "tensor $name: unknown code $code_s" }
+        }
+        let unit = required_f64(v, "unit")?.to_f32()
+        RecordKind.PackedRow {
+            code
+            unit
+            scale: parse_span(parts, "scale", payload_len)?
+            streams: parse_span(parts, "streams", payload_len)?
+        }
+    } else if kind_str == "exact" {
+        RecordKind.Exact {
+            dtype: required_str(v, "dtype")?
+            data: parse_span(parts, "data", payload_len)?
+        }
+    } else if kind_str == "signs" {
+        RecordKind.Signs {
+            n: optional_u64(v, "n", 0)
+            block: optional_u64(v, "block", 1)
+            bits: parse_span(parts, "bits", payload_len)?
+        }
+    } else {
+        fail FitqError.InvalidRecord { message: "tensor $name: unsupported kind $kind_str" }
+    }
+    TensorRec { name: name.clone(), layer, role, shape, kind }
+}
+
+priv fn parse_tensors(tensors: std.json.Value, payload_len: u64) -> Vec<TensorRec>
+    needs { std.sys.Random }
+    fails { FitqError }
+{
+    if !tensors.is_object() {
+        fail FitqError.MissingTensors
+    }
+    match tensors {
+        .Object { keys, values } => {
+            let map_result = try std.SecureMap.new<str, std.json.Value>()
+            let by_name = io_value(move map_result, "")?
+            for i in 0..keys.len() {
+                by_name.insert(keys[i].clone(), values[i].clone())
+            }
+            let out: Vec<TensorRec> = []
+            for name in by_name.keys() {
+                let value = match by_name.get_cloned_str(name) {
+                    .Some(v) => v
+                    .None => fail FitqError.InvalidRecord { message: "missing tensor value" }
+                }
+                out.push(parse_record(name, value, payload_len)?)
+            }
+            out
+        }
+        _ => fail FitqError.MissingTensors
+    }
+}
+
+priv fn resolve_fitq(path: str) -> str needs { std.sys.Fs } fails { FitqError } {
+    let stat_result = try std.sys.Fs.stat(path)
+    let st = io_value(move stat_result, path)?
+    if st.kind is .Dir {
+        let list_result = try std.sys.Fs.list(path)
+        let entries = io_value(move list_result, path)?
+        let found: Vec<str> = []
+        for entry in entries {
+            if entry.name.ends_with(".fitq") && entry.kind is .File {
+                found.push(std.path.join(path, entry.name))
+            }
+        }
+        if found.is_empty() {
+            fail FitqError.NoFitq { path: path.clone() }
+        }
+        if found.len() != 1 {
+            fail FitqError.MultipleFitq { path: path.clone(), count: found.len() }
+        }
+        return found[0].clone()
+    }
+    path.clone()
+}
+
+pub fn Fitq.open(path: str) -> Fitq
+    needs { std.sys.Fs, std.sys.Random }
+    fails { FitqError }
+{
+    let file_path = resolve_fitq(path)?
+    let open_result = try std.sys.Fs.open(file_path, std.sys.OpenHow.Read)
+    let fd = io_value(move open_result, file_path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size_result = try std.sys.Fs.size(fd)
+    let file_len = io_value(move size_result, file_path)?
+    if file_len < 64 {
+        fail FitqError.FileTooShort
+    }
+    let prefix = std.bytes.Bytes.with_capacity(16)
+    let prefix_result = try std.sys.Fs.read_at(fd, 0, 16, mut prefix)
+    let prefix_len = io_value(move prefix_result, file_path)?
+    if prefix_len != 16 {
+        fail FitqError.FileTooShort
+    }
+    let pre = prefix.view_of()
+    if pre[0] != 'F' || pre[1] != 'I' || pre[2] != 'T' || pre[3] != 'Q' {
+        fail FitqError.BadMagic
+    }
+    let version: u32 = pre[4].to_u32()
+        | (pre[5].to_u32() << 8)
+        | (pre[6].to_u32() << 16)
+        | (pre[7].to_u32() << 24)
+    if version != 1 {
+        fail FitqError.UnsupportedVersion { version }
+    }
+    let h_len: u64 = 0
+    for i in 0..8 {
+        h_len |= pre[8 + i].to_u64() << (i * 8)
+    }
+    if h_len > std.u64.MAX - 16 {
+        fail FitqError.HeaderLengthOverflow
+    }
+    let payload_offset = 16 + h_len
+    if payload_offset % 64 != 0 || payload_offset > file_len {
+        fail FitqError.InvalidHeaderBoundary { payload_offset, file_len }
+    }
+    let raw_header = std.bytes.Bytes.with_capacity(h_len)
+    let header_result = try std.sys.Fs.read_at(fd, 16, h_len, mut raw_header)
+    let header_len = io_value(move header_result, file_path)?
+    if header_len != h_len {
+        fail FitqError.HeaderRead
+    }
+    let header_bytes = raw_header.view_of()
+    let trimmed_len = header_bytes.len()
+    while trimmed_len > 0 && header_bytes[trimmed_len - 1] == ' ' {
+        trimmed_len -= 1
+    }
+    let used = 16 + trimmed_len
+    let remainder = used % 64
+    let expected_offset = if remainder == 0 { used } else { used + (64 - remainder) }
+    if expected_offset != payload_offset {
+        fail FitqError.NonMinimalHeaderPadding
+    }
+    let parsed_result = try std.json.Value.parse_bytes(header_bytes[0..trimmed_len])
+    let header = match parsed_result {
+        .Ok(v) => v
+        .Err(e) => fail FitqError.InvalidJson { message: e.format() }
+    }
+    if !header.is_object() {
+        fail FitqError.HeaderNotObject
+    }
+    let format = optional_str(header, "format") ?? ""
+    let json_version = optional_u64(header, "version", 0)
+    if format != "FITQ" || json_version != 1 {
+        fail FitqError.UnexpectedFormatVersion
+    }
+    match try std.json.Value.get(header, "meta") {
+        .Ok(_) => {}
+        .Err(_) => fail FitqError.MissingMeta
+    }
+    let tensors_value_result = try std.json.Value.get(header, "tensors")
+    let tensors_value = match tensors_value_result {
+        .Ok(v) => v
+        .Err(_) => fail FitqError.MissingTensors
+    }
+    if !tensors_value.is_object() {
+        fail FitqError.MissingTensors
+    }
+    let payload_len = file_len - payload_offset
+    let tensors = parse_tensors(tensors_value, payload_len)?
+    Fitq { path: file_path, file_len, payload_offset, tensors }
+}
+
+pub fn read_span(fq: Fitq, span: Span) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    let open_result = try std.sys.Fs.open(fq.path, std.sys.OpenHow.Read)
+    let fd = io_value(move open_result, fq.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let offset = add_u64(fq.payload_offset, span.offset)?
+    let read_result = try std.sys.Fs.read_exact_at(fd, offset, span.len)
+    io_value(move read_result, fq.path)?
+}
+
+pub fn read_span_into(fq: Fitq, span: Span, mut dst: [u8]) 
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    if dst.len() != span.len {
+        fail FitqError.InvalidSpan { part: "destination" }
+    }
+    let raw = read_span(fq, span)?
+    for i in 0..span.len {
+        dst[i] = raw[i]
+    }
+}
+
+priv fn unpack_signs(raw: [u8], n: u64) -> Vec<u8> fails { FitqError } {
+    if n / 8 > raw.len() || (n % 8 != 0 && n / 8 == raw.len()) {
+        fail FitqError.InvalidRecord { message: "signs payload is too short" }
+    }
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let byte = raw[i / 8].to_u64()
+        let bit = std.u64.to_u8((byte >> (i % 8)) & 1)
+        out.push(bit)
+    }
+    out
+}
+
+pub fn decode_signs(fq: Fitq, name: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    for rec in fq.tensors {
+        if rec.name == name {
+            match rec.kind {
+                .Signs { n, bits, .. } => {
+                    let raw = read_span(fq, bits)?
+                    return unpack_signs(raw.view_of(), n)?
+                }
+                _ => fail FitqError.InvalidRecord { message: "tensor $name is not a signs record" }
+            }
+        }
+    }
+    fail FitqError.InvalidRecord { message: "missing FITQ tensor $name" }
+}
+
+priv fn load_le(raw: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for j in 0..width {
+        value |= raw[at + j].to_u64() << (j * 8)
+    }
+    value
+}
+
+priv fn f8_to_f32(v: u8, ebits: u64, mbits: u64, bias: i32, e4m3: bool) -> f32 {
+    let bits = v.to_u64()
+    let sign: f32 = if (bits & 0x80) != 0 { -1.0 } else { 1.0 }
+    let e = std.u64.to_i32((bits >> mbits) & ((1u64 << ebits) - 1))
+    let m = std.u64.to_u32(bits & ((1u64 << mbits) - 1))
+    if e4m3 && e == 15 && m == 7 {
+        return std.f32.NAN
+    }
+    if !e4m3 && e == 31 {
+        if m == 0 {
+            return sign * std.f32.INFINITY
+        }
+        return std.f32.NAN
+    }
+    let mb = std.u64.to_i32(mbits)
+    if e == 0 {
+        let exponent = 1 - bias - mb
+        return sign * m.to_f32() * std.f32.pow(2.0, exponent.to_f32())
+    }
+    let denominator = std.u64.to_f32(1u64 << mbits)
+    let exponent = e - bias
+    sign * (1.0 + m.to_f32() / denominator) * std.f32.pow(2.0, exponent.to_f32())
+}
+
+priv fn exact_to_f32(dtype: str, raw: [u8]) -> Vec<f32> fails { FitqError } {
+    let out: Vec<f32> = []
+    if dtype == "F32" {
+        for i in 0..(raw.len() / 4) {
+            out.push(std.f32.from_bits(load_le(raw, i * 4, 4).to_u32()))
+        }
+        return out
+    }
+    if dtype == "F16" {
+        for i in 0..(raw.len() / 2) {
+            out.push(std.f16.from_bits(load_le(raw, i * 2, 2).to_u16()).to_f32())
+        }
+        return out
+    }
+    if dtype == "BF16" {
+        for i in 0..(raw.len() / 2) {
+            out.push(std.f32.from_bits(load_le(raw, i * 2, 2).to_u32() << 16))
+        }
+        return out
+    }
+    if dtype == "F64" {
+        for i in 0..(raw.len() / 8) {
+            out.push(std.f64.from_bits(load_le(raw, i * 8, 8)).to_f32())
+        }
+        return out
+    }
+    if dtype == "BOOL" || dtype == "U8" {
+        for i in 0..raw.len() {
+            out.push(raw[i].to_f32())
+        }
+        return out
+    }
+    if dtype == "I8" {
+        for i in 0..raw.len() {
+            out.push(std.u8.to_i8(raw[i]).to_f32())
+        }
+        return out
+    }
+    if dtype == "U16" {
+        for i in 0..(raw.len() / 2) {
+            out.push(load_le(raw, i * 2, 2).to_u16().to_f32())
+        }
+        return out
+    }
+    if dtype == "I16" {
+        for i in 0..(raw.len() / 2) {
+            out.push(std.u16.to_i16(load_le(raw, i * 2, 2).to_u16()).to_f32())
+        }
+        return out
+    }
+    if dtype == "U32" {
+        for i in 0..(raw.len() / 4) {
+            out.push(load_le(raw, i * 4, 4).to_u32().to_f32())
+        }
+        return out
+    }
+    if dtype == "I32" {
+        for i in 0..(raw.len() / 4) {
+            out.push(std.u32.to_i32(load_le(raw, i * 4, 4).to_u32()).to_f32())
+        }
+        return out
+    }
+    if dtype == "U64" {
+        for i in 0..(raw.len() / 8) {
+            out.push(load_le(raw, i * 8, 8).to_f32())
+        }
+        return out
+    }
+    if dtype == "I64" {
+        for i in 0..(raw.len() / 8) {
+            out.push(std.u64.to_i64(load_le(raw, i * 8, 8)).to_f32())
+        }
+        return out
+    }
+    if dtype == "F8_E4M3" {
+        for i in 0..raw.len() {
+            out.push(f8_to_f32(raw[i], 4, 3, 7, true))
+        }
+        return out
+    }
+    if dtype == "F8_E5M2" {
+        for i in 0..raw.len() {
+            out.push(f8_to_f32(raw[i], 5, 2, 15, false))
+        }
+        return out
+    }
+    fail FitqError.InvalidRecord { message: "unsupported exact dtype $dtype" }
+}
+
+priv fn checked_2d_shape(name: str, shape: [u64]) -> (u64, u64) fails { FitqError } {
+    if shape.len() != 2 {
+        fail FitqError.InvalidRecord { message: "tensor $name: shape is not 2-D" }
+    }
+    let rows = shape[0]
+    let cols = shape[1]
+    if rows != 0 && cols > std.u64.MAX / rows {
+        fail FitqError.InvalidRecord { message: "tensor $name: shape overflows" }
+    }
+    (rows, cols)
+}
+
+priv fn check_part_rows(name: str, part_name: str, part: Span, rows: u64, row_bytes: u64) fails { FitqError } {
+    if rows != 0 && row_bytes > std.u64.MAX / rows {
+        fail FitqError.InvalidRecord { message: "tensor $name: $part_name byte size overflows" }
+    }
+    let expected = rows * row_bytes
+    if part.len != expected {
+        fail FitqError.InvalidRecord { message: "tensor $name: $part_name byte size mismatch" }
+    }
+}
+
+priv fn Fitq.finish_unrotate(
+    fq: Fitq,
+    name: str,
+    mut data: [f32],
+    rows: u64,
+    cols: u64,
+    sign_in: Option<str>,
+    rot_in: u64,
+    out_signs: Option<Span>,
+    rot_out: u64,
+)
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    if rot_in > 1 && (cols == 0 || cols % rot_in != 0 || (rot_in & (rot_in - 1)) != 0) {
+        fail FitqError.InvalidRecord { message: "tensor $name: invalid input rotation" }
+    }
+    if rot_out > 1 && (rows == 0 || rows % rot_out != 0 || (rot_out & (rot_out - 1)) != 0) {
+        fail FitqError.InvalidRecord { message: "tensor $name: invalid output rotation" }
+    }
+    let si_storage: Vec<u8> = []
+    let so_storage: Vec<u8> = []
+    let si: Option<[u8]> = .None
+    let so: Option<[u8]> = .None
+    match sign_in {
+        .Some(sn) => {
+            si_storage = decode_signs(fq, sn)?
+            if rot_in > 1 && si_storage.len() != cols {
+                fail FitqError.InvalidRecord { message: "tensor $name: sign_in length mismatch" }
+            }
+            si = .Some(si_storage.view_of())
+        }
+        .None => {
+            if rot_in > 1 {
+                fail FitqError.InvalidRecord { message: "tensor $name: missing sign_in" }
+            }
+        }
+    }
+    match out_signs {
+        .Some(sp) => {
+            let raw = read_span(fq, sp)?
+            let needed = rows / 8 + if rows % 8 == 0 { 0 } else { 1 }
+            if raw.len() < needed {
+                fail FitqError.InvalidRecord { message: "tensor $name: out_signs is too short" }
+            }
+            so_storage = unpack_signs(raw.view_of(), rows)?
+            so = .Some(so_storage.view_of())
+        }
+        .None => {
+            if rot_out > 1 {
+                fail FitqError.InvalidRecord { message: "tensor $name: missing out_signs" }
+            }
+        }
+    }
+    unrotate_in_place(mut data, rows, cols, si, rot_in, so, rot_out)
+}
+
+pub fn decode_f32(fq: Fitq, name: str) -> (Vec<f32>, Vec<f32>)
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    for rec in fq.tensors {
+        if rec.name == name {
+            match rec.kind {
+                .Exact { dtype, data } => {
+                    let raw = read_span(fq, data)?
+                    let values = exact_to_f32(dtype, raw.view_of())?
+                    return (values.clone(), values)
+                }
+                .Signs { n, bits, .. } => {
+                    let raw = read_span(fq, bits)?
+                    let signs = unpack_signs(raw.view_of(), n)?
+                    let values: Vec<f32> = []
+                    for i in 0..n {
+                        values.push(if signs[i] != 0 { -1.0 } else { 1.0 })
+                    }
+                    return (values.clone(), values)
+                }
+                .Int8Row { scale, u8_part } => {
+                    let (rows, cols) = checked_2d_shape(name, rec.shape)?
+                    check_part_rows(name, "scale", scale, rows, 2)?
+                    check_part_rows(name, "u8", u8_part, rows, cols)?
+                    let scale_raw = read_span(fq, scale)?
+                    let scales = exact_to_f32("F16", scale_raw.view_of())?
+                    let quant = read_span(fq, u8_part)?
+                    let values: Vec<f32> = []
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            values.push(scales[r] * (quant[r * cols + c].to_f32() - 128.0))
+                        }
+                    }
+                    return (values.clone(), values)
+                }
+                .PackedRow { code, unit, scale, streams } => {
+                    let (rows, cols) = checked_2d_shape(name, rec.shape)?
+                    let scale_raw = read_span(fq, scale)?
+                    let scales = exact_to_f32("F16", scale_raw.view_of())?
+                    let raw = read_span(fq, streams)?
+                    let q = decode_packed_rows_q(raw.view_of(), rows, cols, code)
+                    let centre = code_centre(code)
+                    let values: Vec<f32> = []
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            values.push(((q[r * cols + c].to_f32() - centre) * unit) * scales[r])
+                        }
+                    }
+                    return (values.clone(), values)
+                }
+                .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } => {
+                    let (rows, cols) = checked_2d_shape(name, rec.shape)?
+                    let scale_raw = read_span(fq, s_row)?
+                    let scales = exact_to_f32("F16", scale_raw.view_of())?
+                    let quant = read_span(fq, u8_part)?
+                    let rot: Vec<f32> = []
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            rot.push(scales[r] * (quant[r * cols + c].to_f32() - 128.0))
+                        }
+                    }
+                    let orig = rot.clone()
+                    fq.finish_unrotate(name, mut orig.view_of_mut(), rows, cols, sign_in, rot_in, out_signs, rot_out)?
+                    return (rot, orig)
+                }
+                .Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } => {
+                    let (rows, cols) = checked_2d_shape(name, rec.shape)?
+                    let scale_raw = read_span(fq, s_row)?
+                    let scales = exact_to_f32("F16", scale_raw.view_of())?
+                    let raw = read_span(fq, streams)?
+                    let q = decode_packed_matrix_q(raw.view_of(), rows, cols, code)
+                    let centre = code_centre(code)
+                    let rot: Vec<f32> = []
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            rot.push(((q[r * cols + c].to_f32() - centre) * unit) * scales[r])
+                        }
+                    }
+                    let orig = rot.clone()
+                    fq.finish_unrotate(name, mut orig.view_of_mut(), rows, cols, sign_in, rot_in, out_signs, rot_out)?
+                    return (rot, orig)
+                }
+            }
+        }
+    }
+    fail FitqError.InvalidRecord { message: "missing FITQ tensor $name" }
+}
+
+priv fn checked_shape_elems(name: str, shape: [u64]) -> u64 fails { FitqError } {
+    let total = 1
+    for n in shape {
+        if n != 0 && total > std.u64.MAX / n {
+            fail FitqError.InvalidRecord { message: "tensor $name: shape overflows" }
+        }
+        total *= n
+    }
+    total
+}
+
+pub fn decode_unrotated_f32(fq: Fitq, name: str) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    for rec in fq.tensors {
+        if rec.name == name {
+            match rec.kind {
+                .Exact { dtype, data } => {
+                    let elems = checked_shape_elems(name, rec.shape)?
+                    let raw = read_span(fq, data)?
+                    let values = exact_to_f32(dtype, raw.view_of())?
+                    if values.len() != elems {
+                        fail FitqError.InvalidRecord { message: "tensor $name: decoded element count does not match shape" }
+                    }
+                    return values
+                }
+                .Signs { .. } | .Int8Row { .. } | .PackedRow { .. } | .Plain8 { .. } | .Packed { .. } =>
+                    return (decode_f32(fq, name)?).1
+            }
+        }
+    }
+    fail FitqError.InvalidRecord { message: "missing FITQ tensor $name" }
+}
+
+priv fn row_span(name: str, part: Span, r: u64, len: u64) -> Span fails { FitqError } {
+    if r != 0 && len > std.u64.MAX / r {
+        fail FitqError.InvalidRecord { message: "tensor $name: row offset overflows" }
+    }
+    let start = r * len
+    let end = add_u64(start, len)?
+    if end > part.len {
+        fail FitqError.InvalidRecord { message: "tensor $name: row runs past its part" }
+    }
+    let offset = add_u64(part.offset, start)?
+    Span { offset, len }
+}
+
+pub fn decode_table_rows(fq: Fitq, name: str, selected: [u64]) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    for rec in fq.tensors {
+        if rec.name == name {
+            let (n_rows, d) = checked_2d_shape(name, rec.shape)?
+            for r in selected {
+                if r >= n_rows {
+                    fail FitqError.InvalidRecord { message: "tensor $name: selected row out of range" }
+                }
+            }
+            if d != 0 && selected.len() > std.u64.MAX / d {
+                fail FitqError.InvalidRecord { message: "tensor $name: output length overflows" }
+            }
+            let out_len = selected.len() * d
+            match rec.kind {
+                .Int8Row { scale, u8_part } => {
+                    check_part_rows(name, "scale", scale, n_rows, 2)?
+                    check_part_rows(name, "u8", u8_part, n_rows, d)?
+                    let scale_raw = read_span(fq, scale)?
+                    let row_buf: Vec<u8> = Vec.filled(d, 0)
+                    let out: Vec<f32> = Vec.with_capacity(out_len)
+                    for r in selected {
+                        let bits = std.u64.to_u16(load_le(scale_raw.view_of(), 2 * r, 2))
+                        let s = std.f16.from_bits(bits).to_f32()
+                        read_span_into(fq, row_span(name, u8_part, r, d)?, mut row_buf.view_of_mut())?
+                        for c in 0..d {
+                            out.push(s * (row_buf[c].to_f32() - 128.0))
+                        }
+                    }
+                    return out
+                }
+                .PackedRow { code, unit, scale, streams } => {
+                    let words = code_row_words(code, d)
+                    if words > std.u64.MAX / 4 {
+                        fail FitqError.InvalidRecord { message: "tensor $name: packed row byte size overflows" }
+                    }
+                    let row_bytes = words * 4
+                    check_part_rows(name, "scale", scale, n_rows, 2)?
+                    check_part_rows(name, "streams", streams, n_rows, row_bytes)?
+                    let scale_raw = read_span(fq, scale)?
+                    let centre = code_centre(code)
+                    let row_buf: Vec<u8> = Vec.filled(row_bytes, 0)
+                    let out: Vec<f32> = Vec.with_capacity(out_len)
+                    for r in selected {
+                        let bits = std.u64.to_u16(load_le(scale_raw.view_of(), 2 * r, 2))
+                        let s = std.f16.from_bits(bits).to_f32()
+                        read_span_into(fq, row_span(name, streams, r, row_bytes)?, mut row_buf.view_of_mut())?
+                        let q = decode_packed_rows_q(row_buf.view_of(), 1, d, code)
+                        for v in q {
+                            out.push(((v.to_f32() - centre) * unit) * s)
+                        }
+                    }
+                    return out
+                }
+                _ => fail FitqError.InvalidRecord { message: "tensor $name is not an int8row / packedrow table" }
+            }
+        }
+    }
+    fail FitqError.InvalidRecord { message: "missing FITQ tensor $name" }
+}
+
+pub fn decode_i64(fq: Fitq, name: str) -> Vec<i64>
+    needs { std.sys.Fs }
+    fails { FitqError }
+{
+    for rec in fq.tensors {
+        if rec.name == name {
+            match rec.kind {
+                .Exact { dtype, data } => {
+                    if dtype != "I64" {
+                        fail FitqError.InvalidRecord { message: "tensor $name: expected I64" }
+                    }
+                    let elems = checked_shape_elems(name, rec.shape)?
+                    if elems > std.u64.MAX / 8 {
+                        fail FitqError.InvalidRecord { message: "tensor $name: byte length overflows" }
+                    }
+                    let expected_bytes = elems * 8
+                    if data.len != expected_bytes {
+                        fail FitqError.InvalidRecord { message: "tensor $name: I64 payload length mismatch" }
+                    }
+                    let raw = read_span(fq, data)?
+                    let out: Vec<i64> = []
+                    for i in 0..elems {
+                        let at = i * 8
+                        let value: u64 = 0
+                        for j in 0..8 {
+                            value |= raw[at + j].to_u64() << (j * 8)
+                        }
+                        out.push(std.u64.to_i64(value))
+                    }
+                    return out
+                }
+                _ => fail FitqError.InvalidRecord { message: "tensor $name: expected exact" }
+            }
+        }
+    }
+    fail FitqError.InvalidRecord { message: "missing FITQ tensor $name" }
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { FitqError } {
+    if b > std.u64.MAX - a {
+        fail FitqError.ArithmeticOverflow
+    }
+    a + b
+}
+
+priv fn RecordKind.summary(k: RecordKind) -> (str, u64) fails { FitqError } {
+    match k {
+        .Exact { data } => ("exact", data.len)
+        .Int8Row { scale, u8_part } => ("int8row", add_u64(scale.len, u8_part.len)?)
+        .Plain8 { s_row, u8_part, out_signs, .. } => {
+            let extra = match out_signs {
+                .Some(s) => s.len
+                .None => 0
+            }
+            ("plain8", add_u64(add_u64(s_row.len, u8_part.len)?, extra)?)
+        }
+        .Packed { s_row, streams, out_signs, .. } => {
+            let extra = match out_signs {
+                .Some(s) => s.len
+                .None => 0
+            }
+            ("packed", add_u64(add_u64(s_row.len, streams.len)?, extra)?)
+        }
+        .PackedRow { scale, streams, .. } => ("packedrow", add_u64(scale.len, streams.len)?)
+        .Signs { bits, .. } => ("signs", bits.len)
+    }
+}
+
+pub fn inspect(path: str) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { FitqError }
+{
+    let fq = Fitq.open(path)?
+    let tensor_count = fq.tensors.len()
+    let by_kind: Map<str, (u64, u64)> = Map.new()
+    let total_bytes: u64 = 0
+    for rec in fq.tensors {
+        let (label, bytes) = rec.kind.summary()?
+        let old = by_kind.lookup_str(label) ?? (0u64, 0u64)
+        let count = add_u64(old.0, 1)?
+        let kind_bytes = add_u64(old.1, bytes)?
+        by_kind.insert(label, (count, kind_bytes))
+        total_bytes = add_u64(total_bytes, bytes)?
+    }
+    let out = path.clone()
+    out.push(" (")
+    out.push_f64(total_bytes.to_f64() / 1073741824.0, 2)
+    out.push(" GiB payload, ")
+    out.push_u64(tensor_count)
+    out.push(" tensors)\n")
+    let labels: [str; 6] = ["exact", "int8row", "packed", "packedrow", "plain8", "signs"]
+    for label in labels {
+        match by_kind.lookup_str(label) {
+            .Some((count, bytes)) => {
+                out.push("  ")
+                out.push_pad_end(label, 10, std.text.Char(32))
+                out.push(": ")
+                out.push_u64_pad_start(count, 6, std.text.Char(32))
+                out.push(" tensors  ")
+                let fixed = std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 2)
+                out.push_pad_start(fixed, 7, std.text.Char(32))
+                out.push(" MiB\n")
+            }
+            .None => {}
+        }
+    }
+    out
+}

@@ -1,0 +1,202 @@
+/// Two Engine layers for the scheduler probe: a deterministic one mirroring
+/// tests/regressions.rs's mock, and a scripted one driven by a TokenScript service.
+namespace sched_probe
+
+/// Records what the driver asked for, for tests to assert on.
+pub service EngineSpy {
+    fn step_count() -> u64;
+    fn max_batch() -> u64;
+    fn rows_scored() -> u64;
+}
+
+/// A test-provided token stream: the next token the engine scores, by index.
+pub service TokenScript {
+    fn token(index: u64) -> Option<u32>;
+}
+
+@derive(Copy)
+struct FakeState {
+    calls: u64
+    steps: u64
+    max_batch: u64
+    rows: u64
+}
+
+/// Deterministic engine: fresh tokens are 65, 66, ... and drafts guess `last + i`, so a verify
+/// step accepts its whole block. Batched groups must share a mode, as in the Rust mock.
+pub layer FakeEngine() : Engine, EngineSpy {
+    let st: std.sync.Mutex<FakeState> = std.sync.Mutex.new(
+        FakeState { calls: 0, steps: 0, max_batch: 0, rows: 0 },
+    )
+
+    fn reset(_slot: u64) {}
+    fn accept(_slot: u64, _n: u64) {}
+    fn prefill_len(_len: u64) {}
+
+    fn step(move groups: Vec<StepGroup>) -> Vec<Row> fails { EngineFault } {
+        st.with { mut s => {
+            s.steps += 1
+            if groups.len() > s.max_batch {
+                s.max_batch = groups.len()
+            }
+            let rows: Vec<Row> = Vec.new()
+            if groups.len() > 1 {
+                let mode = groups[0].mode
+                for g in groups {
+                    assert g.mode == mode
+                    match mode {
+                        .DecodeOne { .. } => {
+                            assert g.tokens.len() == 1
+                            rows.push(Row { token: (65 + s.calls).to_u32() })
+                            s.calls += 1
+                        }
+                        .VerifyAll { .. } => {
+                            let j: u64 = 0
+                            while j < g.tokens.len() {
+                                let token = if j + 1 < g.tokens.len() {
+                                    g.tokens[j + 1]
+                                } else {
+                                    let t = (65 + s.calls).to_u32()
+                                    s.calls += 1
+                                    t
+                                }
+                                rows.push(Row { token })
+                                j += 1
+                            }
+                        }
+                        _ => assert false,
+                    }
+                }
+            } else if groups.len() == 1 {
+                let g = groups[0]
+                match g.mode {
+                    .PrefillOnly => {}
+                    .PrefillLast { .. } | .DecodeOne { .. } => {
+                        rows.push(Row { token: (65 + s.calls).to_u32() })
+                        s.calls += 1
+                    }
+                    .VerifyAll { .. } => {
+                        let j: u64 = 0
+                        while j < g.tokens.len() {
+                            let token = if j + 1 < g.tokens.len() {
+                                g.tokens[j + 1]
+                            } else {
+                                let t = (65 + s.calls).to_u32()
+                                s.calls += 1
+                                t
+                            }
+                            rows.push(Row { token })
+                            j += 1
+                        }
+                    }
+                }
+            }
+            s.rows += rows.len()
+            rows
+        } }
+    }
+
+    fn draft(lasts: [DraftReq], n: u64) -> Vec<Vec<u32>> fails { EngineFault } {
+        let out: Vec<Vec<u32>> = Vec.new()
+        for l in lasts {
+            let seq: Vec<u32> = Vec.new()
+            for i in 1..=n {
+                seq.push(l.last + i.to_u32())
+            }
+            out.push(seq)
+        }
+        out
+    }
+
+    fn step_count() -> u64 {
+        st.with { s => s.steps }
+    }
+    fn max_batch() -> u64 {
+        st.with { s => s.max_batch }
+    }
+    fn rows_scored() -> u64 {
+        st.with { s => s.rows }
+    }
+}
+
+@derive(Copy)
+struct ScriptState {
+    next: u64
+    steps: u64
+    max_batch: u64
+    rows: u64
+}
+
+/// Scripted engine: every scored row takes the next token from the TokenScript layer. Drafts
+/// guess `last + i`, so a test controls acceptance by choosing the script. This is the shape of
+/// sched.rs's own ScriptedBackend test double.
+pub layer ScriptedEngine() : Engine, EngineSpy needs { TokenScript } {
+    let st: std.sync.Mutex<ScriptState> = std.sync.Mutex.new(
+        ScriptState { next: 0, steps: 0, max_batch: 0, rows: 0 },
+    )
+
+    fn reset(_slot: u64) {}
+    fn accept(_slot: u64, _n: u64) {}
+    fn prefill_len(_len: u64) {}
+
+    fn step(move groups: Vec<StepGroup>) -> Vec<Row> fails { EngineFault } {
+        st.with { mut s => {
+            s.steps += 1
+            if groups.len() > s.max_batch {
+                s.max_batch = groups.len()
+            }
+            let rows: Vec<Row> = Vec.new()
+            for g in groups {
+                let scored = match g.mode {
+                    .PrefillOnly => 0
+                    .PrefillLast { .. } | .DecodeOne { .. } => 1
+                    .VerifyAll { .. } => g.tokens.len()
+                }
+                let j: u64 = 0
+                while j < scored {
+                    let token = TokenScript.token(s.next) ?? 0
+                    s.next += 1
+                    rows.push(Row { token })
+                    j += 1
+                }
+            }
+            s.rows += rows.len()
+            rows
+        } }
+    }
+
+    fn draft(lasts: [DraftReq], n: u64) -> Vec<Vec<u32>> fails { EngineFault } {
+        let out: Vec<Vec<u32>> = Vec.new()
+        for l in lasts {
+            let seq: Vec<u32> = Vec.new()
+            for i in 1..=n {
+                seq.push(l.last + i.to_u32())
+            }
+            out.push(seq)
+        }
+        out
+    }
+
+    fn step_count() -> u64 {
+        st.with { s => s.steps }
+    }
+    fn max_batch() -> u64 {
+        st.with { s => s.max_batch }
+    }
+    fn rows_scored() -> u64 {
+        st.with { s => s.rows }
+    }
+}
+
+/// Fails the first step, to exercise the driver's fault path.
+pub layer FaultyEngine() : Engine {
+    fn reset(_slot: u64) {}
+    fn accept(_slot: u64, _n: u64) {}
+    fn prefill_len(_len: u64) {}
+    fn step(move _groups: Vec<StepGroup>) -> Vec<Row> fails { EngineFault } {
+        fail EngineFault { code: 7 }
+    }
+    fn draft(_lasts: [DraftReq], _n: u64) -> Vec<Vec<u32>> fails { EngineFault } {
+        fail EngineFault { code: 7 }
+    }
+}

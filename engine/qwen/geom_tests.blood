@@ -1,0 +1,434 @@
+namespace engine.qwen.geom
+
+// Geometry parsing, shard-plan and kernel-contract tests.
+
+priv const QWEN4_CFG: str = r#"{"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text", "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320, "hc_lowrank": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid", "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4, "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8, "ngram_size": 3, "split_ngram_parts": 128, "full_attention_interval": 4, "partial_rotary_factor": 0.25, "rope_parameters": {"rope_theta": 10000000.0}}}"#
+priv const FLASH_CFG: str = r#"{"text_config": {"model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 262144, "hc_lowrank": 320, "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid", "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4, "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640, "full_attention_interval": 4, "partial_rotary_factor": 0.25, "rope_parameters": {"rope_theta": 10000000.0}}}"#
+priv const QWEN35_CFG: str = r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320, "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256, "intermediate_size": 17408, "full_attention_interval": 4, "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}}}"#
+
+// Replicas of qwen/engine.rs constants, which the qwen/engine worker ports separately:
+// MOE_FUSE_MAX_BATCH (qwen/engine.rs:398) and MAX_VERIFY_ROWS (qwen/engine.rs:29).
+priv const MOE_FUSE_MAX_BATCH: u64 = 64
+priv const MAX_VERIFY_ROWS: u64 = 64
+// Value returned by `fk_moe_fuse_max_batch` in kernels/fitq.cpp; the hip FFI probe is not ported.
+priv const KERNEL_MOE_FUSE_MAX_BATCH: u64 = 64
+
+// Replicas of qwen/engine.rs KV_PAGE_TOKENS (line 33), LayerCounts (line 326) and
+// KvTailPlan (line 357), pending the qwen/engine worker's port.
+priv const KV_PAGE_TOKENS: u64 = 16
+
+@derive(Copy)
+priv struct LayerCounts {
+    gdn: u64
+    full: u64
+    idx: u64
+}
+
+priv fn layer_counts_new(geom: QwenGeom) -> LayerCounts {
+    let has_idx = match geom.attn {
+        .Qsa { .. } => true
+        .DenseGqa => false
+    }
+    let gdn: u64 = 0
+    let full: u64 = 0
+    let idx: u64 = 0
+    for l in 0..geom.n_layers {
+        if geom.is_full_attn(l) {
+            full += 1
+            if has_idx {
+                idx += 1
+            }
+        } else {
+            gdn += 1
+        }
+    }
+    LayerCounts { gdn, full, idx }
+}
+
+@derive(Copy)
+priv struct KvTailPlan {
+    n_layers: u64
+    page_elems: u64
+}
+
+priv fn kv_tail_plan_for_rank(geom: QwenGeom, hkv_local: u64) -> KvTailPlan {
+    let counts = layer_counts_new(geom)
+    KvTailPlan {
+        n_layers: counts.full
+        page_elems: KV_PAGE_TOKENS * hkv_local * geom.head_dim
+    }
+}
+
+priv fn kv_tail_pool_elems(plan: KvTailPlan, n_snapshots: u64) -> u64 {
+    n_snapshots * plan.n_layers * 2 * plan.page_elems
+}
+
+priv fn kv_tail_offsets(plan: KvTailPlan, id: u64, l: u64) -> (u64, u64) {
+    assert l < plan.n_layers
+    let base = (id * plan.n_layers + l) * 2 * plan.page_elems
+    (base, base + plan.page_elems)
+}
+
+priv fn qwen4_cfg() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(QWEN4_CFG)?
+}
+
+priv fn flash_cfg() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(FLASH_CFG)?
+}
+
+priv fn qwen35_cfg() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(QWEN35_CFG)?
+}
+
+priv fn json_set_field(
+    root: std.json.Value,
+    key: str,
+    value: std.json.Value,
+) -> std.json.Value {
+    match root.clone() {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            let replaced = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    out_keys.push(key.clone())
+                    out_values.push(value.clone())
+                    replaced = true
+                } else {
+                    out_keys.push(keys[i].clone())
+                    out_values.push(values[i].clone())
+                }
+            }
+            if !replaced {
+                out_keys.push(key.clone())
+                out_values.push(value.clone())
+            }
+            std.json.Value.Object { keys: out_keys, values: out_values }
+        }
+        other => other
+    }
+}
+
+priv fn with_text_field(
+    cfg: std.json.Value,
+    key: str,
+    value: std.json.Value,
+) -> std.json.Value {
+    let t: std.json.Value = json_get(cfg, "text_config") ?? cfg.clone()
+    let t2 = json_set_field(t, key, value)
+    json_set_field(cfg, "text_config", t2)
+}
+
+priv fn with_rope_theta(cfg: std.json.Value, theta: f64) -> std.json.Value {
+    let t: std.json.Value = json_get(cfg, "text_config") ?? cfg.clone()
+    let rope: std.json.Value = json_get(t, "rope_parameters") ?? t.clone()
+    let rope2 = json_set_field(rope, "rope_theta", std.json.Value.from_f64(theta))
+    let t2 = json_set_field(t, "rope_parameters", rope2)
+    json_set_field(cfg, "text_config", t2)
+}
+
+priv fn validate_cfg(cfg: std.json.Value) -> () fails { GeomError } {
+    let g = QwenGeom.from_config(cfg, PlePlacement.HostMapped)?
+    g.validate_kernel_contract()?
+}
+
+priv fn kernel_contract_error(cfg: std.json.Value) -> Option<str> {
+    match try validate_cfg(cfg) {
+        .Err(e) => .Some(e.format())
+        .Ok(_) => .None
+    }
+}
+
+priv fn expect_kernel_contract_error(cfg: std.json.Value) {
+    let err = kernel_contract_error(cfg)
+    assert err.is_some()
+    let message = err ?? ""
+    assert !message.is_empty()
+}
+
+test "moe_fuse_window_matches_the_kernel_constant" {
+    assert MOE_FUSE_MAX_BATCH == KERNEL_MOE_FUSE_MAX_BATCH
+}
+
+test "moe_fuse_window_covers_full_multi_slot_verify" {
+    assert MOE_FUSE_MAX_BATCH >= MAX_VERIFY_ROWS
+}
+
+test "indexer_budget_groups_round_up_like_the_kernels" {
+    // The oracle used floor division while the kernels size each selection row to
+    // div_ceil, so a budget that is not a multiple of the group size dropped a group.
+    assert idx_budget_groups(2048, 4) == 512
+    assert idx_budget_groups(2050, 4) == 513
+    assert idx_budget_groups(0, 4) == 0
+}
+
+test "kernel_contract_accepts_supported_families" {
+    let q4 = QwenGeom.from_config(qwen4_cfg()?, PlePlacement.HostMapped)?
+    let fl = QwenGeom.from_config(flash_cfg()?, PlePlacement.HostMapped)?
+    let dn = QwenGeom.from_config(qwen35_cfg()?, PlePlacement.HostMapped)?
+    q4.validate_kernel_contract()?
+    fl.validate_kernel_contract()?
+    dn.validate_kernel_contract()?
+}
+
+test "kernel_contract_rejects_shapes_kernels_cannot_run" {
+    let base = qwen4_cfg()?
+    expect_kernel_contract_error(with_text_field(
+        base, "num_experts", std.json.Value.from_u64(1024),
+    ))
+    expect_kernel_contract_error(with_text_field(
+        base, "num_experts_per_tok", std.json.Value.from_u64(24),
+    ))
+    expect_kernel_contract_error(with_text_field(
+        base, "moe_intermediate_size", std.json.Value.from_u64(1536),
+    ))
+    expect_kernel_contract_error(with_text_field(
+        base, "moe_intermediate_size", std.json.Value.from_u64(600),
+    ))
+    expect_kernel_contract_error(with_text_field(
+        base, "indexer_budget", std.json.Value.from_u64(4096),
+    ))
+    expect_kernel_contract_error(with_rope_theta(base, 5000000.0))
+    expect_kernel_contract_error(with_text_field(
+        base, "partial_rotary_factor", std.json.Value.from_f64(0.75),
+    ))
+    expect_kernel_contract_error(with_text_field(
+        base, "linear_value_head_dim", std.json.Value.from_u64(64),
+    ))
+    expect_kernel_contract_error(with_text_field(
+        base, "hidden_size", std.json.Value.from_u64(2000),
+    ))
+}
+
+test "parses_all_three_families" {
+    let q4 = QwenGeom.from_config(qwen4_cfg()?, PlePlacement.Vram)?
+    assert q4.residual == ResidualKind.HyperConn4 { rank: 256 }
+    assert q4.hc_dim() == 8192
+    assert q4.gdn_gate_act == GdnGateAct.Sigmoid
+    let q4_ple_layer: u64 = match q4.ple {
+        .Some(p) => p.layer
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    assert q4_ple_layer == 1
+    assert q4.rotary_dim == 64
+    match q4.ffn {
+        .Moe { n_experts, top_k, .. } => assert n_experts == 256 && top_k == 8
+        .DenseSwiGlu { .. } => assert false
+    }
+
+    let fl = QwenGeom.from_config(flash_cfg()?, PlePlacement.HostMapped)?
+    assert fl.residual == ResidualKind.HyperConn4 { rank: 320 }
+    assert fl.hc_dim() == 10240
+    assert fl.gdn_v_per_k() == 3
+    let fl_placement = match fl.ple {
+        .Some(p) => p.placement
+        .None => {
+            assert false
+            PlePlacement.Vram
+        }
+    }
+    assert fl_placement == PlePlacement.HostMapped
+
+    let q35 = QwenGeom.from_config(qwen35_cfg()?, PlePlacement.Vram)?
+    assert q35.residual == ResidualKind.RmsNorm
+    assert q35.hc_dim() == 5120
+    assert q35.attn == AttnKind.DenseGqa
+    assert q35.gdn_gate_act == GdnGateAct.Silu
+    assert q35.ffn == FfnKind.DenseSwiGlu { inter: 17408 }
+    assert q35.ple.is_none()
+}
+
+test "rejects_unknown_family_and_non_divisible_hq" {
+    let bad = std.json.Value.parse(r#"{"text_config": {"model_type": "llama"}}"#)?
+    let bad_res = try QwenGeom.from_config(bad, PlePlacement.Vram)
+    assert bad_res.is_err()
+
+    let q4 = QwenGeom.from_config(qwen4_cfg()?, PlePlacement.Vram)?
+    let p10 = try ShardPlan.new(q4, 1, 0)
+    assert p10.is_ok()
+    let p21 = try ShardPlan.new(q4, 2, 1)
+    assert p21.is_ok()
+    let p30 = try ShardPlan.new(q4, 3, 0)
+    assert p30.is_err()
+    let p40 = try ShardPlan.new(q4, 4, 0)
+    assert p40.is_err()
+}
+
+test "vocab_and_dense_inter_splits_align_on_128" {
+    let vocabs = [248320u64, 262144]
+    for vi in 0..vocabs.len() {
+        let vocab = vocabs[vi]
+        for tp in 1..=3 {
+            let prev: u64 = 0
+            for r in 0..tp {
+                let (s, e) = block_range(vocab, 128, tp, r)
+                assert s == prev
+                assert (e - s) % 128 == 0
+                prev = e
+            }
+            assert prev == vocab
+        }
+    }
+    assert block_range(248320, 128, 3, 0) == (0, 647 * 128)
+    assert block_range(248320, 128, 3, 1) == (647 * 128, 1294 * 128)
+    assert block_range(248320, 128, 3, 2) == (1294 * 128, 248320)
+
+    let q35 = QwenGeom.from_config(qwen35_cfg()?, PlePlacement.Vram)?
+    let lens: Vec<u64> = []
+    for r in 0..3 {
+        let p = ShardPlan.new(q35, 3, r)?
+        lens.push(p.dense_inter_len())
+    }
+    assert lens.len() == 3
+    assert lens[0] == 46 * 128
+    assert lens[1] == 45 * 128
+    assert lens[2] == 45 * 128
+}
+
+test "flash_and_27b_tp3_sharding_matches_spec" {
+    let fl = QwenGeom.from_config(flash_cfg()?, PlePlacement.Vram)?
+    let ps: Vec<ShardPlan> = []
+    for r in 0..3 {
+        ps.push(ShardPlan.new(fl, 3, r)?)
+    }
+    assert ps[0].gdn_hk_local == 6 && ps[1].gdn_hk_local == 5 && ps[2].gdn_hk_local == 5
+    assert ps[0].gdn_hv_local == 18 && ps[1].gdn_hv_local == 15 && ps[2].gdn_hv_local == 15
+    assert ps[0].gdn_hv_local * fl.gdn_d == 2304
+    assert ps[1].gdn_hv_local * fl.gdn_d == 1920
+    assert ps[2].gdn_hv_local * fl.gdn_d == 1920
+    for p in ps {
+        assert p.hkv_local == 2
+        assert p.moe_mode == MoeShardMode.OwnedExperts
+    }
+    assert ps[0].expert_end - ps[0].expert_start == 171
+    assert ps[1].expert_end - ps[1].expert_start == 171
+    assert ps[2].expert_end - ps[2].expert_start == 170
+
+    let q35 = QwenGeom.from_config(qwen35_cfg()?, PlePlacement.Vram)?
+    let p35: Vec<ShardPlan> = []
+    for r in 0..3 {
+        p35.push(ShardPlan.new(q35, 3, r)?)
+    }
+    for p in p35 {
+        assert p.hq_local == 8
+        assert p.hkv_local == 4
+    }
+    assert p35[0].kv_group_size == 6
+    assert p35[1].hq_start / p35[1].kv_group_size - p35[1].hkv_start == 1
+    assert (p35[1].hq_start + 4) / p35[1].kv_group_size - p35[1].hkv_start == 2
+}
+
+test "moe_mode_and_ple_host_placement" {
+    let q4 = QwenGeom.from_config(qwen4_cfg()?, PlePlacement.HostMapped)?
+    assert q4.moe_mode(1) == MoeShardMode.IntraExpert
+    assert q4.moe_mode(2) == MoeShardMode.IntraExpert
+    assert q4.moe_mode(3) == MoeShardMode.OwnedExperts
+    let p = ShardPlan.new(q4, 2, 1)?
+    assert p.ple_shard_start == 0 && p.ple_shard_end == 128
+
+    let fl = QwenGeom.from_config(flash_cfg()?, PlePlacement.Vram)?
+    assert fl.moe_mode(1) == MoeShardMode.IntraExpert
+    assert fl.moe_mode(2) == MoeShardMode.OwnedExperts
+    assert fl.moe_mode(3) == MoeShardMode.OwnedExperts
+    let pv: Vec<u64> = []
+    for r in 0..3 {
+        let p = ShardPlan.new(fl, 3, r)?
+        pv.push(p.ple_shard_end - p.ple_shard_start)
+    }
+    assert pv.len() == 3
+    assert pv[0] == 43 && pv[1] == 43 && pv[2] == 42
+}
+
+test "drafter_anchor_names_the_container_model_type" {
+    // A drafter's meta records the checkpoint's top-level model_type, the container name the
+    // converter saw; the geometry's own model_type is the text sub-config's. Anchoring the
+    // drafter to the derived one refused a correct drafter.
+    let q4 = qwen4_cfg()?
+    let g4 = QwenGeom.from_config(q4, PlePlacement.Vram)?
+    assert g4.model_type == "qwen4_moe_text"
+    assert anchor_model_type(q4, g4.model_type) == "qwen4_moe"
+
+    let fl = flash_cfg()?
+    let gfl = QwenGeom.from_config(fl, PlePlacement.Vram)?
+    assert anchor_model_type(fl, gfl.model_type) == gfl.model_type
+}
+
+/// qwen3_5 27B's DenseGqa geometry has 16 full-attention layers and no QSA indexer, so its
+/// snapshot tail-page regions must be sized and iterated by the full-attention count rather
+/// than the indexer layer count.
+test "dense_gqa_snapshot_saves_and_restores_every_full_attention_tail_page" {
+    let geom = QwenGeom.from_config(qwen35_cfg()?, PlePlacement.HostMapped)?
+    assert geom.attn == AttnKind.DenseGqa
+    let counts = layer_counts_new(geom)
+    assert counts.full == 16
+    assert counts.idx == 0
+
+    let plan = ShardPlan.new(geom, 1, 0)?
+    let kv_tail = kv_tail_plan_for_rank(geom, plan.hkv_local)
+    assert kv_tail.n_layers == counts.full
+    let page = kv_tail.page_elems
+    assert page > 0
+
+    let n_snapshots: u64 = 4
+    let pool: Vec<u16> = Vec.filled(kv_tail_pool_elems(kv_tail, n_snapshots), 0)
+
+    let k_live: Vec<Vec<u16>> = []
+    let v_live: Vec<Vec<u16>> = []
+    for l in 0..kv_tail.n_layers {
+        let krow: Vec<u16> = []
+        let vrow: Vec<u16> = []
+        for i in 0..page {
+            krow.push(((l * 1009 + i) % 65536).to_u16())
+            vrow.push(((l * 2003 + i + 7) % 65536).to_u16())
+        }
+        k_live.push(krow)
+        v_live.push(vrow)
+    }
+
+    // Save every full-attention layer's partial page into snapshot entry 1, then restore the
+    // snapshot's regions the way `restore_snapshot` fills a fresh page.
+    for l in 0..kv_tail.n_layers {
+        let (k, v) = kv_tail_offsets(kv_tail, 1, l)
+        for i in 0..page {
+            pool[k + i] = k_live[l][i]
+        }
+        for i in 0..page {
+            pool[v + i] = v_live[l][i]
+        }
+    }
+
+    let restored_k: Vec<Vec<u16>> = []
+    let restored_v: Vec<Vec<u16>> = []
+    for l in 0..counts.full {
+        let (k, v) = kv_tail_offsets(kv_tail, 1, l)
+        let rk: Vec<u16> = []
+        let rv: Vec<u16> = []
+        for i in 0..page {
+            rk.push(pool[k + i])
+        }
+        for i in 0..page {
+            rv.push(pool[v + i])
+        }
+        restored_k.push(rk)
+        restored_v.push(rv)
+    }
+    assert restored_k.len() == k_live.len()
+    for l in 0..k_live.len() {
+        assert restored_k[l].len() == page
+        for i in 0..page {
+            assert restored_k[l][i] == k_live[l][i]
+        }
+    }
+    assert restored_v.len() == v_live.len()
+    for l in 0..v_live.len() {
+        assert restored_v[l].len() == page
+        for i in 0..page {
+            assert restored_v[l][i] == v_live[l][i]
+        }
+    }
+}

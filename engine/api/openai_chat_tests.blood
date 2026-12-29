@@ -1,0 +1,1313 @@
+/// Differential checks for `engine/api/openai_chat.blood`: every expected JSON body, error body and
+/// SSE frame below is the exact bytes the Rust reference adapter writes (captured with a fixed
+/// wall clock, so generated ids end in `-0` / `_0` and timestamps are 0).
+namespace engine.api.openai_chat
+
+fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn empty_kwargs() -> std.json.Value {
+    engine.api.internal.json_object([])
+}
+
+fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+fn done_stop() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+fn done_big() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "length"
+        prompt_tokens: 7
+        cached_tokens: 2
+        completion_tokens: 3
+        prefill_s: 0.25
+        decode_s: 0.5
+        drafted: 4
+        accepted: 2
+    }
+}
+
+fn scored(token: u32) -> engine.sched.Event {
+    let top: Vec<(u32, f32)> = [(token, -0.5f32), (token + 1, std.f32.NEG_INFINITY)]
+    let list: Vec<engine.sampler.TokenLogprob> = [
+        engine.sampler.TokenLogprob { token, logprob: -0.5, top }
+    ]
+    engine.sched.Event.Logprobs(list)
+}
+
+fn events_scored() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        engine.sched.Event.Text("A"),
+        scored(66),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+const WIRE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+fn check_frames(frames: Vec<str>, expected: Vec<str>) {
+    assert frames.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert frames[i] == expected[i]
+        i += 1
+    }
+}
+
+fn special_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab_with_added([
+        ("<|im_start|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<|im_end|>", engine.tokenizer.TokenKind.SilentControl),
+        ("</think>", engine.tokenizer.TokenKind.Special),
+        ("<tool_call>", engine.tokenizer.TokenKind.Special),
+        ("</tool_call>", engine.tokenizer.TokenKind.Special),
+    ])
+}
+
+fn one_tool() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.Some(j(r#"[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}]"#)))
+}
+
+fn text_parser() -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(engine.chat.ChatProtocol.Qwen4, byte_tok(), engine.api.internal.Thinking.Disabled, move engine.api.toolcall.ToolSchemas.new(.None))
+}
+
+fn tool_parser(tok: engine.tokenizer.Tokenizer) -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(engine.chat.ChatProtocol.Qwen4, tok, engine.api.internal.Thinking.Enabled, move one_tool())
+}
+
+fn events_tool(tok: engine.tokenizer.Tokenizer) -> Vec<engine.sched.Event> {
+    let think_close = tok.special_id("</think>") ?? 0
+    let tool_open = tok.special_id("<tool_call>") ?? 0
+    let tool_close = tok.special_id("</tool_call>") ?? 0
+    let pasted = "Example:\n</parameter>\n</function>\n</tool_call>"
+    let body = "\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=content>\n$pasted\n</parameter>\n</function>\n"
+    let events: Vec<engine.sched.Event> = [
+        engine.sched.Event.Text("Mention </think> inside reasoning.\n"),
+        engine.sched.Event.Special { id: think_close, text: "</think>" },
+        engine.sched.Event.Text("\n\n"),
+        engine.sched.Event.Special { id: tool_open, text: "<tool_call>" },
+        engine.sched.Event.Text(body),
+        engine.sched.Event.Special { id: tool_close, text: "</tool_call>" },
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+
+test "chat_sync_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let parser = text_parser()
+        let got = engine.api.openai_chat.handle_sync(events_scored(), "test", mut parser, .Some(byte_tok()))?
+        assert std.json.Value.encode(got) == r#"{"id":"chatcmpl-0","object":"chat.completion","created":0,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"A"},"logprobs":{"content":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5,"top_logprobs":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5},{"id":66,"token":"B","bytes":[66],"logprob":-9999.0}]},{"id":66,"token":"B","bytes":[66],"logprob":-0.5,"top_logprobs":[{"id":66,"token":"B","bytes":[66],"logprob":-0.5},{"id":67,"token":"C","bytes":[67],"logprob":-9999.0}]}],"refusal":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"prompt_tokens_details":{"cached_tokens":0}},"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+    }
+}
+
+test "chat_sync_no_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let parser = text_parser()
+        let got = engine.api.openai_chat.handle_sync(events_scored(), "test", mut parser, .None)?
+        assert std.json.Value.encode(got) == r#"{"id":"chatcmpl-0","object":"chat.completion","created":0,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"A"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"prompt_tokens_details":{"cached_tokens":0}},"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+    }
+}
+
+test "chat_sync_tool" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let events = events_tool(st)
+        let parser = tool_parser(st)
+        let got = engine.api.openai_chat.handle_sync(events, "test", mut parser, .None)?
+        assert std.json.Value.encode(got) == r#"{"id":"chatcmpl-0","object":"chat.completion","created":0,"model":"test","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_0","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}"}}],"content":null,"reasoning_content":"Mention </think> inside reasoning."},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"prompt_tokens_details":{"cached_tokens":0}},"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+    }
+}
+
+test "chat_sync_stopped" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = []
+        let parser = text_parser()
+        let outcome = try engine.api.openai_chat.handle_sync(events, "test", mut parser, .None)
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 503
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err)) == r#"{"error":{"message":"engine stopped","type":"server_error"}}"#
+    }
+}
+
+test "chat_stream_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let parser = text_parser()
+        let frames = engine.api.openai_chat.handle_stream(events_scored(), "test", mut parser, false, .Some(byte_tok()))
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null,"logprobs":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"content":"A"},"finish_reason":null,"logprobs":{"content":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5,"top_logprobs":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5},{"id":66,"token":"B","bytes":[66],"logprob":-9999.0}]}],"refusal":null}}]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop","logprobs":{"content":[{"id":66,"token":"B","bytes":[66],"logprob":-0.5,"top_logprobs":[{"id":66,"token":"B","bytes":[66],"logprob":-0.5},{"id":67,"token":"C","bytes":[67],"logprob":-9999.0}]}],"refusal":null}}],"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+        expected.push("${f2}\n\n")
+        let f3 = r#"data: [DONE]"#
+        expected.push("${f3}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "chat_stream_usage" {
+    provide { std.sys.Clock.Fixed } {
+        let parser = text_parser()
+        let frames = engine.api.openai_chat.handle_stream(events_scored(), "test", mut parser, true, .None)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"content":"A"},"finish_reason":null}]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+        expected.push("${f2}\n\n")
+        let f3 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2,"prompt_tokens_details":{"cached_tokens":0}}}"#
+        expected.push("${f3}\n\n")
+        let f4 = r#"data: [DONE]"#
+        expected.push("${f4}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "chat_stream_tool" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let events = events_tool(st)
+        let parser = tool_parser(st)
+        let frames = engine.api.openai_chat.handle_stream(events, "test", mut parser, false, .None)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"reasoning_content":"Mention </think> inside reasoning."},"finish_reason":null}]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_0","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}"},"index":0}]},"finish_reason":null}]}"#
+        expected.push("${f2}\n\n")
+        let f3 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+        expected.push("${f3}\n\n")
+        let f4 = r#"data: [DONE]"#
+        expected.push("${f4}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "chat_stream_error" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Error(engine.sched.SchedError.PromptTooLong { got: 5, max: 3 })]
+        let parser = text_parser()
+        let frames = engine.api.openai_chat.handle_stream(events, "test", mut parser, false, .None)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"error":{"message":"prompt is 5 tokens, longer than the model's 3","type":"invalid_request_error"}}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: [DONE]"#
+        expected.push("${f2}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "chat_stream_tail_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [scored(65), engine.sched.Event.Done(done_stop())]
+        let parser = text_parser()
+        let frames = engine.api.openai_chat.handle_stream(events, "test", mut parser, false, .Some(byte_tok()))
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null,"logprobs":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop","logprobs":{"content":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5,"top_logprobs":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5},{"id":66,"token":"B","bytes":[66],"logprob":-9999.0}]}],"refusal":null}}],"timings":{"prompt_n":1,"prompt_ms":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0,"draft_n":0,"draft_n_accepted":0}}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: [DONE]"#
+        expected.push("${f2}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "chat_stream_big_done" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Text("hi"), engine.sched.Event.Done(done_big())]
+        let parser = text_parser()
+        let frames = engine.api.openai_chat.handle_stream(events, "test", mut parser, true, .None)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"timings":{"prompt_n":5,"prompt_ms":250.0,"predicted_n":3,"predicted_ms":500.0,"predicted_per_second":4.0,"draft_n":4,"draft_n_accepted":2}}"#
+        expected.push("${f2}\n\n")
+        let f3 = r#"data: {"id":"chatcmpl-0","object":"chat.completion.chunk","created":0,"model":"test","choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":2}}}"#
+        expected.push("${f3}\n\n")
+        let f4 = r#"data: [DONE]"#
+        expected.push("${f4}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "parse_n2" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"n":2}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"n > 1 is not supported; this model serves one completion per request","type":"invalid_request_error","param":"n"}}"#
+    }
+}
+
+test "parse_n1" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"n":1}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_n_bad" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"n":"2"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_response_format" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"response_format":{"type":"json_object"}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only text output is supported, got {\"type\":\"json_object\"}","type":"invalid_request_error","param":"response_format"}}"#
+    }
+}
+
+test "parse_response_format_text" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"response_format":{"type":"text"}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_response_format_str" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"response_format":"text"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only text output is supported, got \"text\"","type":"invalid_request_error","param":"response_format"}}"#
+    }
+}
+
+test "parse_response_format_empty" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"response_format":{}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only text output is supported, got {}","type":"invalid_request_error","param":"response_format"}}"#
+    }
+}
+
+test "parse_tool_choice_required" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tool_choice":"required"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only the auto and none tool choices are supported, got \"required\"","type":"invalid_request_error","param":"tool_choice"}}"#
+    }
+}
+
+test "parse_tool_choice_any" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tool_choice":{"type":"any"}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only the auto and none tool choices are supported, got {\"type\":\"any\"}","type":"invalid_request_error","param":"tool_choice"}}"#
+    }
+}
+
+test "parse_tool_choice_auto" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tool_choice":"auto"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_tool_choice_none" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tool_choice":"none"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_tool_choice_obj_auto" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tool_choice":{"type":"auto"}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_rep_penalty" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"repetition_penalty":1.5}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"repetition_penalty is not supported, got 1.5","type":"invalid_request_error","param":"repetition_penalty"}}"#
+    }
+}
+
+test "parse_rep_penalty_neutral" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"repetition_penalty":1.0,"repeat_penalty":1,"presence_penalty":0,"frequency_penalty":0.0}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_presence_penalty" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"presence_penalty":0.5}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"presence_penalty is not supported, got 0.5","type":"invalid_request_error","param":"presence_penalty"}}"#
+    }
+}
+
+test "parse_logit_bias" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logit_bias":{"5":1}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"logit_bias is not supported","type":"invalid_request_error","param":"logit_bias"}}"#
+    }
+}
+
+test "parse_logit_bias_empty" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logit_bias":{}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_grammar" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"grammar":"root ::= \"a\""}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"grammar is not supported","type":"invalid_request_error","param":"grammar"}}"#
+    }
+}
+
+test "parse_grammar_empty" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"grammar":""}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_json_schema_arr" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"json_schema":[1]}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"json_schema is not supported","type":"invalid_request_error","param":"json_schema"}}"#
+    }
+}
+
+test "parse_top_p_neg" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_p":-3}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_p must be a number from 0 to 1, got -3","type":"invalid_request_error","param":"top_p"}}"#
+    }
+}
+
+test "parse_top_p_str" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_p":"0.9"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_p must be a number from 0 to 1, got \"0.9\"","type":"invalid_request_error","param":"top_p"}}"#
+    }
+}
+
+test "parse_top_p_null" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_p":null}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_temperature_neg" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"temperature":-1}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"temperature must be a number from 0 to 100, got -1","type":"invalid_request_error","param":"temperature"}}"#
+    }
+}
+
+test "parse_temperature_big" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"temperature":101}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"temperature must be a number from 0 to 100, got 101","type":"invalid_request_error","param":"temperature"}}"#
+    }
+}
+
+test "parse_temperature_ok" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"temperature":0.5}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.5"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_top_k_neg2" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_k":-2}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_k must be a whole number from -1 up, got -2","type":"invalid_request_error","param":"top_k"}}"#
+    }
+}
+
+test "parse_top_k_minus1" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_k":-1}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 0
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_top_k_float" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_k":1.5}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_k must be a whole number from -1 up, got 1.5","type":"invalid_request_error","param":"top_k"}}"#
+    }
+}
+
+test "parse_min_p" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"min_p":2}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"min_p must be a number from 0 to 1, got 2","type":"invalid_request_error","param":"min_p"}}"#
+    }
+}
+
+test "parse_stop_empty" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"stop":[""]}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"stop must hold non-empty strings, got \"\"","type":"invalid_request_error","param":"stop"}}"#
+    }
+}
+
+test "parse_stop_num" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"stop":[1]}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"stop must hold non-empty strings, got 1","type":"invalid_request_error","param":"stop"}}"#
+    }
+}
+
+test "parse_stop_str" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"stop":"END"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 1
+        assert r.stop[0] == r#"END"#
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_stop_null" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"stop":null}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_logprobs_off" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":false}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_logprobs_on" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":true}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert (r.logprobs ?? 999999) == 0
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_logprobs_top" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":true,"top_logprobs":20}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert (r.logprobs ?? 999999) == 20
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_logprobs_zero_top" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":true,"top_logprobs":0}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert (r.logprobs ?? 999999) == 0
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_logprobs_bad_top" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"top_logprobs":2}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_logprobs requires logprobs to be true","type":"invalid_request_error","param":"top_logprobs"}}"#
+    }
+}
+
+test "parse_logprobs_false_top" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":false,"top_logprobs":2}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_logprobs requires logprobs to be true","type":"invalid_request_error","param":"top_logprobs"}}"#
+    }
+}
+
+test "parse_logprobs_top21" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":true,"top_logprobs":21}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_logprobs must be an integer from 0 to 20","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_logprobs_topneg" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":true,"top_logprobs":-1}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_logprobs must be an integer from 0 to 20","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_logprobs_topstr" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":true,"top_logprobs":"2"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"top_logprobs must be an integer from 0 to 20","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_logprobs_num" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"logprobs":1}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"logprobs must be a boolean","type":"invalid_request_error","param":"logprobs"}}"#
+    }
+}
+
+test "parse_max_completion" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"max_completion_tokens":5,"max_tokens":9}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "5"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_max_tokens" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"max_tokens":9}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "9"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_max_completion_null" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"max_completion_tokens":null,"max_tokens":9}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_stream_opts" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"stream":true,"stream_options":{"include_usage":true}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == true
+        assert r.stream_include_usage == true
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_reasoning_effort" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"reasoning_effort":"low"}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 108u32, 111u32, 119u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_chat_template_kwargs" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"chat_template_kwargs":{"enable_thinking":false}}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 60u32, 47u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_seed" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"seed":42}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 42
+    }
+}
+
+test "parse_seed_bad" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_chat.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"seed":-1}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 60u32, 124u32, 105u32, 109u32, 95u32, 101u32, 110u32, 100u32, 124u32, 62u32, 10u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.stream_include_usage == false
+        assert r.echo == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+        assert "${r.sampling.top_p}" == "1.0"
+        assert "${r.sampling.min_p}" == "0.0"
+        assert r.sampling.top_k == 1
+        assert r.sampling.seed == 0
+    }
+}
+
+test "parse_no_messages" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"missing messages","type":"invalid_request_error","param":"messages"}}"#
+    }
+}
+
+test "parse_messages_null" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_chat.parse_request(j(r#"{"messages":null}"#), engine.chat.ChatTemplate.qwen4(), byte_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"messages must be a JSON array","type":"invalid_request_error"}}"#
+    }
+}

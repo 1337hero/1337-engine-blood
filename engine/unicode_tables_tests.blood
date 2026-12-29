@@ -1,0 +1,68 @@
+namespace engine.unicode
+
+fn scalar_text(c: u32) -> str {
+    let out = std.text.with_capacity(4)
+    std.text.push_scalar(mut out, c)
+    out
+}
+
+fn text_of(cps: [u32]) -> str {
+    let out = std.text.with_capacity(cps.len())
+    for c in cps {
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+test "general categories match the Rust tokenizer classes" {
+    assert is_letter('A')
+    assert is_letter(0x00E9)
+    assert is_letter(0x4E2D)
+    assert !is_letter('1')
+    assert is_mark(0x0301)
+    assert is_mark(0x0903)
+    assert is_number('7')
+    assert is_number(0x2160)
+    assert is_number(0x00B2)
+    assert !is_number('A')
+    assert is_letter_or_mark(0x0301)
+    assert !is_letter_or_mark('!')
+}
+
+test "NFC composes and orders canonical sequences" {
+    assert nfc("e") == "e"
+    let precomposed = text_of(['c', 'a', 'f', 0x00E9])
+    assert nfc(precomposed) == precomposed
+
+    let combining_acute = text_of(['e', 0x0301])
+    let composed_acute = text_of([0x00E9])
+    assert nfc(combining_acute) == composed_acute
+
+    let combining_ring = text_of([0x0041, 0x030A])
+    let composed_ring = text_of([0x00C5])
+    assert nfc(combining_ring) == composed_ring
+
+    let reordered = text_of(['a', 0x0315, 0x0300])
+    let expected = text_of([0x00E0, 0x0315])
+    assert nfc(reordered) == expected
+
+    let hangul = text_of([0x1100, 0x1161, 0x11A8])
+    let syllable = text_of([0xAC01])
+    assert nfc(hangul) == syllable
+
+    let angstrom = text_of([0x212B])
+    assert nfc(angstrom) == composed_ring
+}
+
+test "NFC leaves composition exclusions decomposed" {
+    let exclusion = text_of([0x0344])
+    let expected = text_of([0x0308, 0x0301])
+    assert nfc(exclusion) == expected
+}
+
+test "NFC is idempotent on mixed text" {
+    let source = text_of([0x1E0B, 0x0323, 0x0301, 0x1100, 0x1161])
+    let once = nfc(source)
+    assert nfc(once) == once
+    assert scalar_text(0x212B) == text_of([0x212B])
+}

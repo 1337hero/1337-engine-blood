@@ -1,0 +1,1771 @@
+namespace engine.qwen.dflash
+
+// Port of `src/qwen/dflash.rs`: the DFlash2-FITQ-t6 5-layer parallel block drafter, sharded
+// across TP=1/2 and reusing the target's `lm_head`.
+//
+// Ownership: Rust frees every device buffer in `Drop`; here each struct has an explicit
+// consuming `close` (`DFlash2Drafter.close` and the private per-rank/per-layer helpers it
+// calls), and the loaders register `errdefer` cleanups so a failed load leaves no allocation
+// behind. `DFlash2Drafter.load` takes the rank devices and streams from the caller and never
+// creates or destroys a stream (Rust's `DFlash2Drafter` also borrows the engine's streams).
+//
+// Rust's `unsafe` blocks become `needs { std.Unsafe }` on the functions that make the raw
+// pointer calls, and every `Option<std.ffi.Ptr<T>>`/`MutPtr<T>` kernel argument is built by
+// `oc`/`om`/`op`, which turn a null pointer into `Option.None` (a null inside `Option.Some`
+// traps at the ABI boundary).
+//
+// `DFlash2Drafter.load` reports failures through `DflashError`: Rust formats them as `String`,
+// the anchor failures keep `engine.qwen.geom.GeomError` so their text is byte-identical to the
+// Rust reference (see `declared_target_anchor`/`require_matching_anchor`).
+//
+// `load` prints Rust's two progress lines (`dflash2: anchored to ...` and
+// `dflash2: loaded 5-layer drafter ...`) and times the load with `std.sys.Clock`, matching
+// `src/qwen/dflash.rs`.
+
+pub const DF2_LAYERS: u64 = 5
+pub const DF2_BLOCK: u64 = 8
+pub const DF2_DRAFT_K: u64 = 7
+pub const DF2_WINDOW: u64 = 2048
+pub const DF2_FF: u64 = 6144
+pub const DF2_MASK_ID: i32 = 248_077
+pub const DF2_TAP_LAYERS: [u64; 5] = [20, 24, 28, 32, 36]
+pub const DF2_XS: u64 = 256
+
+/// Drafter KV rows (fp16) per rank's context ring: the drafter's 2 KV heads split over `tp`
+/// ranks. A drafter only loads at `tp` 1 or 2, so a wider TP reserves none.
+pub fn drafter_kv_rows(tp: u64) -> u64 {
+    if tp <= 2 { (2 / tp) * 128 } else { 0 }
+}
+
+/// Everything `DFlash2Drafter` can fail with. Rust flattens all of these into `String`; the
+/// anchor checks keep their `GeomError` so `format` reproduces the Rust text exactly.
+pub enum DflashError {
+    Message { message: str }
+    Fitq { error: engine.fitq.FitqError }
+    Geom { error: engine.qwen.geom.GeomError }
+}
+
+pub fn DflashError.format(move e: DflashError) -> str {
+    match e {
+        .Message { message } => message
+        .Fitq { error } => error.format()
+        .Geom { error } => error.format()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device buffers (names and fields mirror the private structs of `dflash.rs`).
+// ---------------------------------------------------------------------------
+
+priv struct PackedDev {
+    is_t6: i32
+    streams: engine.hip.DevBuf<u32>
+    s_row: engine.hip.DevBuf<u16>
+    unit: f32
+    sign_in: engine.hip.DevBuf<u32>
+    rows: u64
+    cols: u64
+    rot_in: u64
+}
+
+priv struct Df2Layer {
+    input_ln: engine.hip.DevBuf<u16>
+    post_ln: engine.hip.DevBuf<u16>
+    q_norm: engine.hip.DevBuf<u16>
+    k_norm: engine.hip.DevBuf<u16>
+    q_proj: PackedDev
+    k_proj: PackedDev
+    v_proj: PackedDev
+    o_proj: PackedDev
+    gate_proj: PackedDev
+    up_proj: PackedDev
+    down_proj: PackedDev
+    attn_conv_kp: engine.hip.DevBuf<u16>
+    attn_conv_base: engine.hip.DevBuf<u16>
+    mlp_conv_kp: engine.hip.DevBuf<u16>
+    mlp_conv_base: engine.hip.DevBuf<u16>
+}
+
+priv struct QuantScratch {
+    xq: engine.hip.DevBuf<i8>
+    xd: engine.hip.DevBuf<f32>
+    xtot: engine.hip.DevBuf<f32>
+}
+
+priv struct Df2P2p {
+    scratch: engine.hip.FinegrainedBuf<u64>
+    flags: engine.hip.FinegrainedBuf<u64>
+    seq_ctrs: engine.hip.DevBuf<u32>
+    peer_scratch: Option<std.ffi.MutPtr<u64>>
+    peer_flags: Option<std.ffi.MutPtr<u64>>
+    top16_buf: engine.hip.FinegrainedBuf<u64>
+    top16_flags: engine.hip.FinegrainedBuf<u64>
+    top16_seq: engine.hip.DevBuf<u32>
+    peer_top16_buf: Option<std.ffi.MutPtr<u64>>
+    peer_top16_flags: Option<std.ffi.MutPtr<u64>>
+}
+
+priv struct Df2Rank {
+    dev: u64
+    s: engine.hip.Stream
+    fc: PackedDev
+    hidden_norm: engine.hip.DevBuf<u16>
+    norm: engine.hip.DevBuf<u16>
+    layers: Vec<Df2Layer>
+    // 2048-row sliding context KV rings per layer and slot (fp16, [DF2_WINDOW, hkv_local * 128]),
+    // laid out [layer][slot]. Slot rings are independent so each slot's context is its own.
+    kr: Vec<engine.hip.DevBuf<u16>>
+    vr: Vec<engine.hip.DevBuf<u16>>
+    ctx_pos_buf: engine.hip.DevBuf<i32>
+    // Context store scratch
+    cat5: engine.hip.DevBuf<f32>
+    ax: engine.hip.DevBuf<f32>
+    axn: engine.hip.DevBuf<f32>
+    ck: engine.hip.DevBuf<f32>
+    cv: engine.hip.DevBuf<f32>
+    ctx_q: QuantScratch
+    // Draft block scratch, sized for every slot: 8 rows per slot, 7 drafts per slot
+    h: engine.hip.DevBuf<f32>
+    n_buf: engine.hip.DevBuf<f32>
+    cf: engine.hip.DevBuf<f32>
+    a_buf: engine.hip.DevBuf<f32>
+    q_buf: engine.hip.DevBuf<f32>
+    bk_buf: engine.hip.DevBuf<f32>
+    bv_buf: engine.hip.DevBuf<f32>
+    mg_buf: engine.hip.DevBuf<f32>
+    mu_buf: engine.hip.DevBuf<f32>
+    h_draft: engine.hip.DevBuf<f32>
+    q_scratch: [QuantScratch; 3]
+    // Device-resident metadata, [layer][slot] layout. The host vectors stay pinned in place so
+    // the async uploads queued by a draft pass stay valid until the pass synchronizes the stream.
+    pos_rows: engine.hip.DevBuf<i32>
+    draft_meta_buf: engine.hip.DevBuf<i32>
+    host_draft_meta: Vec<i32>
+    host_pos_rows: Vec<i32>
+    host_ctx_pos: Vec<i32>
+    // Rank-local error flag
+    err: engine.hip.DevBuf<i32>
+    // Selector scratch, sized for every slot: 8 rows per slot, 7 drafts per slot
+    sel_h: engine.hip.DevBuf<f32>
+    sel_cand: engine.hip.DevBuf<i32>
+    sel_unary: engine.hip.DevBuf<f32>
+    sel_scores: engine.hip.DevBuf<f32>
+    draft_ids: engine.hip.DevBuf<i32>
+    top16_cand: engine.hip.DevBuf<i32>
+    top16_unary: engine.hip.DevBuf<f32>
+    top16_part_i: engine.hip.DevBuf<i32>
+    top16_part_v: engine.hip.DevBuf<f32>
+    // BAR1 P2P state (used when tp == 2), sized for every slot
+    p2p: Df2P2p
+}
+
+pub struct Df2Selector {
+    hidden_proj: engine.hip.DevBuf<u16>
+    pred_cb: engine.hip.DevBuf<u16>
+    succ_cb: engine.hip.DevBuf<u16>
+}
+
+pub struct DFlash2Drafter {
+    tp: u64
+    pub n_slots: u64
+    hq_local: u64
+    hkv_local: u64
+    ff_local: u64
+    q_rows: u64
+    kv_rows: u64
+    ranks: Vec<Df2Rank>
+    selector: Df2Selector
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup (Rust's `Drop` impls).
+// ---------------------------------------------------------------------------
+
+priv fn PackedDev.close(move w: PackedDev) needs { engine.hip.HipRt } {
+    let PackedDev { is_t6, streams, s_row, unit, sign_in, rows, cols, rot_in } = w
+    let _ = is_t6
+    let _ = unit
+    let _ = rows
+    let _ = cols
+    let _ = rot_in
+    engine.hip.DevBuf.close(move streams)
+    engine.hip.DevBuf.close(move s_row)
+    engine.hip.DevBuf.close(move sign_in)
+}
+
+priv fn QuantScratch.close(move q: QuantScratch) needs { engine.hip.HipRt } {
+    let QuantScratch { xq, xd, xtot } = q
+    engine.hip.DevBuf.close(move xq)
+    engine.hip.DevBuf.close(move xd)
+    engine.hip.DevBuf.close(move xtot)
+}
+
+priv fn Df2Layer.close(move l: Df2Layer) needs { engine.hip.HipRt } {
+    let Df2Layer {
+        input_ln,
+        post_ln,
+        q_norm,
+        k_norm,
+        q_proj,
+        k_proj,
+        v_proj,
+        o_proj,
+        gate_proj,
+        up_proj,
+        down_proj,
+        attn_conv_kp,
+        attn_conv_base,
+        mlp_conv_kp,
+        mlp_conv_base
+    } = l
+    engine.hip.DevBuf.close(move input_ln)
+    engine.hip.DevBuf.close(move post_ln)
+    engine.hip.DevBuf.close(move q_norm)
+    engine.hip.DevBuf.close(move k_norm)
+    PackedDev.close(move q_proj)
+    PackedDev.close(move k_proj)
+    PackedDev.close(move v_proj)
+    PackedDev.close(move o_proj)
+    PackedDev.close(move gate_proj)
+    PackedDev.close(move up_proj)
+    PackedDev.close(move down_proj)
+    engine.hip.DevBuf.close(move attn_conv_kp)
+    engine.hip.DevBuf.close(move attn_conv_base)
+    engine.hip.DevBuf.close(move mlp_conv_kp)
+    engine.hip.DevBuf.close(move mlp_conv_base)
+}
+
+priv fn close_layers(move layers: Vec<Df2Layer>) needs { engine.hip.HipRt } {
+    for l in move layers {
+        Df2Layer.close(move l)
+    }
+}
+
+priv fn close_devbufs_u16(move bufs: Vec<engine.hip.DevBuf<u16>>) needs { engine.hip.HipRt } {
+    for b in move bufs {
+        engine.hip.DevBuf.close(move b)
+    }
+}
+
+priv fn Df2P2p.close(move p: Df2P2p) needs { engine.hip.HipRt } {
+    let Df2P2p {
+        scratch,
+        flags,
+        seq_ctrs,
+        peer_scratch,
+        peer_flags,
+        top16_buf,
+        top16_flags,
+        top16_seq,
+        peer_top16_buf,
+        peer_top16_flags
+    } = p
+    let _ = peer_scratch
+    let _ = peer_flags
+    let _ = peer_top16_buf
+    let _ = peer_top16_flags
+    engine.hip.FinegrainedBuf.close(move scratch)
+    engine.hip.FinegrainedBuf.close(move flags)
+    engine.hip.DevBuf.close(move seq_ctrs)
+    engine.hip.FinegrainedBuf.close(move top16_buf)
+    engine.hip.FinegrainedBuf.close(move top16_flags)
+    engine.hip.DevBuf.close(move top16_seq)
+}
+
+priv fn Df2Rank.close(move r: Df2Rank) needs { engine.hip.HipRt } {
+    let Df2Rank {
+        dev,
+        s,
+        fc,
+        hidden_norm,
+        norm,
+        layers,
+        kr,
+        vr,
+        ctx_pos_buf,
+        cat5,
+        ax,
+        axn,
+        ck,
+        cv,
+        ctx_q,
+        h,
+        n_buf,
+        cf,
+        a_buf,
+        q_buf,
+        bk_buf,
+        bv_buf,
+        mg_buf,
+        mu_buf,
+        h_draft,
+        q_scratch,
+        pos_rows,
+        draft_meta_buf,
+        host_draft_meta,
+        host_pos_rows,
+        host_ctx_pos,
+        err,
+        sel_h,
+        sel_cand,
+        sel_unary,
+        sel_scores,
+        draft_ids,
+        top16_cand,
+        top16_unary,
+        top16_part_i,
+        top16_part_v,
+        p2p
+    } = r
+    let _ = dev
+    let _ = s
+    let _ = host_draft_meta
+    let _ = host_pos_rows
+    let _ = host_ctx_pos
+    PackedDev.close(move fc)
+    engine.hip.DevBuf.close(move hidden_norm)
+    engine.hip.DevBuf.close(move norm)
+    close_layers(move layers)
+    close_devbufs_u16(move kr)
+    close_devbufs_u16(move vr)
+    engine.hip.DevBuf.close(move ctx_pos_buf)
+    engine.hip.DevBuf.close(move cat5)
+    engine.hip.DevBuf.close(move ax)
+    engine.hip.DevBuf.close(move axn)
+    engine.hip.DevBuf.close(move ck)
+    engine.hip.DevBuf.close(move cv)
+    QuantScratch.close(move ctx_q)
+    engine.hip.DevBuf.close(move h)
+    engine.hip.DevBuf.close(move n_buf)
+    engine.hip.DevBuf.close(move cf)
+    engine.hip.DevBuf.close(move a_buf)
+    engine.hip.DevBuf.close(move q_buf)
+    engine.hip.DevBuf.close(move bk_buf)
+    engine.hip.DevBuf.close(move bv_buf)
+    engine.hip.DevBuf.close(move mg_buf)
+    engine.hip.DevBuf.close(move mu_buf)
+    engine.hip.DevBuf.close(move h_draft)
+    for q in move q_scratch {
+        QuantScratch.close(move q)
+    }
+    engine.hip.DevBuf.close(move pos_rows)
+    engine.hip.DevBuf.close(move draft_meta_buf)
+    engine.hip.DevBuf.close(move err)
+    engine.hip.DevBuf.close(move sel_h)
+    engine.hip.DevBuf.close(move sel_cand)
+    engine.hip.DevBuf.close(move sel_unary)
+    engine.hip.DevBuf.close(move sel_scores)
+    engine.hip.DevBuf.close(move draft_ids)
+    engine.hip.DevBuf.close(move top16_cand)
+    engine.hip.DevBuf.close(move top16_unary)
+    engine.hip.DevBuf.close(move top16_part_i)
+    engine.hip.DevBuf.close(move top16_part_v)
+    Df2P2p.close(move p2p)
+}
+
+priv fn Df2Selector.close(move s: Df2Selector) needs { engine.hip.HipRt } {
+    let Df2Selector { hidden_proj, pred_cb, succ_cb } = s
+    engine.hip.DevBuf.close(move hidden_proj)
+    engine.hip.DevBuf.close(move pred_cb)
+    engine.hip.DevBuf.close(move succ_cb)
+}
+
+priv fn close_ranks(move ranks: Vec<Df2Rank>) needs { engine.hip.HipRt } {
+    for r in move ranks {
+        Df2Rank.close(move r)
+    }
+}
+
+/// Release every device allocation the drafter owns (Rust's `Drop for DFlash2Drafter`). The
+/// rank streams belong to the engine and are left alone.
+pub fn DFlash2Drafter.close(move d: DFlash2Drafter) needs { engine.hip.HipRt } {
+    let DFlash2Drafter {
+        tp,
+        n_slots,
+        hq_local,
+        hkv_local,
+        ff_local,
+        q_rows,
+        kv_rows,
+        ranks,
+        selector
+    } = d
+    let _ = tp
+    let _ = n_slots
+    let _ = hq_local
+    let _ = hkv_local
+    let _ = ff_local
+    let _ = q_rows
+    let _ = kv_rows
+    close_ranks(move ranks)
+    Df2Selector.close(move selector)
+}
+
+// ---------------------------------------------------------------------------
+// Kernel-argument helpers: a null pointer must ride in `Option.None`.
+// ---------------------------------------------------------------------------
+
+priv fn oc<T>(p: std.ffi.MutPtr<T>) -> Option<std.ffi.Ptr<T>> {
+    if p.is_null() {
+        .None
+    } else {
+        Option.Some(std.ffi.Ptr.as_const(p))
+    }
+}
+
+priv fn om<T>(p: std.ffi.MutPtr<T>) -> Option<std.ffi.MutPtr<T>> {
+    if p.is_null() {
+        .None
+    } else {
+        Option.Some(p)
+    }
+}
+
+priv fn op<T>(p: std.ffi.Ptr<T>) -> Option<std.ffi.Ptr<T>> {
+    if p.is_null() {
+        .None
+    } else {
+        Option.Some(p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FITQ header and tensor loading.
+// ---------------------------------------------------------------------------
+
+priv fn bytes_to_u16(raw: [u8]) -> Vec<u16> {
+    let n = raw.len() / 2
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let lo = raw[2 * i].to_u64()
+        let hi = raw[2 * i + 1].to_u64()
+        out.push((lo | (hi << 8)).to_u16())
+        i += 1
+    }
+    out
+}
+
+priv fn bytes_to_u32(raw: [u8]) -> Vec<u32> {
+    let n = raw.len() / 4
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b0 = raw[4 * i].to_u64()
+        let b1 = raw[4 * i + 1].to_u64()
+        let b2 = raw[4 * i + 2].to_u64()
+        let b3 = raw[4 * i + 3].to_u64()
+        out.push((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32())
+        i += 1
+    }
+    out
+}
+
+/// The `CodeName` tag as Rust's `{other:?}` prints it (only reached for a non-T4/T6 record).
+priv fn code_name_tag(n: engine.fitq.CodeName) -> str {
+    match n {
+        .T2 => "T2"
+        .T2p5 => "T2p5"
+        .T3 => "T3"
+        .T3p5 => "T3p5"
+        .T4 => "T4"
+        .T5 => "T5"
+        .T6 => "T6"
+    }
+}
+
+/// Read the container's `meta` object out of a FITQ header.
+///
+/// `engine.fitq.Fitq` keeps the parsed tensors but not `meta` (Rust's `Fitq.meta`), so the
+/// drafter anchor reads the header again the way `engine/qwen/weights.blood`'s `validate_mtp`
+/// does.
+priv fn fitq_meta(fq: engine.fitq.Fitq) -> std.json.Value needs { std.sys.Fs } fails { DflashError } {
+    let h_len = fq.payload_offset - 16
+    let fd = match try std.sys.Fs.open(fq.path, std.sys.OpenHow.Read) {
+        .Ok(f) => f
+        .Err(_) => fail DflashError.Message { message: "open ${fq.path}: I/O error" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = match try std.sys.Fs.read_exact_at(fd, 16, h_len) {
+        .Ok(v) => v
+        .Err(_) => fail DflashError.Message { message: "read header: I/O error" }
+    }
+    let n = raw.len()
+    while n > 0 && raw[n - 1] == ' ' {
+        n -= 1
+    }
+    let header = match try std.json.Value.parse_bytes(raw.view_of()[0..n]) {
+        .Ok(v) => v
+        .Err(e) => fail DflashError.Message { message: "header JSON: ${e.format()}" }
+    }
+    match try std.json.Value.get(header, "meta") {
+        .Ok(v) => v
+        .Err(_) => fail DflashError.Message { message: "missing meta" }
+    }
+}
+
+priv fn load_bf16(fq: engine.fitq.Fitq, name: str, s: engine.hip.Stream) -> engine.hip.DevBuf<u16>
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { DflashError }
+{
+    let rec = match try engine.fitq.Fitq.get(fq, name) {
+        .Ok(r) => r
+        .Err(e) => fail DflashError.Fitq { error: e }
+    }
+    let kind = rec.kind.clone()
+    let data = match kind {
+        .Exact { dtype, data } => {
+            if dtype != "BF16" {
+                fail DflashError.Message { message: "$name: expected BF16, got $dtype" }
+            }
+            data
+        }
+        _ => fail DflashError.Message { message: "$name: expected exact BF16" }
+    }
+    let raw = match try engine.fitq.read_span(fq, data) {
+        .Ok(v) => v
+        .Err(e) => fail DflashError.Message { message: "$name: ${e.format()}" }
+    }
+    let vals = bytes_to_u16(raw.view_of())
+    engine.hip.DevBuf.from_slice(vals.view_of(), s)
+}
+
+priv fn load_packed_slice(
+    fq: engine.fitq.Fitq,
+    name: str,
+    row_range: Option<(u64, u64)>,
+    col_range: Option<(u64, u64)>,
+    s: engine.hip.Stream,
+) -> PackedDev needs { std.sys.Fs, engine.hip.HipRt } fails { DflashError } {
+    let rec = match try engine.fitq.Fitq.get(fq, name) {
+        .Ok(r) => r
+        .Err(e) => fail DflashError.Fitq { error: e }
+    }
+    let kind = rec.kind.clone()
+    let (code, unit, rot_in, sign_in, s_row, streams) = match kind {
+        .Packed { code, unit, rot_in, sign_in, s_row, streams, .. } =>
+            (code, unit, rot_in, sign_in, s_row, streams)
+        _ => fail DflashError.Message { message: "$name: expected packed" }
+    }
+    let is_t6: i32 = match code.name {
+        .T6 => 1
+        .T4 => 0
+        other => fail DflashError.Message {
+            message: "$name: unsupported code ${code_name_tag(other)}"
+        }
+    }
+    let full_rows = rec.shape[0]
+    let full_cols = rec.shape[1]
+    let (r0, r1): (u64, u64) = match row_range {
+        .Some(x) => x
+        .None => (0, full_rows)
+    }
+    let (c0, c1): (u64, u64) = match col_range {
+        .Some(x) => x
+        .None => (0, full_cols)
+    }
+    let rows = r1 - r0
+    let cols = c1 - c0
+    if r0 % 16 != 0 || r1 % 16 != 0 {
+        fail DflashError.Message { message: "$name: row slice [$r0..$r1] not 16-aligned" }
+    }
+    if c0 % rot_in != 0 || c1 % rot_in != 0 {
+        fail DflashError.Message { message: "$name: col slice [$c0..$c1] crosses rot_in=$rot_in" }
+    }
+
+    let sin_name = match sign_in {
+        .Some(n) => n
+        .None => fail DflashError.Message { message: "$name: missing sign_in" }
+    }
+    let sin_rec = match try engine.fitq.Fitq.get(fq, sin_name) {
+        .Ok(r) => r
+        .Err(e) => fail DflashError.Fitq { error: e }
+    }
+    let sin_kind = sin_rec.kind.clone()
+    let bits = match sin_kind {
+        .Signs { bits, .. } => bits
+        _ => fail DflashError.Message { message: "$sin_name: expected signs" }
+    }
+
+    let raw_st = match try engine.fitq.read_span(fq, streams) {
+        .Ok(v) => v
+        .Err(e) => fail DflashError.Message { message: "$name: ${e.format()}" }
+    }
+    let raw_sr = match try engine.fitq.read_span(fq, s_row) {
+        .Ok(v) => v
+        .Err(e) => fail DflashError.Message { message: "$name: ${e.format()}" }
+    }
+    let raw_sin = match try engine.fitq.read_span(fq, bits) {
+        .Ok(v) => v
+        .Err(e) => fail DflashError.Message { message: "$sin_name: ${e.format()}" }
+    }
+    let all_st = bytes_to_u32(raw_st.view_of())
+    let all_sr = bytes_to_u16(raw_sr.view_of())
+    let all_sin = bytes_to_u32(raw_sin.view_of())
+
+    let w = code.w
+    let ntc_full = full_cols / 16
+    let row_words = ntc_full * w
+    let tr0 = r0 / 16
+    let tr1 = r1 / 16
+    let tc0 = c0 / 16
+    let tc1 = c1 / 16
+
+    let st_sub: Vec<u32> = Vec.with_capacity((tr1 - tr0) * (tc1 - tc0) * w)
+    let tr: u64 = tr0
+    while tr < tr1 {
+        let base = tr * row_words
+        let k: u64 = tc0 * w
+        while k < tc1 * w {
+            st_sub.push(all_st[base + k])
+            k += 1
+        }
+        tr += 1
+    }
+    let sr_sub: Vec<u16> = Vec.with_capacity(rows)
+    let ri: u64 = r0
+    while ri < r1 {
+        sr_sub.push(all_sr[ri])
+        ri += 1
+    }
+    let sin_sub: Vec<u32> = Vec.with_capacity(c1 / 32 - c0 / 32)
+    let ci: u64 = c0 / 32
+    while ci < c1 / 32 {
+        sin_sub.push(all_sin[ci])
+        ci += 1
+    }
+
+    PackedDev {
+        is_t6
+        streams: engine.hip.DevBuf.from_slice(st_sub.view_of(), s)
+        s_row: engine.hip.DevBuf.from_slice(sr_sub.view_of(), s)
+        unit
+        sign_in: engine.hip.DevBuf.from_slice(sin_sub.view_of(), s)
+        rows
+        cols
+        rot_in
+    }
+}
+
+/// The target a drafter declares it was converted for (`meta.drafter.target`).
+priv fn declared_target_anchor(meta: std.json.Value, origin: str) -> engine.qwen.geom.TargetAnchor
+    fails { engine.qwen.geom.GeomError }
+{
+    let anchor = engine.qwen.geom.declared_anchor(meta, ["drafter", "target"], origin)?
+    anchor
+}
+
+/// Reject a drafter whose anchor names a different checkpoint than the one it will speculate for.
+priv fn require_matching_anchor(
+    declared: engine.qwen.geom.TargetAnchor,
+    target: engine.qwen.geom.TargetAnchor,
+) -> () fails { engine.qwen.geom.GeomError } {
+    engine.qwen.geom.require_matching_anchor("drafter", declared, target)?
+}
+
+// ---------------------------------------------------------------------------
+// Weight loading.
+// ---------------------------------------------------------------------------
+
+priv fn load_layer(
+    fq: engine.fitq.Fitq,
+    i: u64,
+    q_r: (u64, u64),
+    kv_r: (u64, u64),
+    ff_r: (u64, u64),
+    s: engine.hip.Stream,
+) -> Df2Layer needs { std.sys.Fs, engine.hip.HipRt } fails { DflashError } {
+    let p = "layers.${i}."
+    let input_ln = load_bf16(fq, "${p}input_layernorm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move input_ln)
+    let post_ln = load_bf16(fq, "${p}post_attention_layernorm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move post_ln)
+    let q_norm = load_bf16(fq, "${p}self_attn.q_norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move q_norm)
+    let k_norm = load_bf16(fq, "${p}self_attn.k_norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move k_norm)
+    let q_proj = load_packed_slice(fq, "${p}self_attn.q_proj.weight", .Some(q_r), .None, s)?
+    errdefer PackedDev.close(move q_proj)
+    let k_proj = load_packed_slice(fq, "${p}self_attn.k_proj.weight", .Some(kv_r), .None, s)?
+    errdefer PackedDev.close(move k_proj)
+    let v_proj = load_packed_slice(fq, "${p}self_attn.v_proj.weight", .Some(kv_r), .None, s)?
+    errdefer PackedDev.close(move v_proj)
+    let o_proj = load_packed_slice(fq, "${p}self_attn.o_proj.weight", .None, .Some(q_r), s)?
+    errdefer PackedDev.close(move o_proj)
+    let gate_proj = load_packed_slice(fq, "${p}mlp.gate_proj.weight", .Some(ff_r), .None, s)?
+    errdefer PackedDev.close(move gate_proj)
+    let up_proj = load_packed_slice(fq, "${p}mlp.up_proj.weight", .Some(ff_r), .None, s)?
+    errdefer PackedDev.close(move up_proj)
+    let down_proj = load_packed_slice(fq, "${p}mlp.down_proj.weight", .None, .Some(ff_r), s)?
+    errdefer PackedDev.close(move down_proj)
+    let attn_conv_kp = load_bf16(fq, "${p}attention_conv.kernel_projection.weight", s)?
+    errdefer engine.hip.DevBuf.close(move attn_conv_kp)
+    let attn_conv_base = load_bf16(fq, "${p}attention_conv.base_kernel", s)?
+    errdefer engine.hip.DevBuf.close(move attn_conv_base)
+    let mlp_conv_kp = load_bf16(fq, "${p}mlp_conv.kernel_projection.weight", s)?
+    errdefer engine.hip.DevBuf.close(move mlp_conv_kp)
+    let mlp_conv_base = load_bf16(fq, "${p}mlp_conv.base_kernel", s)?
+    errdefer engine.hip.DevBuf.close(move mlp_conv_base)
+    Df2Layer {
+        input_ln
+        post_ln
+        q_norm
+        k_norm
+        q_proj
+        k_proj
+        v_proj
+        o_proj
+        gate_proj
+        up_proj
+        down_proj
+        attn_conv_kp
+        attn_conv_base
+        mlp_conv_kp
+        mlp_conv_base
+    }
+}
+
+priv fn make_draft_q(draft_blks: u64, n_slots: u64) -> QuantScratch needs { engine.hip.HipRt } {
+    QuantScratch {
+        xq: engine.hip.DevBuf.new<i8>(draft_blks * n_slots * DF2_BLOCK * 32)
+        xd: engine.hip.DevBuf.new<f32>(draft_blks * n_slots * DF2_BLOCK)
+        xtot: engine.hip.DevBuf.new<f32>(n_slots * DF2_BLOCK)
+    }
+}
+
+priv fn load_rank(
+    fq: engine.fitq.Fitq,
+    ri: u64,
+    tp: u64,
+    n_slots: u64,
+    dev: u64,
+    s: engine.hip.Stream,
+    q_rows: u64,
+    kv_rows: u64,
+    ff_local: u64,
+) -> Df2Rank needs { std.sys.Fs, engine.hip.HipRt } fails { DflashError } {
+    engine.hip.set_device(dev)
+    let fc = load_packed_slice(fq, "fc.weight", .None, .None, s)?
+    errdefer PackedDev.close(move fc)
+    let hidden_norm = load_bf16(fq, "hidden_norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move hidden_norm)
+    let norm = load_bf16(fq, "norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move norm)
+
+    let q_r = (ri * q_rows, (ri + 1) * q_rows)
+    let kv_r = (ri * kv_rows, (ri + 1) * kv_rows)
+    let ff_r = (ri * ff_local, (ri + 1) * ff_local)
+
+    let layers: Vec<Df2Layer> = Vec.with_capacity(DF2_LAYERS)
+    errdefer close_layers(move layers)
+    let kr: Vec<engine.hip.DevBuf<u16>> = Vec.with_capacity(DF2_LAYERS)
+    errdefer close_devbufs_u16(move kr)
+    let vr: Vec<engine.hip.DevBuf<u16>> = Vec.with_capacity(DF2_LAYERS)
+    errdefer close_devbufs_u16(move vr)
+    let i: u64 = 0
+    while i < DF2_LAYERS {
+        let l = load_layer(fq, i, q_r, kv_r, ff_r, s)?
+        layers.push(move l)
+        // One buffer per layer holding `n_slots` rings back to back: the batched kernels
+        // address a row's slot as `kr + (row / 8) * slot_stride`.
+        kr.push(engine.hip.DevBuf.zeroed<u16>(n_slots * DF2_WINDOW * kv_rows, s))
+        vr.push(engine.hip.DevBuf.zeroed<u16>(n_slots * DF2_WINDOW * kv_rows, s))
+        i += 1
+    }
+
+    let draft_blks = std.num.max(ff_local, engine.qwen.HIDDEN) / 32
+    let n_rows = n_slots * DF2_BLOCK
+    let n_drafts = n_slots * DF2_DRAFT_K
+    let p2p = Df2P2p {
+        scratch: engine.hip.FinegrainedBuf.zeroed<u64>(if tp > 1 { 2 * 16 * 256 } else { 0 }, s)
+        flags: engine.hip.FinegrainedBuf.zeroed<u64>(if tp > 1 { 2 * 16 } else { 0 }, s)
+        seq_ctrs: engine.hip.DevBuf.zeroed<u32>(if tp > 1 { 16 } else { 0 }, s)
+        peer_scratch: .None
+        peer_flags: .None
+        top16_buf: engine.hip.FinegrainedBuf.zeroed<u64>(
+            if tp > 1 && ri == 0 { 2 * n_slots * 112 } else { 0 },
+            s
+        )
+        top16_flags: engine.hip.FinegrainedBuf.zeroed<u64>(
+            if tp > 1 && ri == 0 { 2 * n_slots } else { 0 },
+            s
+        )
+        top16_seq: engine.hip.DevBuf.zeroed<u32>(if tp > 1 { 1 } else { 0 }, s)
+        peer_top16_buf: .None
+        peer_top16_flags: .None
+    }
+
+    Df2Rank {
+        dev
+        s
+        fc
+        hidden_norm
+        norm
+        layers
+        kr
+        vr
+        cat5: engine.hip.DevBuf.new<f32>(DF2_XS * 10240)
+        ax: engine.hip.DevBuf.new<f32>(DF2_XS * engine.qwen.HIDDEN)
+        axn: engine.hip.DevBuf.new<f32>(DF2_XS * engine.qwen.HIDDEN)
+        ck: engine.hip.DevBuf.new<f32>(DF2_XS * kv_rows)
+        cv: engine.hip.DevBuf.new<f32>(DF2_XS * kv_rows)
+        ctx_q: QuantScratch {
+            xq: engine.hip.DevBuf.new<i8>(320 * DF2_XS * 32)
+            xd: engine.hip.DevBuf.new<f32>(320 * DF2_XS)
+            xtot: engine.hip.DevBuf.new<f32>(DF2_XS)
+        }
+        h: engine.hip.DevBuf.new<f32>(n_rows * engine.qwen.HIDDEN)
+        n_buf: engine.hip.DevBuf.new<f32>(n_rows * engine.qwen.HIDDEN)
+        cf: engine.hip.DevBuf.new<f32>(n_rows * 512)
+        a_buf: engine.hip.DevBuf.new<f32>(n_rows * engine.qwen.HIDDEN)
+        q_buf: engine.hip.DevBuf.new<f32>(n_rows * q_rows)
+        bk_buf: engine.hip.DevBuf.new<f32>(n_rows * kv_rows)
+        bv_buf: engine.hip.DevBuf.new<f32>(n_rows * kv_rows)
+        mg_buf: engine.hip.DevBuf.new<f32>(n_rows * ff_local)
+        mu_buf: engine.hip.DevBuf.new<f32>(n_rows * ff_local)
+        h_draft: engine.hip.DevBuf.new<f32>(n_drafts * engine.qwen.HIDDEN)
+        q_scratch: [
+            make_draft_q(draft_blks, n_slots),
+            make_draft_q(draft_blks, n_slots),
+            make_draft_q(draft_blks, n_slots)
+        ]
+        ctx_pos_buf: engine.hip.DevBuf.new<i32>(n_slots)
+        draft_meta_buf: engine.hip.DevBuf.new<i32>(2 * n_slots)
+        pos_rows: engine.hip.DevBuf.new<i32>(n_rows)
+        sel_h: engine.hip.DevBuf.new<f32>(n_drafts * 256)
+        sel_cand: engine.hip.DevBuf.new<i32>(n_drafts * 16)
+        sel_unary: engine.hip.DevBuf.new<f32>(n_drafts * 16)
+        sel_scores: engine.hip.DevBuf.new<f32>(n_drafts * 256)
+        draft_ids: engine.hip.DevBuf.new<i32>(n_drafts)
+        top16_cand: engine.hip.DevBuf.new<i32>(n_drafts * 16)
+        top16_unary: engine.hip.DevBuf.new<f32>(n_drafts * 16)
+        top16_part_i: engine.hip.DevBuf.new<i32>(n_drafts * 256)
+        top16_part_v: engine.hip.DevBuf.new<f32>(n_drafts * 256)
+        host_draft_meta: Vec.filled<i32>(2 * n_slots, 0)
+        host_pos_rows: Vec.filled<i32>(n_rows, 0)
+        host_ctx_pos: Vec.filled<i32>(n_slots, 0)
+        err: engine.hip.DevBuf.new<i32>(1)
+        p2p
+    }
+}
+
+/// Load the DFlash2 block drafter sharded across `devs_and_streams` (`TP=1` or `TP=2`).
+///
+/// `path` is the drafter directory (holding `drafter.fitq`) or the `.fitq` file itself, as in
+/// Rust's `Fitq::open`.
+pub fn DFlash2Drafter.load(
+    path: str,
+    devs_and_streams: [(u64, engine.hip.Stream)],
+    geom: engine.qwen.geom.QwenGeom,
+    n_slots: u64,
+) -> DFlash2Drafter
+    needs { std.sys.Fs, std.sys.Random, engine.hip.HipRt, std.sys.Clock, std.sys.Stdio }
+    fails { DflashError }
+{
+    if geom.hidden != engine.qwen.HIDDEN
+        || geom.vocab != engine.qwen.VOCAB
+        || geom.rms_norm_eps != engine.qwen.EPS
+    {
+        fail DflashError.Message {
+            message: "DFlash2 drafter is built for hidden=${engine.qwen.HIDDEN} vocab=${engine.qwen.VOCAB} eps=${engine.qwen.EPS}, model has hidden=${geom.hidden} vocab=${geom.vocab} eps=${geom.rms_norm_eps}"
+        }
+    }
+    if geom.hc_streams() != 4 {
+        fail DflashError.Message {
+            message: "DFlash2 drafter needs 4 hyper-connection streams, model has ${geom.hc_streams()}"
+        }
+    }
+    let tp = devs_and_streams.len()
+    if tp != 1 && tp != 2 {
+        fail DflashError.Message {
+            message: "DFlash2 drafter supports TP=1 or TP=2 (KV heads=2), got TP=$tp"
+        }
+    }
+    // Number of draft slots the server runs at once (the engine's slot count): the rings and
+    // scratch buffers are sized per slot so every slot keeps its own context and state.
+    if n_slots == 0 || n_slots > engine.qwen.limits.MAX_VERIFY_ROWS / DF2_BLOCK {
+        fail DflashError.Message {
+            message: "DFlash2 drafter n_slots $n_slots out of range (1..=8)"
+        }
+    }
+    let fq = match try engine.fitq.Fitq.open(path) {
+        .Ok(f) => f
+        .Err(e) => fail DflashError.Fitq { error: e }
+    }
+    let hq_local = 16 / tp
+    let hkv_local = 2 / tp
+    let ff_local = DF2_FF / tp
+    let q_rows = hq_local * 128
+    let kv_rows = drafter_kv_rows(tp)
+
+    let t0 = std.sys.Clock.now()
+    let target = match geom.target_anchor.clone() {
+        .Some(t) => t
+        .None => fail DflashError.Message {
+            message: "target geometry carries no config.json anchor, cannot pair it with a drafter"
+        }
+    }
+    let meta = fitq_meta(fq)?
+    let declared = match try declared_target_anchor(meta, fq.path) {
+        .Ok(a) => a
+        .Err(e) => fail DflashError.Geom { error: e }
+    }
+    match try require_matching_anchor(declared, target) {
+        .Ok(_) => {}
+        .Err(e) => fail DflashError.Geom { error: e }
+    }
+    std.sys.Stdio.eprintln(
+        "dflash2: anchored to ${declared.model_type} target config.json sha256 ${declared.config_sha256}"
+    )
+
+    let ranks: Vec<Df2Rank> = Vec.with_capacity(tp)
+    errdefer close_ranks(move ranks)
+    let ri: u64 = 0
+    while ri < tp {
+        let (dev, s) = devs_and_streams[ri]
+        let rank = load_rank(fq, ri, tp, n_slots, dev, s, q_rows, kv_rows, ff_local)?
+        ranks.push(move rank)
+        ri += 1
+    }
+
+    // Candidate selector lives on GPU 0.
+    let (dev0, s0) = devs_and_streams[0]
+    engine.hip.set_device(dev0)
+    let sel_hidden = load_bf16(fq, "candidate_selector.hidden_projection.weight", s0)?
+    errdefer engine.hip.DevBuf.close(move sel_hidden)
+    let sel_pred = load_bf16(fq, "candidate_selector.predecessor_codebook", s0)?
+    errdefer engine.hip.DevBuf.close(move sel_pred)
+    let sel_succ = load_bf16(fq, "candidate_selector.successor_codebook", s0)?
+    errdefer engine.hip.DevBuf.close(move sel_succ)
+    let selector = Df2Selector {
+        hidden_proj: sel_hidden
+        pred_cb: sel_pred
+        succ_cb: sel_succ
+    }
+
+    for r in ranks {
+        engine.hip.set_device(r.dev)
+        engine.hip.sync(r.s)
+    }
+    let elapsed = (std.sys.Clock.now() - t0).to_f64() / 1_000_000_000.0
+    std.sys.Stdio.eprintln(
+        "dflash2: loaded 5-layer drafter (TP=$tp) in ${std.text.fmt_f64_fixed_ties_even(elapsed, 2)}s"
+    )
+
+    let d = DFlash2Drafter {
+        tp
+        n_slots
+        hq_local
+        hkv_local
+        ff_local
+        q_rows
+        kv_rows
+        ranks
+        selector
+    }
+    if tp == 2 {
+        let s0_ptr = d.ranks[0].p2p.scratch.ptr()
+        let f0_ptr = d.ranks[0].p2p.flags.ptr()
+        let s1_ptr = d.ranks[1].p2p.scratch.ptr()
+        let f1_ptr = d.ranks[1].p2p.flags.ptr()
+        let t0_buf = d.ranks[0].p2p.top16_buf.ptr()
+        let t0_flg = d.ranks[0].p2p.top16_flags.ptr()
+        d.ranks[0].p2p.peer_scratch = .Some(s1_ptr)
+        d.ranks[0].p2p.peer_flags = .Some(f1_ptr)
+        d.ranks[1].p2p.peer_scratch = .Some(s0_ptr)
+        d.ranks[1].p2p.peer_flags = .Some(f0_ptr)
+        d.ranks[1].p2p.peer_top16_buf = .Some(t0_buf)
+        d.ranks[1].p2p.peer_top16_flags = .Some(t0_flg)
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Draft inputs, selectors and context rings.
+// ---------------------------------------------------------------------------
+
+/// Zero the BAR1 P2P flags and sequence counters of every rank.
+pub fn DFlash2Drafter.reset_p2p(d: DFlash2Drafter) needs { engine.hip.HipRt } {
+    if d.tp <= 1 {
+        return
+    }
+    for r in d.ranks {
+        engine.hip.set_device(r.dev)
+        engine.hip.FinegrainedBuf.zero(r.p2p.flags, r.s)
+        engine.hip.DevBuf.zero(r.p2p.seq_ctrs, r.s)
+        engine.hip.FinegrainedBuf.zero(r.p2p.top16_flags, r.s)
+        engine.hip.DevBuf.zero(r.p2p.top16_seq, r.s)
+    }
+}
+
+/// The normalized `[n_slots * 7, 2048]` draft hidden states of `rank_idx`, for the target's
+/// sharded `lm_head`.
+pub fn DFlash2Drafter.h_draft_ptr(d: DFlash2Drafter, rank_idx: u64) -> std.ffi.Ptr<f32> {
+    std.ffi.Ptr.as_const(d.ranks[rank_idx].h_draft.ptr())
+}
+
+/// The `n_slots * 7` chosen draft token IDs `rank_idx` selected (Rust's `draft_ids_buf`).
+pub fn DFlash2Drafter.draft_ids_ptr(d: DFlash2Drafter, rank_idx: u64) -> std.ffi.MutPtr<i32> {
+    d.ranks[rank_idx].draft_ids.ptr()
+}
+
+/// Download the `n_slots * 7` chosen draft token IDs of `rank_idx` into `out` (Rust's
+/// `d.ranks[rank_idx].draft_ids.download(&mut out, s)`).
+pub fn DFlash2Drafter.download_draft_ids(
+    d: DFlash2Drafter,
+    rank_idx: u64,
+    mut out: [i32],
+    s: engine.hip.Stream,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    engine.hip.DevBuf.download(d.ranks[rank_idx].draft_ids, mut out, s)
+}
+
+/// Upload every slot's `[pos0, anchor]` meta and its per-row absolute positions to every
+/// rank. Slots absent from `pos` keep pos0 0 and anchor 0; their drafts are ignored.
+pub fn DFlash2Drafter.upload_draft_inputs(
+    mut d: DFlash2Drafter,
+    pos: [(u64, (u64, u32))],
+) needs { engine.hip.HipRt, std.Unsafe } {
+    let n_slots = d.n_slots
+    let pos0_by_slot = Vec.filled<u64>(n_slots, 0)
+    let anchor_by_slot = Vec.filled<u32>(n_slots, 0)
+    for e in pos {
+        let (s, pa) = e
+        let (p, a) = pa
+        if s < n_slots {
+            pos0_by_slot[s] = p
+            anchor_by_slot[s] = a
+        }
+    }
+    for r in mut d.ranks {
+        engine.hip.set_device(r.dev)
+        let si: u64 = 0
+        while si < n_slots {
+            r.host_draft_meta[2 * si] = checked_i32(pos0_by_slot[si])
+            r.host_draft_meta[2 * si + 1] = checked_i32(anchor_by_slot[si].to_u64())
+            let t: u64 = 0
+            while t < DF2_BLOCK {
+                r.host_pos_rows[si * DF2_BLOCK + t] = checked_i32(pos0_by_slot[si] + t)
+                t += 1
+            }
+            si += 1
+        }
+        // The pinned host vectors outlive the queued copies: the draft pass synchronizes `r.s`
+        // before any later call overwrites them.
+        r.draft_meta_buf.upload(r.host_draft_meta.view_of(), r.s)
+        r.pos_rows.upload(r.host_pos_rows.view_of(), r.s)
+    }
+}
+
+/// Rust's `i32::try_from(...).expect("drafter ... overflow")`: trap instead of truncating.
+priv fn checked_i32(x: u64) -> i32 {
+    assert x <= 2_147_483_647
+    x.to_i32()
+}
+
+priv fn run_packed_ctx(
+    r: view Df2Rank,
+    w: view PackedDev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let xs = DF2_XS.to_i32()
+    engine.hip.abi.KernelsAbi.fk_had_quant(
+        r.s,
+        op(x),
+        oc(w.sign_in.ptr()),
+        w.cols.to_i32(),
+        w.rot_in.to_i32(),
+        b.to_i32(),
+        om(r.ctx_q.xq.ptr()),
+        om(r.ctx_q.xd.ptr()),
+        om(r.ctx_q.xtot.ptr()),
+        xs
+    )
+    let b_off: u64 = 0
+    while b_off < b {
+        let n = std.num.min(b - b_off, 16)
+        engine.hip.abi.KernelsAbi.fk_packed(
+            r.s,
+            w.is_t6,
+            oc(w.streams.ptr()),
+            oc(w.s_row.ptr()),
+            w.unit,
+            oc(r.ctx_q.xq.ptr()),
+            oc(r.ctx_q.xd.ptr()),
+            oc(r.ctx_q.xtot.ptr()),
+            xs,
+            b_off.to_i32(),
+            om(y.add(b_off * w.rows)),
+            w.rows.to_i64(),
+            w.cols.to_i32(),
+            n.to_i32(),
+            w.rows.to_i32()
+        )
+        b_off += n
+    }
+}
+
+/// Store `m` newly accepted target tap rows from `taps` (`[5, tap_stride_rows, 2048]`) on
+/// rank `rank_idx` into that rank's per-slot 5-layer sliding context KV rings starting at
+/// `pos0`. Slot 0's rings live at `[layer * n_slots + slot]`; other slots' rings are
+/// untouched.
+pub fn DFlash2Drafter.store_context_rank(
+    mut d: DFlash2Drafter,
+    rank_idx: u64,
+    taps: std.ffi.Ptr<f32>,
+    tap_stride_rows: u64,
+    m: u64,
+    pos0: u64,
+    slot: u64,
+    sync_before_upload: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    if m == 0 {
+        return
+    }
+    assert m <= DF2_XS
+    let hkv_local = d.hkv_local
+    let kv_dim = hkv_local * 128
+    let dev = d.ranks[rank_idx].dev
+    let s = d.ranks[rank_idx].s
+    engine.hip.set_device(dev)
+    if sync_before_upload {
+        engine.hip.sync(s)
+    }
+    d.ranks[rank_idx].host_ctx_pos[slot] = checked_i32(pos0)
+    // Each slot owns its own pinned host entry and device entry, so back-to-back stores for
+    // different slots never overwrite an in-flight copy; the same slot's next upload is ordered
+    // by `sync_before_upload` (stream slices) or the forward sync.
+    let ctx_pos_ptr = d.ranks[rank_idx].ctx_pos_buf.ptr().add(slot)
+    d.ranks[rank_idx].ctx_pos_buf.upload_at(
+        slot,
+        d.ranks[rank_idx].host_ctx_pos.view_of()[slot..slot + 1],
+        s
+    )
+    engine.hip.abi.KernelsAbi.fk_df2_cat5(
+        s,
+        op(taps),
+        tap_stride_rows.to_i32(),
+        om(d.ranks[rank_idx].cat5.ptr()),
+        m.to_i32()
+    )
+    run_packed_ctx(
+        d.ranks[rank_idx],
+        d.ranks[rank_idx].fc,
+        std.ffi.Ptr.as_const(d.ranks[rank_idx].cat5.ptr()),
+        d.ranks[rank_idx].ax.ptr(),
+        m
+    )
+    engine.hip.abi.KernelsAbi.fk_df2_rms(
+        s,
+        oc(d.ranks[rank_idx].ax.ptr()),
+        oc(d.ranks[rank_idx].hidden_norm.ptr()),
+        om(d.ranks[rank_idx].axn.ptr()),
+        engine.qwen.HIDDEN.to_i32(),
+        m.to_i32(),
+        engine.qwen.EPS
+    )
+    let i: u64 = 0
+    while i < DF2_LAYERS {
+        run_packed_ctx(
+            d.ranks[rank_idx],
+            d.ranks[rank_idx].layers[i].k_proj,
+            std.ffi.Ptr.as_const(d.ranks[rank_idx].axn.ptr()),
+            d.ranks[rank_idx].ck.ptr(),
+            m
+        )
+        run_packed_ctx(
+            d.ranks[rank_idx],
+            d.ranks[rank_idx].layers[i].v_proj,
+            std.ffi.Ptr.as_const(d.ranks[rank_idx].axn.ptr()),
+            d.ranks[rank_idx].cv.ptr(),
+            m
+        )
+        // `ck`/`cv` hold `[m, kv_dim]` and each layer's ring buffer holds `n_slots` rings of
+        // `[DF2_WINDOW, kv_dim]`; this slot's rings are at `slot * stride`.
+        let ring_off = slot * DF2_WINDOW * kv_dim
+        let kr = d.ranks[rank_idx].kr[i].ptr().add(ring_off)
+        let vr = d.ranks[rank_idx].vr[i].ptr().add(ring_off)
+        engine.hip.abi.KernelsAbi.fk_df2_hnr(
+            s,
+            om(d.ranks[rank_idx].ck.ptr()),
+            kv_dim.to_i32(),
+            oc(d.ranks[rank_idx].layers[i].k_norm.ptr()),
+            m.to_i32(),
+            hkv_local.to_i32(),
+            oc(ctx_pos_ptr),
+            engine.qwen.EPS
+        )
+        engine.hip.abi.KernelsAbi.fk_df2_ring_write(
+            s,
+            oc(d.ranks[rank_idx].ck.ptr()),
+            om(kr),
+            m.to_i32(),
+            kv_dim.to_i32(),
+            oc(ctx_pos_ptr)
+        )
+        engine.hip.abi.KernelsAbi.fk_df2_ring_write(
+            s,
+            oc(d.ranks[rank_idx].cv.ptr()),
+            om(vr),
+            m.to_i32(),
+            kv_dim.to_i32(),
+            oc(ctx_pos_ptr)
+        )
+        i += 1
+    }
+}
+
+/// Copy `slot`'s five context KV rings of `rank_idx` into snapshot region `region_idx` of `pool`.
+///
+/// Region `region_idx` is laid out `[layer][kr, vr]`, each ring `DF2_WINDOW * kv_rows` fp16 rows.
+pub fn DFlash2Drafter.save_slot_rings(
+    d: DFlash2Drafter,
+    rank_idx: u64,
+    slot: u64,
+    pool: engine.hip.DevBuf<u16>,
+    region_idx: u64,
+    s: engine.hip.Stream,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    copy_slot_rings(d, rank_idx, slot, pool, region_idx, s, true)
+}
+
+/// Copy snapshot region `region_idx` of `pool` back over `slot`'s context KV rings of `rank_idx`.
+pub fn DFlash2Drafter.restore_slot_rings(
+    d: DFlash2Drafter,
+    rank_idx: u64,
+    slot: u64,
+    pool: engine.hip.DevBuf<u16>,
+    region_idx: u64,
+    s: engine.hip.Stream,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    copy_slot_rings(d, rank_idx, slot, pool, region_idx, s, false)
+}
+
+priv fn copy_slot_rings(
+    d: DFlash2Drafter,
+    rank_idx: u64,
+    slot: u64,
+    pool: engine.hip.DevBuf<u16>,
+    region_idx: u64,
+    s: engine.hip.Stream,
+    save: bool,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    assert slot < d.n_slots
+    let ring = DF2_WINDOW * d.kv_rows
+    let per_region = DF2_LAYERS * 2 * ring
+    let base = region_idx * per_region
+    assert base + per_region <= engine.hip.DevBuf.len(pool)
+    let dev = d.ranks[rank_idx].dev
+    engine.hip.set_device(dev)
+    let i: u64 = 0
+    while i < DF2_LAYERS {
+        let live_off = slot * ring
+        let kr_live = d.ranks[rank_idx].kr[i].ptr().add(live_off)
+        let vr_live = d.ranks[rank_idx].vr[i].ptr().add(live_off)
+        let kr_pool = pool.ptr().add(base + (i * 2) * ring)
+        let vr_pool = pool.ptr().add(base + (i * 2 + 1) * ring)
+        // Both ranges are `ring` fp16 elements inside live allocations on `r.dev`, and `s`
+        // orders the copy against the slot's context stores and draft passes.
+        if save {
+            engine.hip.copy_d2d(kr_pool, std.ffi.Ptr.as_const(kr_live), ring, s)
+            engine.hip.copy_d2d(vr_pool, std.ffi.Ptr.as_const(vr_live), ring, s)
+        } else {
+            engine.hip.copy_d2d(kr_live, std.ffi.Ptr.as_const(kr_pool), ring, s)
+            engine.hip.copy_d2d(vr_live, std.ffi.Ptr.as_const(vr_pool), ring, s)
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draft pass (recordable into a HIP graph).
+// ---------------------------------------------------------------------------
+
+/// `fk_packed` scores at most 16 rows per launch; chunk a full-slot draft row set through it.
+priv fn run_packed_rows(
+    r: view Df2Rank,
+    w: view PackedDev,
+    xq: std.ffi.Ptr<i8>,
+    xd: std.ffi.Ptr<f32>,
+    xtot: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    rows: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let xs = rows.to_i32()
+    let b_off: u64 = 0
+    while b_off < rows {
+        let n = std.num.min(rows - b_off, 16)
+        engine.hip.abi.KernelsAbi.fk_packed(
+            r.s,
+            w.is_t6,
+            oc(w.streams.ptr()),
+            oc(w.s_row.ptr()),
+            w.unit,
+            op(xq),
+            op(xd),
+            op(xtot),
+            xs,
+            b_off.to_i32(),
+            om(y.add(b_off * w.rows)),
+            w.rows.to_i64(),
+            w.cols.to_i32(),
+            n.to_i32(),
+            w.rows.to_i32()
+        )
+        b_off += n
+    }
+}
+
+/// One DFlash2 layer of the batched draft forward: attention over each slot's own context
+/// ring followed by the gated MLP, both with their convolution residuals.
+priv fn launch_layer_forward(
+    r: view Df2Rank,
+    l: view Df2Layer,
+    i: u64,
+    tp: u64,
+    hq_local: u64,
+    hkv_local: u64,
+    ff_local: u64,
+    n_slots: u64,
+    n_rows: u64,
+    pos0_ptr: std.ffi.MutPtr<i32>,
+    err_ptr: std.ffi.MutPtr<i32>,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let n_rows_i = n_rows.to_i32()
+    let q_rows_i = (hq_local * 128).to_i32()
+    let kv_rows_i = (hkv_local * 128).to_i32()
+    let ff_local_i = ff_local.to_i32()
+    let none_c_u32: Option<std.ffi.Ptr<u32>> = .None
+    let none_m_i8: Option<std.ffi.MutPtr<i8>> = .None
+    let none_m_f32: Option<std.ffi.MutPtr<f32>> = .None
+
+    engine.hip.abi.KernelsAbi.fk_df2_rms(
+        r.s,
+        oc(r.h.ptr()),
+        oc(l.input_ln.ptr()),
+        om(r.n_buf.ptr()),
+        engine.qwen.HIDDEN.to_i32(),
+        n_rows_i,
+        engine.qwen.EPS
+    )
+    engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+        r.s,
+        oc(l.attn_conv_kp.ptr()),
+        oc(r.n_buf.ptr()),
+        om(r.cf.ptr()),
+        512,
+        engine.qwen.HIDDEN.to_i32(),
+        n_rows_i,
+        512
+    )
+    engine.hip.abi.KernelsAbi.fk_df2_conv_quant_3_rows(
+        r.s,
+        oc(r.n_buf.ptr()),
+        oc(r.cf.ptr()),
+        oc(l.attn_conv_base.ptr()),
+        oc(l.q_proj.sign_in.ptr()),
+        om(r.q_scratch[0].xq.ptr()),
+        om(r.q_scratch[0].xd.ptr()),
+        om(r.q_scratch[0].xtot.ptr()),
+        oc(l.k_proj.sign_in.ptr()),
+        om(r.q_scratch[1].xq.ptr()),
+        om(r.q_scratch[1].xd.ptr()),
+        om(r.q_scratch[1].xtot.ptr()),
+        oc(l.v_proj.sign_in.ptr()),
+        om(r.q_scratch[2].xq.ptr()),
+        om(r.q_scratch[2].xd.ptr()),
+        om(r.q_scratch[2].xtot.ptr()),
+        n_rows_i,
+        n_rows_i
+    )
+    let si: u64 = 0
+    while si < n_slots {
+        engine.hip.abi.KernelsAbi.fk_df2_qkv_packed(
+            r.s,
+            oc(l.q_proj.streams.ptr()),
+            oc(l.q_proj.s_row.ptr()),
+            l.q_proj.unit,
+            oc(r.q_scratch[0].xq.ptr()),
+            oc(r.q_scratch[0].xd.ptr()),
+            oc(r.q_scratch[0].xtot.ptr()),
+            om(r.q_buf.ptr()),
+            q_rows_i,
+            oc(l.k_proj.streams.ptr()),
+            oc(l.k_proj.s_row.ptr()),
+            l.k_proj.unit,
+            oc(r.q_scratch[1].xq.ptr()),
+            oc(r.q_scratch[1].xd.ptr()),
+            oc(r.q_scratch[1].xtot.ptr()),
+            om(r.bk_buf.ptr()),
+            kv_rows_i,
+            oc(l.v_proj.streams.ptr()),
+            oc(l.v_proj.s_row.ptr()),
+            l.v_proj.unit,
+            oc(r.q_scratch[2].xq.ptr()),
+            oc(r.q_scratch[2].xd.ptr()),
+            oc(r.q_scratch[2].xtot.ptr()),
+            om(r.bv_buf.ptr()),
+            n_rows_i,
+            (si * DF2_BLOCK).to_i32()
+        )
+        si += 1
+    }
+    engine.hip.abi.KernelsAbi.fk_df2_qk_hnr_rows(
+        r.s,
+        om(r.q_buf.ptr()),
+        om(r.bk_buf.ptr()),
+        oc(l.q_norm.ptr()),
+        oc(l.k_norm.ptr()),
+        hq_local.to_i32(),
+        hkv_local.to_i32(),
+        n_rows_i,
+        oc(pos0_ptr),
+        engine.qwen.EPS
+    )
+    // Attention over every slot's own context ring; the kernel offsets by row / 8 and the
+    // rings for this layer are contiguous over slots.
+    let kv_dim = hkv_local * 128
+    engine.hip.abi.KernelsAbi.fk_df2_attn_quant_rows(
+        r.s,
+        oc(r.q_buf.ptr()),
+        oc(r.kr[i].ptr()),
+        oc(r.vr[i].ptr()),
+        oc(r.bk_buf.ptr()),
+        oc(r.bv_buf.ptr()),
+        oc(l.o_proj.sign_in.ptr()),
+        om(r.q_scratch[0].xq.ptr()),
+        om(r.q_scratch[0].xd.ptr()),
+        om(r.q_scratch[0].xtot.ptr()),
+        hq_local.to_i32(),
+        hkv_local.to_i32(),
+        n_rows_i,
+        n_rows_i,
+        oc(pos0_ptr),
+        (DF2_WINDOW * kv_dim).to_i32()
+    )
+    run_packed_rows(
+        r,
+        l.o_proj,
+        std.ffi.Ptr.as_const(r.q_scratch[0].xq.ptr()),
+        std.ffi.Ptr.as_const(r.q_scratch[0].xd.ptr()),
+        std.ffi.Ptr.as_const(r.q_scratch[0].xtot.ptr()),
+        r.a_buf.ptr(),
+        n_rows
+    )
+    if tp == 2 {
+        let sj: u64 = 0
+        while sj < n_slots {
+            let a_off = sj * DF2_BLOCK * engine.qwen.HIDDEN
+            engine.hip.abi.KernelsAbi.fk_df2_p2p_allreduce_conv_add(
+                r.s,
+                oc(r.a_buf.ptr().add(a_off)),
+                oc(r.cf.ptr().add(sj * DF2_BLOCK * 512)),
+                oc(l.attn_conv_base.ptr()),
+                om(r.h.ptr().add(a_off)),
+                om(r.p2p.scratch.ptr()),
+                om(r.p2p.flags.ptr()),
+                om(r.p2p.seq_ctrs.ptr()),
+                r.p2p.peer_scratch,
+                r.p2p.peer_flags,
+                engine.hip.P2P_DEFAULT_SPIN,
+                om(err_ptr)
+            )
+            sj += 1
+        }
+    } else {
+        engine.hip.abi.KernelsAbi.fk_df2_conv_rows(
+            r.s,
+            oc(r.a_buf.ptr()),
+            oc(r.cf.ptr()),
+            oc(l.attn_conv_base.ptr()),
+            1,
+            n_rows_i,
+            om(r.h.ptr()),
+            1
+        )
+    }
+
+    engine.hip.abi.KernelsAbi.fk_df2_rms(
+        r.s,
+        oc(r.h.ptr()),
+        oc(l.post_ln.ptr()),
+        om(r.n_buf.ptr()),
+        engine.qwen.HIDDEN.to_i32(),
+        n_rows_i,
+        engine.qwen.EPS
+    )
+    engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+        r.s,
+        oc(l.mlp_conv_kp.ptr()),
+        oc(r.n_buf.ptr()),
+        om(r.cf.ptr()),
+        512,
+        engine.qwen.HIDDEN.to_i32(),
+        n_rows_i,
+        512
+    )
+    engine.hip.abi.KernelsAbi.fk_df2_conv_quant_2_rows(
+        r.s,
+        oc(r.n_buf.ptr()),
+        oc(r.cf.ptr()),
+        oc(l.mlp_conv_base.ptr()),
+        oc(l.gate_proj.sign_in.ptr()),
+        om(r.q_scratch[0].xq.ptr()),
+        om(r.q_scratch[0].xd.ptr()),
+        om(r.q_scratch[0].xtot.ptr()),
+        oc(l.up_proj.sign_in.ptr()),
+        om(r.q_scratch[1].xq.ptr()),
+        om(r.q_scratch[1].xd.ptr()),
+        om(r.q_scratch[1].xtot.ptr()),
+        none_c_u32,
+        none_m_i8,
+        none_m_f32,
+        none_m_f32,
+        n_rows_i,
+        n_rows_i
+    )
+    let sk: u64 = 0
+    while sk < n_slots {
+        engine.hip.abi.KernelsAbi.fk_df2_gu_packed(
+            r.s,
+            oc(l.gate_proj.streams.ptr()),
+            oc(l.gate_proj.s_row.ptr()),
+            l.gate_proj.unit,
+            oc(r.q_scratch[0].xq.ptr()),
+            oc(r.q_scratch[0].xd.ptr()),
+            oc(r.q_scratch[0].xtot.ptr()),
+            om(r.mg_buf.ptr()),
+            oc(l.up_proj.streams.ptr()),
+            oc(l.up_proj.s_row.ptr()),
+            l.up_proj.unit,
+            oc(r.q_scratch[1].xq.ptr()),
+            oc(r.q_scratch[1].xd.ptr()),
+            oc(r.q_scratch[1].xtot.ptr()),
+            om(r.mu_buf.ptr()),
+            ff_local_i,
+            n_rows_i,
+            (sk * DF2_BLOCK).to_i32()
+        )
+        sk += 1
+    }
+    engine.hip.abi.KernelsAbi.fk_df2_swiglu_quant_rows(
+        r.s,
+        oc(r.mg_buf.ptr()),
+        oc(r.mu_buf.ptr()),
+        oc(l.down_proj.sign_in.ptr()),
+        om(r.q_scratch[0].xq.ptr()),
+        om(r.q_scratch[0].xd.ptr()),
+        om(r.q_scratch[0].xtot.ptr()),
+        ff_local_i,
+        n_rows_i,
+        n_rows_i
+    )
+    run_packed_rows(
+        r,
+        l.down_proj,
+        std.ffi.Ptr.as_const(r.q_scratch[0].xq.ptr()),
+        std.ffi.Ptr.as_const(r.q_scratch[0].xd.ptr()),
+        std.ffi.Ptr.as_const(r.q_scratch[0].xtot.ptr()),
+        r.a_buf.ptr(),
+        n_rows
+    )
+    if tp == 2 {
+        let sj: u64 = 0
+        while sj < n_slots {
+            let a_off = sj * DF2_BLOCK * engine.qwen.HIDDEN
+            engine.hip.abi.KernelsAbi.fk_df2_p2p_allreduce_conv_add(
+                r.s,
+                oc(r.a_buf.ptr().add(a_off)),
+                oc(r.cf.ptr().add(sj * DF2_BLOCK * 512)),
+                oc(l.mlp_conv_base.ptr()),
+                om(r.h.ptr().add(a_off)),
+                om(r.p2p.scratch.ptr()),
+                om(r.p2p.flags.ptr()),
+                om(r.p2p.seq_ctrs.ptr()),
+                r.p2p.peer_scratch,
+                r.p2p.peer_flags,
+                engine.hip.P2P_DEFAULT_SPIN,
+                om(err_ptr)
+            )
+            sj += 1
+        }
+    } else {
+        engine.hip.abi.KernelsAbi.fk_df2_conv_rows(
+            r.s,
+            oc(r.a_buf.ptr()),
+            oc(r.cf.ptr()),
+            oc(l.mlp_conv_base.ptr()),
+            1,
+            n_rows_i,
+            om(r.h.ptr()),
+            1
+        )
+    }
+}
+
+/// Record the 5-layer DFlash2 forward kernels for `rank_idx` into its current stream
+/// (suitable for HIP Graph capture), leaving normalized `[n_slots * 7, 2048]` hidden states
+/// in `h_draft`. `n_slots` is the number of draft slots; each slot contributes 8 rows
+/// (1 anchor + 7 drafts). `meta` is the device buffer holding `[pos0_s, anchor_s]` per
+/// slot. `pos0_ptr` is the device buffer holding `pos0_s + t` for each draft row.
+pub fn DFlash2Drafter.launch_rank_hidden(
+    d: DFlash2Drafter,
+    rank_idx: u64,
+    embed_u8: std.ffi.Ptr<u8>,
+    embed_scale: std.ffi.Ptr<u16>,
+    err_ptr: std.ffi.MutPtr<i32>,
+    n_slots: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r = match d.ranks.get_view(rank_idx) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    let tp = d.tp
+    let n_rows = n_slots * DF2_BLOCK
+    let pos0_ptr = r.pos_rows.ptr()
+
+    engine.hip.abi.KernelsAbi.fk_df2_embed_block_rows(
+        r.s,
+        op(embed_u8),
+        op(embed_scale),
+        oc(r.draft_meta_buf.ptr()),
+        DF2_MASK_ID,
+        om(r.h.ptr()),
+        n_rows.to_i32()
+    )
+    let i: u64 = 0
+    while i < DF2_LAYERS {
+        match r.layers.get_view(i) {
+            .Some(l) =>
+                launch_layer_forward(
+                    r,
+                    l,
+                    i,
+                    tp,
+                    d.hq_local,
+                    d.hkv_local,
+                    d.ff_local,
+                    n_slots,
+                    n_rows,
+                    pos0_ptr,
+                    err_ptr
+                )
+            .None => return
+        }
+        i += 1
+    }
+    engine.hip.abi.KernelsAbi.fk_df2_rms_rows_gather(
+        r.s,
+        oc(r.h.ptr()),
+        oc(r.norm.ptr()),
+        om(r.h_draft.ptr()),
+        engine.qwen.HIDDEN.to_i32(),
+        (n_slots * DF2_DRAFT_K).to_i32(),
+        DF2_BLOCK.to_i32(),
+        engine.qwen.EPS
+    )
+}
+
+/// Record on-card BAR1 P2P top-16 merge + candidate selector + walk inside the per-rank
+/// draft HIP graph. On rank 0, writes the `n_slots * 7` chosen draft token IDs into
+/// `ranks[rank_idx].draft_ids`. `n_slots` is the number of draft slots; each slot
+/// contributes 7 drafts. `own_cand`/`own_unary` are the rank-local top-16 candidates
+/// (before p2p merge). `err_ptr` is the error flag.
+pub fn DFlash2Drafter.launch_rank_top16_and_select(
+    d: DFlash2Drafter,
+    rank_idx: u64,
+    own_cand: std.ffi.Ptr<i32>,
+    own_unary: std.ffi.Ptr<f32>,
+    err_ptr: std.ffi.MutPtr<i32>,
+    n_slots: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r = match d.ranks.get_view(rank_idx) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return
+        }
+    }
+    let tp = d.tp
+    let n_drafts = n_slots * DF2_DRAFT_K
+    let slot_stride = DF2_DRAFT_K * 16
+    if tp == 2 && rank_idx == 1 {
+        let si: u64 = 0
+        while si < n_slots {
+            let off = si * slot_stride
+            engine.hip.abi.KernelsAbi.fk_df2_top16_p2p_send_rows(
+                r.s,
+                op(own_cand.add(off)),
+                op(own_unary.add(off)),
+                r.p2p.peer_top16_buf,
+                r.p2p.peer_top16_flags,
+                om(r.p2p.top16_seq.ptr()),
+                (2 * n_slots).to_i32()
+            )
+            si += 1
+        }
+        return
+    }
+    let cand_ptr: std.ffi.Ptr<i32> = if tp == 2 {
+        let si: u64 = 0
+        while si < n_slots {
+            let off = si * slot_stride
+            engine.hip.abi.KernelsAbi.fk_df2_top16_p2p_merge_rows(
+                r.s,
+                op(own_cand.add(off)),
+                op(own_unary.add(off)),
+                oc(r.p2p.top16_buf.ptr()),
+                oc(r.p2p.top16_flags.ptr()),
+                om(r.p2p.top16_seq.ptr()),
+                om(r.sel_cand.ptr().add(off)),
+                om(r.sel_unary.ptr().add(off)),
+                engine.hip.P2P_DEFAULT_SPIN,
+                om(err_ptr),
+                (2 * n_slots).to_i32()
+            )
+            si += 1
+        }
+        std.ffi.Ptr.as_const(r.sel_cand.ptr())
+    } else {
+        own_cand
+    }
+    let unary_ptr: std.ffi.Ptr<f32> = if tp == 2 {
+        std.ffi.Ptr.as_const(r.sel_unary.ptr())
+    } else {
+        own_unary
+    }
+
+    engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+        r.s,
+        oc(d.selector.hidden_proj.ptr()),
+        oc(r.h_draft.ptr()),
+        om(r.sel_h.ptr()),
+        256,
+        engine.qwen.HIDDEN.to_i32(),
+        n_drafts.to_i32(),
+        256
+    )
+    engine.hip.abi.KernelsAbi.fk_df2_selector_score_rows(
+        r.s,
+        oc(d.selector.pred_cb.ptr()),
+        oc(d.selector.succ_cb.ptr()),
+        op(cand_ptr),
+        op(unary_ptr),
+        oc(r.sel_h.ptr()),
+        oc(r.draft_meta_buf.ptr()),
+        om(r.sel_scores.ptr()),
+        n_slots.to_i32()
+    )
+    engine.hip.abi.KernelsAbi.fk_df2_walk_rows(
+        r.s,
+        oc(r.sel_scores.ptr()),
+        op(cand_ptr),
+        om(r.draft_ids.ptr()),
+        n_slots.to_i32()
+    )
+}

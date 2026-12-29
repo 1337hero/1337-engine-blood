@@ -1,0 +1,320 @@
+namespace engine.tokenizer
+
+fn expected_text(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts {
+        out.push(part.clone())
+    }
+    out
+}
+
+fn bytes_of(values: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        out.push(value.to_u8())
+    }
+    out
+}
+
+test "pretokenise splits words, contractions, numbers, and punctuation" {
+    assert pretokenise("Hello, world!") == expected_text(["Hello", ",", " world", "!"])
+    assert pretokenise("don't I'VE") == expected_text(["don", "'t", " I", "'VE"])
+    assert pretokenise("a123b") == expected_text(["a", "1", "2", "3", "b"])
+    assert pretokenise("foo -> bar\n\n") == expected_text(["foo", " ->", " bar", "\n\n"])
+    assert pretokenise("a  \n b") == expected_text(["a", "  \n", " b"])
+}
+
+test "base64 decoder matches the tiktoken loader" {
+    assert decode_base64("aGVsbG8=")? == bytes_of([104, 101, 108, 108, 111])
+    assert decode_base64("AAEC/w==")? == bytes_of([0, 1, 2, 255])
+    assert decode_base64("")? == []
+    assert (try decode_base64("abc")) is .Err(_)
+    assert (try decode_base64("!!!!")) is .Err(_)
+}
+
+test "GPT-2 byte-level tokens map back to bytes" {
+    assert byte_level_to_bytes("hello")? == bytes_of([104, 101, 108, 108, 111])
+    assert byte_level_to_bytes(text_of_scalars([0x120]))? == bytes_of([32])
+    assert byte_level_to_bytes(text_of_scalars([0x121]))? == bytes_of([127])
+    assert byte_level_to_bytes(text_of_scalars([0x142]))? == bytes_of([160])
+    assert byte_level_to_bytes(text_of_scalars([0x143]))? == bytes_of([173])
+    assert (try byte_level_to_bytes(text_of_scalars([0x20]))) is .Err(_)
+    assert (try byte_level_to_bytes(text_of_scalars([0x144]))) is .Err(_)
+}
+
+fn text_of_scalars(cps: [u32]) -> str {
+    let out = std.text.with_capacity(cps.len())
+    for cp in cps {
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+test "byte vocabulary encodes and decodes raw bytes" {
+    let tok = Tokenizer.from_byte_vocab()
+    assert tok.vocab_size() == 256
+    let ids = tok.encode_segment("Hi!", false)
+    assert ids == [72, 105, 33]
+    assert tok.decode(ids) == "Hi!"
+    assert tok.token_kind(0) is .Normal
+    assert tok.validate_id(255) is .Ok(255)
+    assert tok.validate_id(256) is .Err(_)
+}
+
+test "special tokens are recognized only when allowed" {
+    let tok = Tokenizer.from_byte_vocab_with_added([
+        ("<|im_end|>", TokenKind.SilentControl),
+        ("<tool_call>", TokenKind.Special),
+    ])
+    assert tok.special_id("<|im_end|>") is .Some(256)
+    assert tok.special_id("<tool_call>") is .Some(257)
+    assert tok.special_id("<missing>") is .None
+    assert tok.token_kind(256) is .SilentControl
+    assert tok.token_kind(257) is .Special
+    assert tok.token_kind(9999) is .Normal
+
+    let special = tok.encode_segment("hi <|im_end|> bye", true)
+    assert special == [104, 105, 32, 256, 32, 98, 121, 101]
+    assert tok.decode(special) == "hi <|im_end|> bye"
+
+    let plain = tok.encode_segment("hi <|im_end|> bye", false)
+    assert !plain.contains(256)
+    assert tok.decode(plain) == "hi <|im_end|> bye"
+}
+fn json_quote(text: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: text.clone() })
+}
+
+fn gpt2_char(b: u32) -> str {
+    let cp = if (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF) {
+        b
+    } else if b <= 0x20 {
+        0x100 + b
+    } else if b == 0xAD {
+        0x143
+    } else {
+        0x121 + (b - 0x7F)
+    }
+    text_of_scalars([cp])
+}
+
+fn bytes_to_gpt2(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(gpt2_char(b.to_u32()))
+    }
+    out
+}
+
+fn gpt2_text(text: str) -> str {
+    bytes_to_gpt2(std.bytes.of_str(text))
+}
+
+fn vocab_json(extra: [(str, u32)]) -> str {
+    let out = "{"
+    let b: u32 = 0
+    while b < 256 {
+        if b > 0 {
+            out.push(",")
+        }
+        out.push(json_quote(gpt2_char(b)))
+        out.push(":")
+        std.text.push_u64(mut out, b.to_u64())
+        b += 1
+    }
+    for pair in extra {
+        out.push(",")
+        out.push(json_quote(gpt2_text(pair.0)))
+        out.push(":")
+        std.text.push_u64(mut out, pair.1.to_u64())
+    }
+    out.push("}")
+    out
+}
+
+fn merges_json(pairs: [(str, str)]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < pairs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("[")
+        out.push(json_quote(gpt2_text(pairs[i].0)))
+        out.push(",")
+        out.push(json_quote(gpt2_text(pairs[i].1)))
+        out.push("]")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn added_json(entries: [(u32, str, bool)]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < entries.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("{\"id\":")
+        std.text.push_u64(mut out, entries[i].0.to_u64())
+        out.push(",\"content\":")
+        out.push(json_quote(entries[i].1))
+        out.push(",\"special\":")
+        out.push(if entries[i].2 { "true" } else { "false" })
+        out.push("}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn write_hf_files(
+    tmp: std.r#test.TempDir,
+    normalizer: str,
+    extra_vocab: [(str, u32)],
+    merge_pairs: [(str, str)],
+    added: [(u32, str, bool)],
+    include_added: bool,
+    config_extra: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "{\"normalizer\":"
+    root.push(normalizer)
+    if include_added {
+        root.push(",\"added_tokens\":")
+        root.push(added_json(added))
+    }
+    root.push(",\"model\":{\"type\":\"BPE\",\"vocab\":")
+    root.push(vocab_json(extra_vocab))
+    root.push(",\"merges\":")
+    root.push(merges_json(merge_pairs))
+    root.push("}}")
+    std.sys.Fs.write(tmp.join("tokenizer.json")?, std.bytes.of_str(root))?
+
+    let config = "{\"eos_token\":\"<|im_end|>\",\"pad_token\":\"<|endoftext|>\""
+    config.push(config_extra)
+    config.push("}")
+    std.sys.Fs.write(tmp.join("tokenizer_config.json")?, std.bytes.of_str(config))?
+}
+
+test "HF BPE follows merge ranks, NFC, and added tokens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tok-hf-merges")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_hf_files(
+            tmp,
+            "{\"type\":\"NFC\"}",
+            [
+                ("__", 256),
+                ("in", 257),
+                ("it", 258),
+                ("init", 259),
+                ("___", 260),
+                ("_init", 261),
+                ("俱乐部", 262),
+            ],
+            [("_", "_"), ("i", "n"), ("i", "t"), ("in", "it"), ("__", "_")],
+            [
+                (270, "<|endoftext|>", true),
+                (271, "<|im_start|>", true),
+                (272, "<|im_end|>", true),
+                (273, "<tool_call>", false),
+                (274, "<|tool_call_start|>", true),
+            ],
+            true,
+            ""
+        )?
+        let tok = Tokenizer.from_model_dir(tmp.path())?
+        assert tok.encode_segment("___init___", false) == [260, 259, 260]
+        let club = tok.encode_segment("俱乐部", false)
+        assert club != [262]
+        assert tok.decode(club) == "俱乐部"
+        let decomposed = text_of_scalars(['c', 'a', 'f', 'e', 0x0301])
+        let precomposed = text_of_scalars(['c', 'a', 'f', 0x00E9])
+        assert tok.encode_segment(decomposed, false) == tok.encode_segment(precomposed, false)
+        assert tok.encode_segment("<|im_end|>", true) == [272]
+        assert !tok.encode_segment("hi <|im_end|> bye", false).contains(272)
+        assert tok.token_kind(270) is .SilentControl
+        assert tok.token_kind(271) is .SilentControl
+        assert tok.token_kind(272) is .SilentControl
+        assert tok.token_kind(273) is .Special
+        assert tok.token_kind(274) is .Special
+        assert tok.special_id("<tool_call>") is .Some(273)
+        assert tok.special_id("<|tool_call_start|>") is .Some(274)
+        assert tok.special_id("<missing>") is .None
+    }
+}
+
+test "HF loader preserves base vocab and validates inputs" {
+    provide { std.sys.Host } {
+        let first = std.r#test.TempDir.with_prefix("tok-hf-small")?
+        defer std.r#test.TempDir.close_quiet(move first)
+        write_hf_files(
+            first,
+            "null",
+            [("ab", 300)],
+            [("a", "b")],
+            [(260, "<|im_end|>", true)],
+            true,
+            ""
+        )?
+        let tok = Tokenizer.from_model_dir(first.path())?
+        assert tok.vocab_size() == 301
+        assert tok.decode([300]) == "ab"
+
+        let fallback = std.r#test.TempDir.with_prefix("tok-hf-fallback")?
+        defer std.r#test.TempDir.close_quiet(move fallback)
+        write_hf_files(
+            fallback,
+            "null",
+            [],
+            [],
+            [],
+            false,
+            ",\"added_tokens_decoder\":{\"260\":{\"content\":\"<|im_end|>\",\"special\":true},\"261\":{\"content\":\"<|endoftext|>\",\"special\":true}}"
+        )?
+        let fallback_tok = Tokenizer.from_model_dir(fallback.path())?
+        assert fallback_tok.eos == 260
+        assert fallback_tok.bos == 261
+
+        let bad_norm = std.r#test.TempDir.with_prefix("tok-hf-badnorm")?
+        defer std.r#test.TempDir.close_quiet(move bad_norm)
+        write_hf_files(
+            bad_norm,
+            "{\"type\":\"NFKC\"}",
+            [],
+            [],
+            [(260, "<|im_end|>", true)],
+            true,
+            ""
+        )?
+        assert (try Tokenizer.from_model_dir(bad_norm.path())) is .Err(_)
+
+        let empty_added = std.r#test.TempDir.with_prefix("tok-hf-empty")?
+        defer std.r#test.TempDir.close_quiet(move empty_added)
+        write_hf_files(
+            empty_added,
+            "null",
+            [],
+            [],
+            [(260, "", true), (261, "<|im_end|>", true)],
+            true,
+            ""
+        )?
+        assert (try Tokenizer.from_model_dir(empty_added.path())) is .Err(_)
+
+        let huge_id = std.r#test.TempDir.with_prefix("tok-hf-huge")?
+        defer std.r#test.TempDir.close_quiet(move huge_id)
+        write_hf_files(
+            huge_id,
+            "null",
+            [],
+            [],
+            [(4294967295, "<|im_end|>", true)],
+            true,
+            ""
+        )?
+        assert (try Tokenizer.from_model_dir(huge_id.path())) is .Err(_)
+    }
+}

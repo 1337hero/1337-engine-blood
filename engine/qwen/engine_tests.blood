@@ -1,0 +1,550 @@
+namespace engine.qwen.engine
+
+// Tests for `engine/qwen/engine.blood`, `forward.blood` and `spec.blood`: the pure pieces
+// (KV page pool, layer counts / KV tail plan, snapshot budget, step-group validation, step
+// mode debug text) plus real-model GPU tests gated on `QWEN4_MODEL_DIR` / `QWEN38_MODEL_DIR`
+// (they skip cleanly when the variable is unset, and take an exclusive file lock because the
+// multi-GiB model loads share the cards).
+
+// ---------------------------------------------------------------------------
+// KV pool: the three `kv_pool_tests` of `src/qwen/engine.rs`, verbatim.
+// ---------------------------------------------------------------------------
+
+test "pinned_pages_shared_with_a_slot_are_not_charged_twice" {
+    // Two slots and a 32-token context: pages_per_slot 3, pages_total 4.
+    let kv = KvPool.new(2, 32)
+    let prep = kv.prepare(0, 17)?
+    assert prep is .Some(_)
+    let pinned = kv.pin_pages(0, 1)
+    assert pinned.len() == 1
+    assert pinned[0] == 0
+    // Slot 0 still holds the pinned page, so its cached tokens already account for it.
+    assert kv.pinned_only_pages() == 0
+
+    // The snapshot's page outlives the slot that produced it: only the pin holds it now.
+    KvPool.reset_slot(mut kv, 0)
+    assert kv.pinned_only_pages() == 1
+    assert !kv.free.contains(0)
+
+    // Restoring the snapshot into another slot shares the page with that slot again.
+    assert KvPool.restore_slot(mut kv, 1, pinned.view_of(), true) is .Some(_)
+    assert kv.pinned_only_pages() == 0
+
+    // Dropping the restored slot and then the snapshot returns the page once.
+    KvPool.reset_slot(mut kv, 1)
+    assert kv.pinned_only_pages() == 1
+    KvPool.unpin(mut kv, pinned.view_of())
+    assert kv.pinned_only_pages() == 0
+    assert kv.free.contains(0)
+}
+
+test "pages_pinned_by_two_snapshots_stay_monopolised_until_the_last_pin" {
+    let kv = KvPool.new(2, 32)
+    let prep = kv.prepare(0, 16)?
+    assert prep is .Some(_)
+    let first = kv.pin_pages(0, 1)
+    let second = kv.pin_pages(0, 1)
+    assert first.len() == 1
+    assert second.len() == 1
+    assert first[0] == second[0]
+    KvPool.reset_slot(mut kv, 0)
+    assert kv.pinned_only_pages() == 1
+    assert kv.pages_freed_by_one_unpin(first.view_of()) == 0
+    assert kv.pages_share_pins(first.view_of())
+    assert kv.pages_share_pins(second.view_of())
+    KvPool.unpin(mut kv, first.view_of())
+    assert kv.pinned_only_pages() == 1
+    assert kv.pages_freed_by_one_unpin(second.view_of()) == 1
+    assert !kv.pages_share_pins(second.view_of())
+    KvPool.unpin(mut kv, second.view_of())
+    assert kv.pinned_only_pages() == 0
+}
+
+test "restore_slot_reuses_slots_own_unpinned_page_when_free_list_is_empty" {
+    // Two slots and a 32-token context: pages_total = 4.
+    let kv = KvPool.new(2, 32)
+    let p0 = kv.prepare(0, 32)?
+    assert p0 is .Some(_)
+    let pinned = kv.pin_pages(0, 1)
+    let p1 = kv.prepare(1, 32)?
+    assert p1 is .Some(_)
+    assert kv.free.len() == 0
+    assert kv.slot_would_free_a_page(0)
+
+    // Restoring a partial-tail snapshot into slot 0 releases slot 0's unpinned page first,
+    // supplying the tail page without failing.
+    let tail = KvPool.restore_slot(mut kv, 0, pinned.view_of(), true)
+    assert tail is .Some(_)
+    assert kv.slot_pages[0].len() == 2
+}
+
+test "kv_pool_prepare_reports_added_pages_and_enforces_the_context_cap" {
+    // Single slot and a 64-token context: pages_per_slot 5, pages_total 5, identity map.
+    let kv1 = KvPool.new(1, 64)
+    assert kv1.pages_per_slot == 5
+    assert kv1.pages_total == 5
+    assert kv1.free.len() == 0
+    assert kv1.slot_pages[0].len() == 5
+    let first = kv1.prepare(0, 17)?
+    // The identity map uploads all five pages on the first prepare, then nothing new.
+    assert first is .Some((0, 5))
+    let again = kv1.prepare(0, 17)?
+    assert again is .None
+    match try kv1.prepare(0, 81) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "slot 0 position 81 exceeds the 80 token context"
+    }
+
+    // Two slots and a 32-token context: three pages per slot, four in the pool.
+    let kv2 = KvPool.new(2, 32)
+    assert kv2.pages_per_slot == 3
+    assert kv2.pages_total == 4
+    assert kv2.free.len() == 4
+    assert kv2.slot_pages[0].len() == 0
+    let r1 = kv2.prepare(0, 17)?
+    assert r1 is .Some((0, 2))
+    assert kv2.slot_pages[0].len() == 2
+    let r2 = kv2.prepare(0, 33)?
+    assert r2 is .Some((2, 3))
+    // Slot 1 needs two pages but only one is left in the pool.
+    match try kv2.prepare(1, 17) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "KV cache pool exhausted (4 pages)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer counts, KV tail plan and the snapshot budget.
+// ---------------------------------------------------------------------------
+
+priv const QWEN4_CFG: str = r#"{"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text", "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320, "hc_lowrank": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid", "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4, "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8, "ngram_size": 3, "split_ngram_parts": 128, "full_attention_interval": 4, "partial_rotary_factor": 0.25, "rope_parameters": {"rope_theta": 10000000.0}}}"#
+
+priv const QWEN35_CFG: str = r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320, "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256, "intermediate_size": 17408, "full_attention_interval": 4, "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}}}"#
+
+test "layer_counts_and_kv_tail_plan_match_the_model_geometry" {
+    // Qwen4: 40 layers, full attention every 4th => 10 full/QSA layers and 30 GDN layers.
+    let cfg4 = std.json.Value.parse(QWEN4_CFG)?
+    let g4 = engine.qwen.geom.QwenGeom.from_config(
+        cfg4,
+        engine.qwen.geom.PlePlacement.Vram
+    )?
+    let c4 = LayerCounts.new(g4)
+    assert c4.gdn == 30
+    assert c4.full == 10
+    assert c4.idx == 10
+    let t4 = KvTailPlan.for_rank(g4, 1)
+    assert t4.layers() == 10
+    assert t4.n_layers() == 10
+    assert t4.page_elems() == 16 * 1 * 256
+    assert t4.pool_elems(4) == 4 * 10 * 2 * 4096
+    assert t4.pool_elems(0) == 0
+    // Entry 1, layer 2 of a 4096-element page: base = (1 * 10 + 2) * 2 * 4096.
+    let off_a = t4.offsets(1, 2)
+    assert off_a.0 == 98304
+    assert off_a.1 == 102400
+    let off_first = t4.offsets(0, 0)
+    assert off_first.0 == 0
+    assert off_first.1 == 4096
+    let off_last = t4.offsets(3, 9)
+    assert off_last.1 == t4.pool_elems(4) - t4.page_elems()
+
+    // Qwen3.5's dense GQA geometry has no indexer state; KV tail pages follow the full layers.
+    let cfg35 = std.json.Value.parse(QWEN35_CFG)?
+    let g35 = engine.qwen.geom.QwenGeom.from_config(
+        cfg35,
+        engine.qwen.geom.PlePlacement.HostMapped
+    )?
+    let c35 = LayerCounts.new(g35)
+    assert c35.full == 16
+    assert c35.idx == 0
+    assert c35.gdn == 48
+    let t35 = KvTailPlan.for_rank(g35, 4)
+    assert t35.layers() == 16
+    assert t35.page_elems() == 16 * 4 * 256
+    assert t35.pool_elems(4) == 4 * 16 * 2 * (16 * 4 * 256)
+}
+
+test "snapshot_budget_divides_into_equal_entries" {
+    assert snapshot_bytes_per(0, 0) == 0
+    assert snapshot_bytes_per(123456, 0) == 0
+    assert snapshot_bytes_per(4096 * 4, 4) == 4096
+    // A Qwen4 snapshot region's KV tail across two ranks: 2 ranks x (4 x 10 x 2 x page_elems),
+    // where each rank holds one KV head of 256 dims over 16 tokens per page.
+    let page_elems = 16 * 1 * 256
+    let per_rank = 4 * 10 * 2 * page_elems
+    let budget = per_rank * 2
+    assert snapshot_bytes_per(budget, 4) == budget / 4
+    assert snapshot_bytes_per(budget, 4) * 4 == budget
+}
+
+// ---------------------------------------------------------------------------
+// Step group / step mode translation (`ServeBackend.step` input shape).
+// ---------------------------------------------------------------------------
+
+priv fn group(slot: u64, tokens: Vec<u32>, mode: engine.sched.StepMode) -> engine.sched.StepGroup {
+    engine.sched.StepGroup { slot, tokens: tokens.clone(), mode }
+}
+
+priv fn u32v(items: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i])
+        i += 1
+    }
+    out
+}
+
+priv fn step_error(groups: [engine.sched.StepGroup]) -> Option<str> {
+    match try engine.qwen.spec.validate_step_groups(groups) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.format())
+    }
+}
+
+test "step_group_validation_translates_modes_and_batch_limits" {
+    let none = engine.sched.SampleTopK.None
+    let top32 = engine.sched.SampleTopK.Top32
+    let top256 = engine.sched.SampleTopK.Top256
+
+    // Rust debug strings for the batched-mode error message.
+    assert engine.qwen.spec.stepmode_debug(.PrefillOnly) == "PrefillOnly"
+    assert engine.qwen.spec.stepmode_debug(.PrefillLast(none)) == "PrefillLast(None)"
+    assert engine.qwen.spec.stepmode_debug(.VerifyAll(top32)) == "VerifyAll(Top32)"
+    assert engine.qwen.spec.stepmode_debug(.DecodeOne(top256)) == "DecodeOne(Top256)"
+
+    // Empty and single-slot shapes pass.
+    assert step_error([]) is .None
+    assert step_error([group(0, u32v([1, 2]), .PrefillOnly)]) is .None
+    assert step_error([group(0, u32v([1, 2]), .PrefillLast(top32))]) is .None
+    assert step_error([group(0, u32v([1]), .DecodeOne(none))]) is .None
+    assert step_error([group(0, u32v([1]), .VerifyAll(none))]) is .None
+
+    // A batched step only supports DecodeOne and VerifyAll.
+    match step_error([
+        group(0, u32v([1]), .PrefillLast(none)),
+        group(1, u32v([1]), .PrefillLast(none)),
+    ]) {
+        .Some(msg) => assert msg == "batched step supports DecodeOne and VerifyAll only, got PrefillLast(None)"
+        .None => assert false
+    }
+    match step_error([
+        group(0, u32v([1]), .PrefillOnly),
+        group(1, u32v([1]), .PrefillOnly),
+    ]) {
+        .Some(msg) => assert msg == "batched step supports DecodeOne and VerifyAll only, got PrefillOnly"
+        .None => assert false
+    }
+    assert step_error([
+        group(0, u32v([1]), .DecodeOne(none)),
+        group(1, u32v([2]), .DecodeOne(none)),
+    ]) is .None
+
+    // The verify row cap is MAX_VERIFY_ROWS across all groups.
+    let many: Vec<u32> = Vec.filled(40, 7)
+    match step_error([
+        group(0, many, .VerifyAll(none)),
+        group(1, many, .VerifyAll(none)),
+    ]) {
+        .Some(msg) => assert msg == "verify step has 80 rows across 2 slots (max 64)"
+        .None => assert false
+    }
+    let ok_rows: Vec<u32> = Vec.filled(32, 7)
+    assert step_error([
+        group(0, ok_rows, .VerifyAll(none)),
+        group(1, ok_rows, .VerifyAll(none)),
+    ]) is .None
+
+    // DecodeOne rows must carry exactly one token; a single group is the exception only when
+    // it has one token (checked above).
+    match step_error([group(0, u32v([1, 2]), .DecodeOne(none))]) {
+        .Some(msg) => assert msg == "DecodeOne row for slot 0 has 2 tokens (expected 1)"
+        .None => assert false
+    }
+    match step_error([
+        group(0, u32v([1]), .DecodeOne(none)),
+        group(3, u32v([1, 2]), .DecodeOne(none)),
+    ]) {
+        .Some(msg) => assert msg == "DecodeOne row for slot 3 has 2 tokens (expected 1)"
+        .None => assert false
+    }
+}
+
+priv fn f32v(items: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(items.len())
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i])
+        i += 1
+    }
+    out
+}
+
+test "dumps_sink_records_only_when_enabled" {
+    let off = Dumps.disabled()
+    Dumps.put(mut off, "embed", f32v([1.0]))
+    assert off.len() == 0
+    let on = Dumps.enabled()
+    Dumps.put(mut on, "embed", f32v([1.0, 2.0, 3.0]))
+    Dumps.put(mut on, "layer_0", f32v([4.0]))
+    assert on.len() == 2
+    assert on.entries[0].0 == "embed"
+    assert on.entries[0].1.len() == 3
+    assert on.entries[1].0 == "layer_0"
+}
+
+// ---------------------------------------------------------------------------
+// Real-model tests (gated on the fixture environment variables).
+// ---------------------------------------------------------------------------
+
+priv fn acquire_gpu_lock() -> std.sys.Fs.Lock
+    needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(dir, "engine-qwen-weights-gpu.lock")
+    std.sys.Fs.lock_path(path)?
+}
+
+priv fn fixture_model_dir(var: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } {
+    match engine.testsupport.fixture_dir(var) {
+        .Some(dir) => {
+            let model = std.path.join(dir, "model.fitq")
+            match try std.sys.Fs.exists(model) {
+                .Ok(b) => if b { .Some(dir) } else { .None }
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Whether every GPU in `0..n` has at least `need` bytes free (plus headroom); used to skip
+/// cleanly when another process holds the cards.
+priv fn gpus_have_room(n: u64, need: u64) -> bool needs { engine.hip.HipRt } {
+    let total_devs = engine.hip.init()
+    if total_devs < n {
+        return false
+    }
+    let d: u64 = 0
+    while d < n {
+        engine.hip.set_device(d)
+        let info = engine.hip.mem_info()
+        if info.0 < need + 300_000_000 {
+            return false
+        }
+        d += 1
+    }
+    true
+}
+
+@timeout(ms: 900000)
+test "qwen4_tp2_prefill_matches_decode_and_scores" {
+    provide {
+        std.sys.Host,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+        let dir = match fixture_model_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        if !gpus_have_room(2, 17_000_000_000) {
+            std.sys.Stdio.eprintln("skipping: not enough free GPU memory for Qwen4 TP=2")
+            return
+        }
+        let eng = QwenEngine.load(
+            dir,
+            4096,
+            2,
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        defer QwenEngine.close(move eng)
+        assert eng.tp() == 2
+        assert eng.geom().n_layers == 40
+        assert eng.geom().vocab == 248320
+        assert !QwenEngine.has_drafter(eng)
+        assert eng.n_slots == 1
+
+        let tok = engine.tokenizer.Tokenizer.from_model_dir(dir)?
+        let ids = tok.encode_segment("The capital of France is Paris.", true)
+        assert ids.len() > 1
+
+        // Prefill the whole prompt: the argmax after the last token.
+        let prefill_next = QwenEngine.prefill(mut eng, ids.view_of())?
+        // Reset and reach the same row through the decode path: prefill all but the last
+        // token, then one single-token forward chunk.
+        QwenEngine.reset(mut eng)
+        let _ = QwenEngine.prefill(mut eng, ids.view_of()[0..ids.len() - 1])?
+        let no_dumps = Dumps.disabled()
+        let last = ids[ids.len() - 1]
+        let decoded = engine.qwen.forward.forward_chunk(
+            mut eng,
+            [last],
+            false,
+            mut no_dumps
+        )?
+        assert decoded.0.len() == 1
+        assert decoded.0[0] == prefill_next
+        assert QwenEngine.pos(eng) == ids.len()
+
+        // score() reuses the forward path and returns (nll, count).
+        let scored = QwenEngine.score(mut eng, ids.view_of())?
+        assert scored.1 == ids.len() - 1
+        assert scored.0 > 0.0
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen4_tp2_engine_layer_serves_requests_and_snapshots" {
+    provide {
+        std.sys.Host,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+        let dir = match fixture_model_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        if !gpus_have_room(2, 17_000_000_000) {
+            std.sys.Stdio.eprintln("skipping: not enough free GPU memory for Qwen4 TP=2")
+            return
+        }
+        let tok = engine.tokenizer.Tokenizer.from_model_dir(dir)?
+        let ids = tok.encode_segment(
+            "The quick brown fox jumps over the lazy dog and keeps running through the forest until it reaches the river, where it stops to drink and rest for a while.",
+            true
+        )
+        assert ids.len() > 16
+        let prompt_len = ids.len()
+        let eng = engine.qwen.spec.load_layer_engine(
+            dir,
+            4096,
+            2,
+            engine.qwen.geom.PlePlacement.Vram,
+            2,
+            .None
+        )?
+        provide { engine.qwen.spec.EngineLayer(move eng) } {
+            let budget = engine.sched.ServeBackend.snapshot_budget()
+            let per = engine.sched.ServeBackend.snapshot_bytes()
+            assert budget > 0
+            assert per > 0
+            assert per * engine.qwen.engine.SNAPSHOT_SLOTS == budget
+
+            // Empty step and PrefillLast shapes are accepted.
+            let empty_rows = engine.sched.ServeBackend.step(Vec.new())?
+            assert empty_rows.len() == 0
+
+            engine.sched.ServeBackend.prefill_len(prompt_len)
+            let pf_groups: Vec<engine.sched.StepGroup> = [engine.sched.StepGroup {
+                slot: 0
+                tokens: ids.clone()
+                mode: engine.sched.StepMode.PrefillLast(engine.sched.SampleTopK.None)
+            }]
+            let pf_rows = engine.sched.ServeBackend.step(move pf_groups)?
+            assert pf_rows.len() == 1
+            let next = pf_rows[0].token
+
+            // Snapshot the prefilled slot, then release the slot so only the pins hold the
+            // full pages of the prefix.
+            let snap_id = engine.sched.ServeBackend.snapshot(0, prompt_len)
+            assert snap_id is .Some(_)
+            let sid = snap_id ?? 0
+            let full_pages = prompt_len / engine.qwen.engine.KV_PAGE_TOKENS
+            assert full_pages >= 1
+            assert engine.sched.ServeBackend.pinned_tokens() == 0
+            engine.sched.ServeBackend.reset(0)
+            assert engine.sched.ServeBackend.pinned_tokens()
+                == full_pages * engine.qwen.engine.KV_PAGE_TOKENS
+            assert engine.sched.ServeBackend.snapshot_free_tokens(sid)
+                == full_pages * engine.qwen.engine.KV_PAGE_TOKENS
+            assert !engine.sched.ServeBackend.snapshot_shares(sid)
+
+            // Restoring into slot 1 shares the pinned pages with the live slot again.
+            assert engine.sched.ServeBackend.restore(1, sid)
+            assert engine.sched.ServeBackend.pinned_tokens() == 0
+
+            // Verify one token on slot 1 off the restored prefix, then accept it.
+            let v_groups: Vec<engine.sched.StepGroup> = [engine.sched.StepGroup {
+                slot: 1
+                tokens: [next]
+                mode: engine.sched.StepMode.VerifyAll(engine.sched.SampleTopK.None)
+            }]
+            let v_rows = engine.sched.ServeBackend.step(move v_groups)?
+            assert v_rows.len() == 1
+            engine.sched.ServeBackend.accept(1, 1)
+
+            // The verified row's logits and greedy sample are readable.
+            let logits = engine.sched.ServeBackend.logits(0)
+            assert logits.len() == 248320
+            let greedy = engine.sampler.SampleParams {
+                temperature: 0.0
+                top_k: 1
+                top_p: 1.0
+                min_p: 0.0
+                seed: 7
+            }
+            let rng = engine.sampler.Rng.new(7)
+            let sampled = engine.sched.ServeBackend.sample_row(0, greedy, mut rng)
+            assert sampled is .Some(_)
+
+            // Without a drafter, draft returns one empty list per request slot.
+            let draft_reqs: Vec<engine.sched.DraftReq> = [engine.sched.DraftReq {
+                slot: 1
+                last: next
+            }]
+            let drafts = engine.sched.ServeBackend.draft(draft_reqs.view_of(), 7)?
+            assert drafts.len() == 1
+            assert drafts[0].len() == 0
+
+            // Dropping the snapshot frees it; a stale id is a no-op `restore` false.
+            engine.sched.ServeBackend.drop_snapshot(sid)
+            assert engine.sched.ServeBackend.pinned_tokens() == 0
+            assert !engine.sched.ServeBackend.restore(1, sid)
+            engine.sched.ServeBackend.reset(1)
+        }
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen38_tp1_loads_and_prefills" {
+    provide {
+        std.sys.Host,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+        let dir = match fixture_model_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        if !gpus_have_room(1, 18_000_000_000) {
+            std.sys.Stdio.eprintln("skipping: not enough free GPU memory for Qwen3.8 TP=1")
+            return
+        }
+        let eng = QwenEngine.load(
+            dir,
+            2048,
+            1,
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        defer QwenEngine.close(move eng)
+        assert eng.tp() == 1
+        assert eng.geom().n_layers > 0
+        assert QwenEngine.pinned_kv_tokens(eng) == 0
+
+        let tok = engine.tokenizer.Tokenizer.from_model_dir(dir)?
+        let ids = tok.encode_segment("Hello", true)
+        let first = QwenEngine.prefill(mut eng, ids.view_of())?
+        assert first.to_u64() < eng.geom().vocab
+    }
+}

@@ -1,0 +1,45 @@
+namespace engine.qwen.profile
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0 - x
+    } else {
+        x
+    }
+}
+
+test "shorten_strips_return_type_and_params_preserving_templates" {
+    assert shorten_kernel_name(
+        "void k_fitq_plain8_tiled<8>(HIP_vector_type<unsigned int, 4u> const*, int)"
+    ) == "k_fitq_plain8_tiled<8>"
+    assert shorten_kernel_name("k_fitq_embed_int8row(unsigned char const*, int)") ==
+        "k_fitq_embed_int8row"
+    assert shorten_kernel_name("__amd_rocclr_fillBuffer") == "__amd_rocclr_fillBuffer"
+}
+
+test "parse_rocprof_trace_drops_warmup_and_computes_bubble" {
+    let csv = r#""Kind","Agent_Id","Kernel_Name","Start_Timestamp","End_Timestamp","Scratch_Size","VGPR_Count","SGPR_Count"
+"KERNEL_DISPATCH","Agent 2","__amd_rocclr_fillBuffer",100,200,0,16,64
+"KERNEL_DISPATCH","Agent 2","void k_fitq_embed_int8row(int, int)",1000,1500,0,32,64
+"KERNEL_DISPATCH","Agent 2","void k_fitq_plain8_tiled<8>(HIP_vector_type<unsigned int, 4u> const*, int)",1600,2600,0,72,128
+"KERNEL_DISPATCH","Agent 2","void k_fitq_embed_int8row(int, int)",10000,10500,0,32,64
+"KERNEL_DISPATCH","Agent 2","void k_fitq_plain8_tiled<8>(HIP_vector_type<unsigned int, 4u> const*, int)",11000,13000,0,72,128
+"KERNEL_DISPATCH","Agent 2","void k_fitq_embed_int8row(int, int)",20000,20500,0,32,64
+"KERNEL_DISPATCH","Agent 2","void k_fitq_plain8_tiled<8>(HIP_vector_type<unsigned int, 4u> const*, int)",21000,23000,0,72,128
+"#
+    let profiles = parse_rocprof_kernel_trace_csv(csv, 1, 2)?
+    assert profiles.len() == 1
+    let p = profiles[0]
+    assert p.agent_id == "Agent 2"
+    assert p.steps == 2
+    // Span from 10_000..23_000 = 13_000 ns / 2 steps = 0.0065 ms/step
+    assert abs_f64(p.span_ms_per_step - 0.0065) < 1e-9
+    // Active = (500 + 2000 + 500 + 2000) = 5_000 ns / 2 steps = 0.0025 ms/step
+    assert abs_f64(p.active_ms_per_step - 0.0025) < 1e-9
+    assert abs_f64(p.bubble_ms_per_step - 0.0040) < 1e-9
+    assert p.kernels.len() == 2
+    assert p.kernels[0].name == "k_fitq_plain8_tiled<8>"
+    assert abs_f64(p.kernels[0].calls_per_step - 1.0) < 1e-9
+    assert p.kernels[0].vgpr == 72
+    assert p.kernels[1].name == "k_fitq_embed_int8row"
+}

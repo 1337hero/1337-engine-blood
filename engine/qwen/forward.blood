@@ -1,0 +1,2035 @@
+namespace engine.qwen.forward
+
+// Port of `src/qwen/forward.rs`: Qwen per-chunk forward pass (embedding, layers, final mixer,
+// logits) plus the HIP-graph capture/replay path.
+//
+// Adaptations (all forced by Blood):
+//
+// 1. Dumps. Rust passes `Option<&mut BTreeMap<String, Vec<f32>>>`; Blood threads an owned
+//    `Dumps` value (`engine.qwen.engine.Dumps`), whose `enabled` flag replaces `is_some()` and
+//    whose insertion order is sorted by `dump-oracle` before writing (a `BTreeMap` iterates
+//    sorted). The graph path is disabled whenever dumps are enabled, as in Rust.
+// 2. Errors. `Result<_, String>` becomes `fails { EngineError }`.
+// 3. `LEET_P2P_CHECK` desync (a Rust `panic!` that prints the counters) is a plain `assert`;
+//    the trap is identical, the counter text is not.
+// 4. Graph capture closures capture a read view alias of the engine (`let ev: view QwenEngine =
+//    e`) because a stored or call-time closure cannot capture a `mut` borrow.
+
+/// Controls which rows run through final norm, `lm_head`, and `fk_argmax`.
+@derive(Copy, Eq)
+pub enum HeadMode {
+    /// Skip final norm, `lm_head`, and argmax (intermediate prefill chunks).
+    None
+    /// Score only row `b - 1`, writing it into row 0 of `r.mixed`, `r.logits`, and `r.best`.
+    LastRow {
+        sample_k: engine.sched.SampleTopK
+    }
+    /// Score all `b` rows into rows `0..b` of `r.mixed`, `r.logits`, and `r.best`.
+    AllRows {
+        want_logits: bool
+        sample_k: engine.sched.SampleTopK
+    }
+}
+
+/// Fixed-shape key for per-rank captured HIP Graphs.
+@derive(Copy, Eq)
+pub struct GraphKey {
+    pub b: u64
+    pub head_b: u64
+    pub row_off: u64
+    pub sample_k: engine.sched.SampleTopK
+    pub commit: bool
+    pub capture_taps: bool
+    pub qsa_sparse: bool
+    /// Rows are consecutive tokens of one slot (taps chain through the batch) rather than
+    /// independent slots.
+    pub contiguous: bool
+}
+
+priv fn ple_config_of(e: view engine.qwen.engine.QwenEngine) -> engine.qwen.geom.PleConfig {
+    match e.geom.ple {
+        .Some(c) => c
+        .None => {
+            assert false
+            engine.qwen.geom.PleConfig {
+                layer: 0
+                embed_dim: 0
+                n_heads: 0
+                n_shards: 0
+                shard_rows: 0
+                placement: engine.qwen.geom.PlePlacement.Vram
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-rank layer launches.
+// ---------------------------------------------------------------------------
+
+priv fn launch_rank_embed(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r: view engine.qwen.engine.RankState = e.ranks[rank_idx]
+    let hidden = e.geom.hidden
+    let hc_streams = e.geom.hc_streams()
+    engine.hip.set_device(r.dev)
+    engine.hip.abi.KernelsAbi.fk_embed_int8row(
+        r.s,
+        engine.qwen.engine.oc(r.w.embed_u8.ptr()),
+        engine.qwen.engine.oc(r.w.embed_scale.ptr()),
+        engine.qwen.engine.oc(r.tok_buf.ptr()),
+        engine.qwen.engine.om(r.h4.ptr()),
+        hidden.to_i32(),
+        b.to_i32(),
+        hc_streams.to_i32()
+    )
+}
+
+priv fn launch_rank_ple_gather(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    l: u64,
+    b: u64,
+) -> bool needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let ple_cfg = ple_config_of(e)
+    let r: view engine.qwen.engine.RankState = e.ranks[rank_idx]
+    engine.hip.set_device(r.dev)
+    let ple = match r.w.layers[l].ple {
+        .Some(p) => p
+        .None => {
+            assert false
+            return false
+        }
+    }
+    let streams_raw = std.ffi.MutPtr.raw(engine.hip.DevBuf.ptr(ple.shard_streams_ptrs))
+    let streams_ptr: std.ffi.Ptr<std.ffi.Ptr<u32>> = std.ffi.Ptr.from_raw(streams_raw)
+    let scales_raw = std.ffi.MutPtr.raw(engine.hip.DevBuf.ptr(ple.shard_scales_ptrs))
+    let scales_ptr: std.ffi.Ptr<std.ffi.Ptr<u16>> = std.ffi.Ptr.from_raw(scales_raw)
+    engine.hip.abi.KernelsAbi.fk_ple_gather_t4(
+        r.s,
+        engine.qwen.engine.op(streams_ptr),
+        engine.qwen.engine.op(scales_ptr),
+        engine.qwen.engine.oc(r.ple_row_ids.ptr()),
+        engine.qwen.engine.om(r.ple_emb.ptr()),
+        ple.shard_base.to_i32(),
+        ple.n_local_shards.to_i32(),
+        ple_cfg.shard_rows.to_i32(),
+        ple_cfg.n_heads.to_i32(),
+        ple.unit,
+        b.to_i32()
+    )
+    ple.needs_allreduce
+}
+
+priv fn launch_rank_ple_rest(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    l: u64,
+    b: u64,
+    commit: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r: view engine.qwen.engine.RankState = e.ranks[rank_idx]
+    let hidden = e.geom.hidden
+    let hc_dim = e.geom.hc_dim()
+    let eps = e.geom.rms_norm_eps
+    engine.hip.set_device(r.dev)
+    let ple = match r.w.layers[l].ple {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    engine.qwen.engine.run_plain8(
+        r,
+        ple.key_proj,
+        std.ffi.Ptr.as_const(r.ple_emb.ptr()),
+        r.ple_key.ptr(),
+        b,
+        true
+    )
+    engine.qwen.engine.run_plain8(
+        r,
+        ple.value_proj,
+        std.ffi.Ptr.as_const(r.ple_emb.ptr()),
+        r.ple_val.ptr(),
+        b,
+        false
+    )
+    engine.hip.abi.KernelsAbi.fk_ple_gate(
+        r.s,
+        engine.qwen.engine.oc(r.ple_key.ptr()),
+        engine.qwen.engine.oc(r.ple_val.ptr()),
+        engine.qwen.engine.oc(r.h4.ptr()),
+        engine.qwen.engine.oc(ple.norm_key.ptr()),
+        engine.qwen.engine.oc(ple.norm_query.ptr()),
+        engine.qwen.engine.oc(ple.norm_conv.ptr()),
+        engine.qwen.engine.om(r.ple_gv.ptr()),
+        engine.qwen.engine.om(r.ple_gvn.ptr()),
+        hidden.to_i32(),
+        b.to_i32(),
+        eps
+    )
+    let verify_ple: Option<std.ffi.MutPtr<f32>> = if commit {
+        Option.None
+    } else {
+        engine.qwen.engine.om(r.verify_ple_gvn.ptr())
+    }
+    let ple_ring = 9 * hc_dim
+    engine.hip.abi.KernelsAbi.fk_ple_conv_add(
+        r.s,
+        engine.qwen.engine.oc(r.ple_gv.ptr()),
+        engine.qwen.engine.oc(r.ple_gvn.ptr()),
+        engine.qwen.engine.oc(ple.conv1d.ptr()),
+        engine.qwen.engine.om(r.ple_conv_state.ptr()),
+        verify_ple,
+        engine.qwen.engine.om(r.h4.ptr()),
+        hc_dim.to_i32(),
+        b.to_i32(),
+        engine.qwen.engine.oc(r.pos_buf.ptr()),
+        engine.qwen.engine.oc(r.slot_buf.ptr()),
+        ple_ring.to_i32(),
+        if commit { 1 } else { 0 }
+    )
+}
+
+priv fn launch_rank_attn_core(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    l: u64,
+    gdn_idx: u64,
+    qsa_idx: u64,
+    b: u64,
+    commit: bool,
+    capture_taps: bool,
+    qsa_sparse: bool,
+    pending_p2p_bf16: bool,
+    push_bf16: bool,
+    defer_push: bool,
+    contiguous: bool,
+    first_slot: u64,
+) -> Option<engine.qwen.engine.PushSide>
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+{
+    let r: view engine.qwen.engine.RankState = e.ranks[rank_idx]
+    let hidden = e.geom.hidden
+    let eps = e.geom.rms_norm_eps
+    let gate_is_silu = match e.geom.gdn_gate_act {
+        .Silu => 1
+        .Sigmoid => 0
+    }
+    let gdn_d = e.geom.gdn_d
+    let head_dim = e.geom.head_dim
+    let tap_plane: Option<u64> = if capture_taps {
+        let found: Option<u64> = .None
+        let ti: u64 = 0
+        while ti < 5 {
+            if engine.qwen.dflash.DF2_TAP_LAYERS[ti] == l && found is .None {
+                found = .Some(ti)
+            }
+            ti += 1
+        }
+        found
+    } else {
+        .None
+    }
+
+    engine.hip.set_device(r.dev)
+    let lw: view engine.qwen.weights.LayerWeights = r.w.layers[l]
+
+    let p2p_recv: Option<(u64, u64)> = if pending_p2p_bf16 {
+        .Some((rank_idx, e.ranks.len()))
+    } else {
+        .None
+    }
+    let q_next: Option<engine.qwen.engine.NextQuant> = match lw.attn {
+        .Gdn(gdn) => engine.qwen.engine.next_quant_for(gdn.in_proj_qkvz, b)
+        .Full(attn) => engine.qwen.engine.next_quant_for(attn.q_proj, b)
+    }
+    let q_done = engine.qwen.engine.run_residual_norm(
+        r,
+        lw.attn_res,
+        b,
+        e.geom,
+        p2p_recv,
+        q_next,
+        .None
+    )
+    if tap_plane is .Some(tp_slot) {
+        engine.hip.copy_d2d(
+            engine.hip.DevBuf.ptr(r.tap_buf).add(tp_slot * engine.qwen.engine.MAX_BATCH * hidden),
+            std.ffi.Ptr.as_const(r.mixed.ptr()),
+            b * hidden,
+            r.s
+        )
+    }
+
+    let out_quant_done = false
+    match lw.attn {
+        .Gdn(gdn) => {
+            let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * gdn_d
+            let qkvz_stride = gdn.in_proj_qkvz.rows()
+            let ab_stride = 2 * gdn.hv_local
+
+            engine.qwen.engine.run_proj(
+                r,
+                gdn.in_proj_qkvz,
+                std.ffi.Ptr.as_const(r.mixed.ptr()),
+                r.qkv_in.ptr(),
+                b,
+                !q_done
+            )
+
+            let gdn_conv_ring = e.geom.gdn_conv_k - 1
+            let gdn_conv_slot = gdn_conv_ring * conv_dim
+            let gdn_conv_state = engine.hip.DevBuf.ptr(r.gdn_conv_states)
+                .add(gdn_idx * e.n_slots * gdn_conv_slot)
+            let gdn_state = engine.hip.DevBuf.ptr(r.gdn_states)
+                .add(gdn_idx * e.n_slots * r.gdn_state_elems)
+            let verify_conv_dst: Option<std.ffi.MutPtr<f32>> = if commit {
+                Option.None
+            } else {
+                engine.qwen.engine.om(
+                    engine.hip.DevBuf.ptr(r.verify_gdn_conv_in)
+                        .add(gdn_idx * engine.qwen.engine.MAX_VERIFY_ROWS * conv_dim)
+                )
+            }
+            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                r.s,
+                engine.qwen.engine.oc(gdn.in_proj_ab.ptr()),
+                engine.qwen.engine.oc(r.mixed.ptr()),
+                engine.qwen.engine.om(r.ab_buf.ptr()),
+                ab_stride.to_i32(),
+                hidden.to_i32(),
+                b.to_i32(),
+                ab_stride.to_i32()
+            )
+            engine.hip.abi.KernelsAbi.fk_gdn_conv(
+                r.s,
+                engine.qwen.engine.oc(r.qkv_in.ptr()),
+                engine.qwen.engine.oc(gdn.conv1d.ptr()),
+                engine.qwen.engine.om(gdn_conv_state),
+                verify_conv_dst,
+                engine.qwen.engine.om(r.qkv_out.ptr()),
+                conv_dim.to_i32(),
+                qkvz_stride.to_i32(),
+                b.to_i32(),
+                engine.qwen.engine.oc(r.pos_buf.ptr()),
+                engine.qwen.engine.oc(r.slot_buf.ptr()),
+                gdn_conv_slot.to_i32(),
+                if commit { 1 } else { 0 }
+            )
+            if b >= 64 && commit {
+                assert contiguous
+                engine.hip.abi.KernelsAbi.fk_gdn_wy_prefill(
+                    r.s,
+                    engine.qwen.engine.om(gdn_state.add(first_slot * r.gdn_state_elems)),
+                    engine.qwen.engine.oc(r.qkv_out.ptr()),
+                    engine.qwen.engine.oc(engine.hip.DevBuf.ptr(r.qkv_in).add(conv_dim)),
+                    engine.qwen.engine.oc(r.ab_buf.ptr()),
+                    engine.qwen.engine.oc(engine.hip.DevBuf.ptr(r.ab_buf).add(gdn.hv_local)),
+                    engine.qwen.engine.oc(gdn.a_log.ptr()),
+                    engine.qwen.engine.oc(gdn.dt_bias.ptr()),
+                    engine.qwen.engine.oc(gdn.norm_w.ptr()),
+                    engine.qwen.engine.om(r.attn_core.ptr()),
+                    engine.qwen.engine.om(r.gdn_wy_w.ptr()),
+                    engine.qwen.engine.om(r.gdn_wy_u.ptr()),
+                    engine.qwen.engine.om(r.gdn_wy_q.ptr()),
+                    engine.qwen.engine.om(r.gdn_wy_k.ptr()),
+                    engine.qwen.engine.om(r.gdn_wy_qk.ptr()),
+                    engine.qwen.engine.om(r.gdn_wy_g_end.ptr()),
+                    gdn.hk_local.to_i32(),
+                    gdn.hv_local.to_i32(),
+                    qkvz_stride.to_i32(),
+                    ab_stride.to_i32(),
+                    b.to_i32(),
+                    eps,
+                    gate_is_silu
+                )
+            } else {
+                let vk_ptr: Option<std.ffi.MutPtr<f32>> = if commit {
+                    Option.None
+                } else {
+                    engine.qwen.engine.om(
+                        engine.hip.DevBuf.ptr(r.verify_gdn_k)
+                            .add(gdn_idx * engine.qwen.engine.MAX_VERIFY_ROWS * gdn.hk_local * gdn_d)
+                    )
+                }
+                let vv_ptr: Option<std.ffi.MutPtr<f32>> = if commit {
+                    Option.None
+                } else {
+                    engine.qwen.engine.om(
+                        engine.hip.DevBuf.ptr(r.verify_gdn_v)
+                            .add(gdn_idx * engine.qwen.engine.MAX_VERIFY_ROWS * gdn.hv_local * gdn_d)
+                    )
+                }
+                let vdb_ptr: Option<std.ffi.MutPtr<f32>> = if commit {
+                    Option.None
+                } else {
+                    engine.qwen.engine.om(
+                        engine.hip.DevBuf.ptr(r.verify_gdn_db)
+                            .add(gdn_idx * engine.qwen.engine.MAX_VERIFY_ROWS * 2 * gdn.hv_local)
+                    )
+                }
+                let qx = engine.qwen.engine.next_quant_for(gdn.out_proj, b)
+                let q_sign: Option<std.ffi.Ptr<u32>> = .None
+                let q_xq: Option<std.ffi.MutPtr<i8>> = .None
+                let q_xd: Option<std.ffi.MutPtr<f32>> = .None
+                let q_xs: i32 = 0
+                match qx {
+                    .Some(nq) => {
+                        q_sign = nq.sign_in
+                        q_xq = engine.qwen.engine.om(r.xq.ptr())
+                        q_xd = engine.qwen.engine.om(r.xd.ptr())
+                        q_xs = nq.xs
+                    }
+                    .None => {}
+                }
+                out_quant_done = engine.hip.abi.KernelsAbi.fk_gdn_step(
+                    r.s,
+                    engine.qwen.engine.om(gdn_state),
+                    vk_ptr,
+                    vv_ptr,
+                    vdb_ptr,
+                    engine.qwen.engine.oc(r.qkv_out.ptr()),
+                    engine.qwen.engine.oc(engine.hip.DevBuf.ptr(r.qkv_in).add(conv_dim)),
+                    engine.qwen.engine.oc(r.ab_buf.ptr()),
+                    engine.qwen.engine.oc(engine.hip.DevBuf.ptr(r.ab_buf).add(gdn.hv_local)),
+                    engine.qwen.engine.oc(gdn.a_log.ptr()),
+                    engine.qwen.engine.oc(gdn.dt_bias.ptr()),
+                    engine.qwen.engine.oc(gdn.norm_w.ptr()),
+                    engine.qwen.engine.om(r.attn_core.ptr()),
+                    gdn.hk_local.to_i32(),
+                    gdn.hv_local.to_i32(),
+                    qkvz_stride.to_i32(),
+                    ab_stride.to_i32(),
+                    b.to_i32(),
+                    eps,
+                    if commit { 1 } else { 0 },
+                    gate_is_silu,
+                    q_sign,
+                    q_xq,
+                    q_xd,
+                    Option.None,
+                    q_xs,
+                    engine.qwen.engine.om(r.quant_done.ptr()),
+                    engine.hip.P2P_DEFAULT_SPIN,
+                    engine.qwen.engine.om(r.err.ptr()),
+                    engine.qwen.engine.oc(r.slot_buf.ptr()),
+                    r.gdn_state_elems.to_i32()
+                ) != 0
+            }
+
+            match engine.qwen.engine.run_out_proj_maybe_defer_had(
+                r,
+                gdn.out_proj,
+                std.ffi.Ptr.as_const(r.attn_core.ptr()),
+                r.own_out.ptr(),
+                b,
+                engine.qwen.engine.OutProjOpts {
+                    defer_had: push_bf16
+                    quantize: !out_quant_done
+                }
+            ) {
+                .Some(ps) => {
+                    if defer_push {
+                        return .Some(engine.qwen.engine.PushSide {
+                            out_signs: ps.out_signs
+                            do_had_out128: true
+                        })
+                    }
+                    engine.qwen.engine.push_residual_bf16_rank(
+                        e,
+                        rank_idx,
+                        b,
+                        ps.out_signs,
+                        true
+                    )
+                }
+                .None => {
+                    if push_bf16 {
+                        if defer_push {
+                            return .Some(engine.qwen.engine.PushSide {
+                                out_signs: Option.None
+                                do_had_out128: false
+                            })
+                        }
+                        engine.qwen.engine.push_residual_bf16_rank(
+                            e,
+                            rank_idx,
+                            b,
+                            Option.None,
+                            false
+                        )
+                    }
+                }
+            }
+            .None
+        }
+        .Full(attn) => {
+            let kv_half = attn.hkv_local * head_dim
+            let kv_stride = 2 * kv_half
+
+            engine.qwen.engine.run_proj(
+                r,
+                attn.q_proj,
+                std.ffi.Ptr.as_const(r.mixed.ptr()),
+                r.qkv_in.ptr(),
+                b,
+                !q_done
+            )
+            engine.qwen.engine.run_paired_proj(
+                r,
+                attn.kv_proj,
+                std.ffi.Ptr.as_const(r.mixed.ptr()),
+                r.kv_buf.ptr(),
+                kv_half,
+                b
+            )
+
+            let pages_per_slot = e.kv.pages_per_slot.to_i32()
+
+            engine.hip.abi.KernelsAbi.fk_qsa_prep(
+                r.s,
+                engine.qwen.engine.oc(r.qkv_in.ptr()),
+                engine.qwen.engine.oc(r.kv_buf.ptr()),
+                engine.qwen.engine.oc(engine.hip.DevBuf.ptr(r.kv_buf).add(kv_half)),
+                engine.qwen.engine.oc(attn.q_norm.ptr()),
+                engine.qwen.engine.oc(attn.k_norm.ptr()),
+                engine.qwen.engine.om(r.q_rot.ptr()),
+                engine.qwen.engine.om(r.qsa_kc[qsa_idx].ptr()),
+                engine.qwen.engine.om(r.qsa_vc[qsa_idx].ptr()),
+                attn.hq_local.to_i32(),
+                attn.hkv_local.to_i32(),
+                kv_stride.to_i32(),
+                engine.qwen.engine.oc(r.pos_buf.ptr()),
+                engine.qwen.engine.oc(r.slot_buf.ptr()),
+                engine.qwen.engine.oc(r.kv_page_table.ptr()),
+                pages_per_slot,
+                e.geom.rotary_dim.to_i32(),
+                e.geom.rope_theta,
+                b.to_i32(),
+                eps,
+                1
+            )
+
+            let ran_sparse = false
+            match attn.indexer {
+                .Some(idx) => {
+                    match e.geom.attn {
+                        .Qsa { idx_hq, idx_dim, .. } => {
+                            let idx_qk_out = ((idx_hq + 1) * idx_dim).to_i32()
+                            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                                r.s,
+                                engine.qwen.engine.oc(idx.qk_proj.ptr()),
+                                engine.qwen.engine.oc(r.mixed.ptr()),
+                                engine.qwen.engine.om(r.idx_qk.ptr()),
+                                idx_qk_out,
+                                hidden.to_i32(),
+                                b.to_i32(),
+                                idx_qk_out
+                            )
+                            engine.hip.abi.KernelsAbi.fk_qsa_idx_qk(
+                                r.s,
+                                engine.qwen.engine.oc(r.idx_qk.ptr()),
+                                engine.qwen.engine.oc(idx.q_norm.ptr()),
+                                engine.qwen.engine.om(r.idx_q.ptr()),
+                                engine.qwen.engine.om(r.idx_k_raw.ptr()),
+                                engine.qwen.engine.oc(r.pos_buf.ptr()),
+                                b.to_i32()
+                            )
+                            let idx_groups = r.idx_groups.to_i32()
+                            let idx_tail_stride = r.idx_tail_elems.to_i32()
+                            let tail_dst = engine.hip.DevBuf.ptr(r.idx_k_tail)
+                                .add(qsa_idx * e.n_slots * r.idx_tail_elems)
+                            let tail_steps: Option<std.ffi.MutPtr<f32>> = if commit {
+                                Option.None
+                            } else {
+                                engine.qwen.engine.om(
+                                    engine.hip.DevBuf.ptr(r.verify_idx_tail_steps)
+                                        .add(
+                                            qsa_idx * engine.qwen.engine.MAX_VERIFY_ROWS
+                                                * r.idx_tail_elems
+                                        )
+                                )
+                            }
+                            engine.hip.abi.KernelsAbi.fk_qsa_idx_finalize(
+                                r.s,
+                                engine.qwen.engine.oc(r.idx_k_raw.ptr()),
+                                engine.qwen.engine.oc(idx.k_norm.ptr()),
+                                engine.qwen.engine.om(tail_dst),
+                                tail_steps,
+                                engine.qwen.engine.om(r.idx_kc[qsa_idx].ptr()),
+                                engine.qwen.engine.oc(r.pos_buf.ptr()),
+                                engine.qwen.engine.oc(r.slot_buf.ptr()),
+                                idx_groups,
+                                idx_tail_stride,
+                                b.to_i32(),
+                                if commit { 1 } else { 0 }
+                            )
+
+                            if qsa_sparse {
+                                engine.hip.abi.KernelsAbi.fk_qsa_idx_score(
+                                    r.s,
+                                    engine.qwen.engine.oc(r.idx_q.ptr()),
+                                    engine.qwen.engine.oc(r.idx_kc[qsa_idx].ptr()),
+                                    engine.qwen.engine.om(r.idx_scores.ptr()),
+                                    engine.qwen.engine.oc(r.pos_buf.ptr()),
+                                    engine.qwen.engine.oc(r.slot_buf.ptr()),
+                                    idx_groups,
+                                    b.to_i32(),
+                                    r.idx_score_stride.to_i32()
+                                )
+                                engine.hip.abi.KernelsAbi.fk_qsa_idx_topk(
+                                    r.s,
+                                    engine.qwen.engine.oc(r.idx_scores.ptr()),
+                                    engine.qwen.engine.om(r.idx_sel[qsa_idx].ptr()),
+                                    engine.qwen.engine.om(r.idx_sel_n[qsa_idx].ptr()),
+                                    engine.qwen.engine.oc(r.pos_buf.ptr()),
+                                    b.to_i32(),
+                                    r.idx_score_stride.to_i32()
+                                )
+                                engine.hip.abi.KernelsAbi.fk_qsa_attn_sparse(
+                                    r.s,
+                                    engine.qwen.engine.oc(r.q_rot.ptr()),
+                                    engine.qwen.engine.oc(r.idx_sel[qsa_idx].ptr()),
+                                    engine.qwen.engine.oc(r.idx_sel_n[qsa_idx].ptr()),
+                                    engine.qwen.engine.oc(r.qsa_kc[qsa_idx].ptr()),
+                                    engine.qwen.engine.oc(r.qsa_vc[qsa_idx].ptr()),
+                                    engine.qwen.engine.om(r.idx_pm.ptr()),
+                                    engine.qwen.engine.om(r.idx_pl.ptr()),
+                                    engine.qwen.engine.om(r.idx_pacc.ptr()),
+                                    attn.hq_local.to_i32(),
+                                    attn.hkv_local.to_i32(),
+                                    attn.q_head_start.to_i32(),
+                                    attn.kv_head_start.to_i32(),
+                                    attn.kv_group_size.to_i32(),
+                                    engine.qwen.engine.oc(r.pos_buf.ptr()),
+                                    engine.qwen.engine.oc(r.slot_buf.ptr()),
+                                    engine.qwen.engine.oc(r.kv_page_table.ptr()),
+                                    pages_per_slot,
+                                    b.to_i32()
+                                )
+                                engine.hip.abi.KernelsAbi.fk_qsa_attn_merge(
+                                    r.s,
+                                    engine.qwen.engine.oc(r.idx_pm.ptr()),
+                                    engine.qwen.engine.oc(r.idx_pl.ptr()),
+                                    engine.qwen.engine.oc(r.idx_pacc.ptr()),
+                                    engine.qwen.engine.oc(r.qkv_in.ptr()),
+                                    engine.qwen.engine.om(r.attn_core.ptr()),
+                                    attn.hq_local.to_i32(),
+                                    b.to_i32()
+                                )
+                                ran_sparse = true
+                            }
+                        }
+                        .DenseGqa => {}
+                    }
+                }
+                .None => {}
+            }
+            if !ran_sparse {
+                if b < 64 || !contiguous {
+                    engine.hip.abi.KernelsAbi.fk_qsa_attn_split4(
+                        r.s,
+                        engine.qwen.engine.oc(r.q_rot.ptr()),
+                        engine.qwen.engine.oc(r.qkv_in.ptr()),
+                        engine.qwen.engine.oc(r.qsa_kc[qsa_idx].ptr()),
+                        engine.qwen.engine.oc(r.qsa_vc[qsa_idx].ptr()),
+                        engine.qwen.engine.om(r.attn_core.ptr()),
+                        attn.hq_local.to_i32(),
+                        attn.hkv_local.to_i32(),
+                        attn.q_head_start.to_i32(),
+                        attn.kv_head_start.to_i32(),
+                        attn.kv_group_size.to_i32(),
+                        engine.qwen.engine.oc(r.pos_buf.ptr()),
+                        engine.qwen.engine.oc(r.slot_buf.ptr()),
+                        engine.qwen.engine.oc(r.kv_page_table.ptr()),
+                        pages_per_slot,
+                        b.to_i32()
+                    )
+                } else {
+                    engine.hip.abi.KernelsAbi.fk_qsa_attn(
+                        r.s,
+                        engine.qwen.engine.oc(r.q_rot.ptr()),
+                        engine.qwen.engine.oc(r.qkv_in.ptr()),
+                        engine.qwen.engine.oc(r.qsa_kc[qsa_idx].ptr()),
+                        engine.qwen.engine.oc(r.qsa_vc[qsa_idx].ptr()),
+                        engine.qwen.engine.om(r.attn_core.ptr()),
+                        attn.hq_local.to_i32(),
+                        attn.hkv_local.to_i32(),
+                        attn.q_head_start.to_i32(),
+                        attn.kv_head_start.to_i32(),
+                        attn.kv_group_size.to_i32(),
+                        engine.qwen.engine.oc(r.pos_buf.ptr()),
+                        engine.qwen.engine.oc(r.slot_buf.ptr()),
+                        engine.qwen.engine.oc(r.kv_page_table.ptr()),
+                        pages_per_slot,
+                        b.to_i32()
+                    )
+                }
+            }
+
+            match engine.qwen.engine.run_out_proj_maybe_defer_had(
+                r,
+                attn.o_proj,
+                std.ffi.Ptr.as_const(r.attn_core.ptr()),
+                r.own_out.ptr(),
+                b,
+                engine.qwen.engine.OutProjOpts { defer_had: push_bf16, quantize: true }
+            ) {
+                .Some(ps) => {
+                    if defer_push {
+                        return .Some(engine.qwen.engine.PushSide {
+                            out_signs: ps.out_signs
+                            do_had_out128: true
+                        })
+                    }
+                    engine.qwen.engine.push_residual_bf16_rank(
+                        e,
+                        rank_idx,
+                        b,
+                        ps.out_signs,
+                        true
+                    )
+                }
+                .None => {
+                    if push_bf16 {
+                        if defer_push {
+                            return .Some(engine.qwen.engine.PushSide {
+                                out_signs: Option.None
+                                do_had_out128: false
+                            })
+                        }
+                        engine.qwen.engine.push_residual_bf16_rank(
+                            e,
+                            rank_idx,
+                            b,
+                            Option.None,
+                            false
+                        )
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn launch_rank_mlp_core(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    l: u64,
+    b: u64,
+    pending_p2p_bf16: bool,
+    push_bf16: bool,
+    deferred_push: Option<engine.qwen.engine.PushSide>,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env } {
+    let r: view engine.qwen.engine.RankState = e.ranks[rank_idx]
+    let hidden = e.geom.hidden
+    engine.hip.set_device(r.dev)
+    let lw: view engine.qwen.weights.LayerWeights = r.w.layers[l]
+
+    let p2p_recv: Option<(u64, u64)> = if pending_p2p_bf16 {
+        .Some((rank_idx, e.ranks.len()))
+    } else {
+        .None
+    }
+    let q_next: Option<engine.qwen.engine.NextQuant> = match lw.ffn {
+        .Moe(moe) => {
+            match e.geom.ffn {
+                .Moe { top_k, .. } => {
+                    if moe.gu_rot_in == 2048 {
+                        let xs_opt = if b * top_k > b { b * top_k } else { b }
+                        .Some(engine.qwen.engine.NextQuant {
+                            sign_in: engine.qwen.engine.oc(moe.gu_sign_in.ptr())
+                            with_xtot: true
+                            xs: xs_opt.to_i32()
+                        })
+                    } else {
+                        .None
+                    }
+                }
+                .DenseSwiGlu { .. } => .None
+            }
+        }
+        .DenseSwiGlu(_) => .None
+    }
+    let q_done = engine.qwen.engine.run_residual_norm(
+        r,
+        lw.mlp_res,
+        b,
+        e.geom,
+        p2p_recv,
+        q_next,
+        deferred_push
+    )
+
+    match lw.ffn {
+        .Moe(moe) => {
+            let n_experts_m: u64 = 0
+            let top_k_m: u64 = 0
+            match e.geom.ffn {
+                .Moe { n_experts, top_k, .. } => {
+                    n_experts_m = n_experts
+                    top_k_m = top_k
+                }
+                .DenseSwiGlu { .. } => assert false
+            }
+            let n_pairs = (b * top_k_m).to_i32()
+            let gu_rows = (2 * moe.inter_local).to_i32()
+            let xs = (if b * top_k_m > b { b * top_k_m } else { b }).to_i32()
+            let merged_route = n_experts_m == 256
+                && top_k_m <= 16
+                && b > 1
+                && n_pairs.to_u64() <= engine.hip.DevBuf.len(r.moe_pair_grp)
+            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                r.s,
+                engine.qwen.engine.oc(moe.router.ptr()),
+                engine.qwen.engine.oc(r.mixed.ptr()),
+                engine.qwen.engine.om(r.router_logits.ptr()),
+                n_experts_m.to_i32(),
+                hidden.to_i32(),
+                b.to_i32(),
+                n_experts_m.to_i32()
+            )
+            if merged_route {
+                engine.hip.abi.KernelsAbi.fk_moe_route_group(
+                    r.s,
+                    engine.qwen.engine.oc(r.router_logits.ptr()),
+                    engine.qwen.engine.om(r.moe_tok_idx.ptr()),
+                    engine.qwen.engine.om(r.moe_exp_ids.ptr()),
+                    engine.qwen.engine.om(r.moe_weights.ptr()),
+                    engine.qwen.engine.om(r.moe_n_groups.ptr()),
+                    engine.qwen.engine.om(r.moe_grp_exp.ptr()),
+                    engine.qwen.engine.om(r.moe_grp_cnt.ptr()),
+                    engine.qwen.engine.om(r.moe_grp_pairs.ptr()),
+                    engine.qwen.engine.om(r.moe_grp_toks.ptr()),
+                    engine.qwen.engine.om(r.moe_pair_grp.ptr()),
+                    b.to_i32(),
+                    top_k_m.to_i32(),
+                    moe.expert_offset.to_i32(),
+                    (moe.expert_offset + moe.n_local_experts).to_i32(),
+                    moe.n_local_experts.to_i32()
+                )
+            } else {
+                engine.hip.abi.KernelsAbi.fk_moe_route(
+                    r.s,
+                    engine.qwen.engine.oc(r.router_logits.ptr()),
+                    engine.qwen.engine.om(r.moe_tok_idx.ptr()),
+                    engine.qwen.engine.om(r.moe_exp_ids.ptr()),
+                    engine.qwen.engine.om(r.moe_weights.ptr()),
+                    b.to_i32(),
+                    n_experts_m.to_i32(),
+                    top_k_m.to_i32(),
+                    moe.expert_offset.to_i32(),
+                    (moe.expert_offset + moe.n_local_experts).to_i32()
+                )
+            }
+            if !q_done {
+                engine.hip.abi.KernelsAbi.fk_had_quant(
+                    r.s,
+                    engine.qwen.engine.oc(r.mixed.ptr()),
+                    engine.qwen.engine.oc(moe.gu_sign_in.ptr()),
+                    hidden.to_i32(),
+                    moe.gu_rot_in.to_i32(),
+                    b.to_i32(),
+                    engine.qwen.engine.om(r.xq.ptr()),
+                    engine.qwen.engine.om(r.xd.ptr()),
+                    engine.qwen.engine.om(r.xtot.ptr()),
+                    xs
+                )
+            }
+            if b == 1 {
+                match moe.shared {
+                    .Some(sh) => {
+                        engine.hip.abi.KernelsAbi.fk_shared_gate_up_swiglu_plain8(
+                            r.s,
+                            engine.qwen.engine.oc(sh.gate_u8.ptr()),
+                            engine.qwen.engine.oc(sh.gate_srow.ptr()),
+                            engine.qwen.engine.oc(sh.up_u8.ptr()),
+                            engine.qwen.engine.oc(sh.up_srow.ptr()),
+                            engine.qwen.engine.oc(sh.gate_proj.ptr()),
+                            engine.qwen.engine.oc(r.mixed.ptr()),
+                            engine.qwen.engine.oc(r.xq.ptr()),
+                            engine.qwen.engine.oc(r.xd.ptr()),
+                            xs,
+                            engine.qwen.engine.om(r.sh_act.ptr()),
+                            engine.qwen.engine.om(r.sh_gsc.ptr()),
+                            sh.inter_local.to_i32(),
+                            hidden.to_i32(),
+                            b.to_i32()
+                        )
+                    }
+                    .None => {}
+                }
+                engine.hip.abi.KernelsAbi.fk_moe_pairs(
+                    r.s,
+                    engine.qwen.engine.oc(moe.gu_streams.ptr()),
+                    engine.qwen.engine.oc(moe.gu_word_off.ptr()),
+                    engine.qwen.engine.oc(moe.gu_is_t6.ptr()),
+                    engine.qwen.engine.oc(moe.gu_srow.ptr()),
+                    engine.qwen.engine.oc(moe.gu_units.ptr()),
+                    gu_rows,
+                    hidden.to_i32(),
+                    n_pairs,
+                    engine.qwen.engine.oc(r.moe_tok_idx.ptr()),
+                    engine.qwen.engine.oc(r.moe_exp_ids.ptr()),
+                    engine.qwen.engine.oc(r.xq.ptr()),
+                    engine.qwen.engine.oc(r.xd.ptr()),
+                    engine.qwen.engine.oc(r.xtot.ptr()),
+                    xs,
+                    engine.qwen.engine.om(r.moe_gu_y.ptr())
+                )
+                engine.hip.abi.KernelsAbi.fk_moe_swiglu_had_quant(
+                    r.s,
+                    engine.qwen.engine.oc(r.moe_gu_y.ptr()),
+                    engine.qwen.engine.oc(moe.gu_out_signs.ptr()),
+                    engine.qwen.engine.oc(moe.down_in_signs.ptr()),
+                    engine.qwen.engine.oc(r.moe_exp_ids.ptr()),
+                    engine.qwen.engine.om(r.xq.ptr()),
+                    engine.qwen.engine.om(r.xd.ptr()),
+                    engine.qwen.engine.om(r.xtot.ptr()),
+                    xs,
+                    n_pairs,
+                    moe.inter_local.to_i32(),
+                    moe.down_rot_in.to_i32()
+                )
+                engine.hip.abi.KernelsAbi.fk_moe_pairs(
+                    r.s,
+                    engine.qwen.engine.oc(moe.down_streams.ptr()),
+                    engine.qwen.engine.oc(moe.down_word_off.ptr()),
+                    engine.qwen.engine.oc(moe.down_is_t6.ptr()),
+                    engine.qwen.engine.oc(moe.down_srow.ptr()),
+                    engine.qwen.engine.oc(moe.down_units.ptr()),
+                    hidden.to_i32(),
+                    moe.inter_local.to_i32(),
+                    n_pairs,
+                    engine.qwen.engine.oc(r.moe_pair_idx.ptr()),
+                    engine.qwen.engine.oc(r.moe_exp_ids.ptr()),
+                    engine.qwen.engine.oc(r.xq.ptr()),
+                    engine.qwen.engine.oc(r.xd.ptr()),
+                    engine.qwen.engine.oc(r.xtot.ptr()),
+                    xs,
+                    engine.qwen.engine.om(r.moe_dn_y.ptr())
+                )
+                engine.hip.abi.KernelsAbi.fk_moe_down_unrot_reduce(
+                    r.s,
+                    engine.qwen.engine.oc(r.moe_dn_y.ptr()),
+                    engine.qwen.engine.oc(moe.down_out_signs.ptr()),
+                    engine.qwen.engine.oc(r.moe_exp_ids.ptr()),
+                    engine.qwen.engine.oc(r.moe_weights.ptr()),
+                    engine.qwen.engine.om(r.own_out.ptr()),
+                    hidden.to_i32(),
+                    top_k_m.to_i32(),
+                    b.to_i32()
+                )
+            } else {
+                let max_g = std.num.min(
+                    n_pairs,
+                    moe.n_local_experts.to_i32() + (n_pairs / 16)
+                )
+                if !merged_route {
+                    engine.hip.abi.KernelsAbi.fk_moe_group(
+                        r.s,
+                        engine.qwen.engine.oc(r.moe_tok_idx.ptr()),
+                        engine.qwen.engine.oc(r.moe_exp_ids.ptr()),
+                        n_pairs,
+                        moe.n_local_experts.to_i32(),
+                        engine.qwen.engine.om(r.moe_n_groups.ptr()),
+                        engine.qwen.engine.om(r.moe_grp_exp.ptr()),
+                        engine.qwen.engine.om(r.moe_grp_cnt.ptr()),
+                        engine.qwen.engine.om(r.moe_grp_pairs.ptr()),
+                        engine.qwen.engine.om(r.moe_grp_toks.ptr()),
+                        engine.qwen.engine.om(r.moe_pair_grp.ptr())
+                    )
+                }
+                let sh_inter: i32 = match moe.shared {
+                    .Some(sh) => sh.inter_local.to_i32()
+                    .None => 0
+                }
+                engine.hip.abi.KernelsAbi.fk_moe_back_half(
+                    r.s,
+                    engine.qwen.engine.oc(moe.gu_streams.ptr()),
+                    engine.qwen.engine.oc(moe.gu_word_off.ptr()),
+                    engine.qwen.engine.oc(moe.gu_is_t6.ptr()),
+                    engine.qwen.engine.oc(moe.gu_srow.ptr()),
+                    engine.qwen.engine.oc(moe.gu_units.ptr()),
+                    gu_rows,
+                    hidden.to_i32(),
+                    max_g,
+                    engine.qwen.engine.oc(r.moe_n_groups.ptr()),
+                    engine.qwen.engine.oc(r.moe_grp_exp.ptr()),
+                    engine.qwen.engine.oc(r.moe_grp_cnt.ptr()),
+                    engine.qwen.engine.oc(r.moe_grp_pairs.ptr()),
+                    engine.qwen.engine.oc(r.moe_grp_toks.ptr()),
+                    engine.qwen.engine.oc(r.xq.ptr()),
+                    engine.qwen.engine.oc(r.xd.ptr()),
+                    engine.qwen.engine.oc(r.xtot.ptr()),
+                    xs,
+                    engine.qwen.engine.om(r.moe_gu_y.ptr()),
+                    engine.qwen.engine.oc(moe.gu_out_signs.ptr()),
+                    engine.qwen.engine.oc(moe.down_in_signs.ptr()),
+                    engine.qwen.engine.oc(r.moe_exp_ids.ptr()),
+                    n_pairs,
+                    engine.qwen.engine.om(r.moe_sw_xq.ptr()),
+                    engine.qwen.engine.om(r.moe_sw_xd.ptr()),
+                    engine.qwen.engine.om(r.moe_sw_xtot.ptr()),
+                    moe.inter_local.to_i32(),
+                    moe.down_rot_in.to_i32(),
+                    engine.qwen.engine.oc(moe.down_streams.ptr()),
+                    engine.qwen.engine.oc(moe.down_word_off.ptr()),
+                    engine.qwen.engine.oc(moe.down_is_t6.ptr()),
+                    engine.qwen.engine.oc(moe.down_srow.ptr()),
+                    engine.qwen.engine.oc(moe.down_units.ptr()),
+                    engine.qwen.engine.om(r.moe_dn_y.ptr()),
+                    engine.qwen.engine.oc(moe.down_out_signs.ptr()),
+                    engine.qwen.engine.oc(r.moe_weights.ptr()),
+                    engine.qwen.engine.om(r.own_out.ptr()),
+                    hidden.to_i32(),
+                    b.to_i32(),
+                    top_k_m.to_i32(),
+                    engine.qwen.engine.om(r.moe_pair_gu_done.ptr()),
+                    engine.qwen.engine.oc(r.moe_pair_grp.ptr()),
+                    engine.qwen.engine.om(r.moe_grp_sw_done.ptr()),
+                    engine.qwen.engine.om(r.moe_grp_sw_ack.ptr()),
+                    engine.qwen.engine.om(r.moe_pair_dn_done.ptr()),
+                    engine.qwen.engine.om(r.moe_tok_dn_ack.ptr()),
+                    match moe.shared {
+                        .Some(sh) => engine.qwen.engine.oc(sh.gate_u8.ptr())
+                        .None => Option.None
+                    },
+                    match moe.shared {
+                        .Some(sh) => engine.qwen.engine.oc(sh.gate_srow.ptr())
+                        .None => Option.None
+                    },
+                    match moe.shared {
+                        .Some(sh) => engine.qwen.engine.oc(sh.up_u8.ptr())
+                        .None => Option.None
+                    },
+                    match moe.shared {
+                        .Some(sh) => engine.qwen.engine.oc(sh.up_srow.ptr())
+                        .None => Option.None
+                    },
+                    match moe.shared {
+                        .Some(sh) => engine.qwen.engine.oc(sh.gate_proj.ptr())
+                        .None => Option.None
+                    },
+                    engine.qwen.engine.oc(r.mixed.ptr()),
+                    engine.qwen.engine.om(r.sh_act.ptr()),
+                    engine.qwen.engine.om(r.sh_gsc.ptr()),
+                    sh_inter,
+                    engine.hip.P2P_DEFAULT_SPIN,
+                    engine.qwen.engine.om(r.err.ptr())
+                )
+            }
+
+            match moe.shared {
+                .Some(sh) => {
+                    let sh_local = sh.inter_local.to_i32()
+                    let push_tp: i32 = if push_bf16 { e.ranks.len().to_i32() } else { 1 }
+                    engine.hip.abi.KernelsAbi.fk_shared_down_add_plain8(
+                        r.s,
+                        engine.qwen.engine.oc(sh.down_u8.ptr()),
+                        engine.qwen.engine.oc(sh.down_srow.ptr()),
+                        engine.qwen.engine.oc(r.sh_act.ptr()),
+                        engine.qwen.engine.oc(r.sh_gsc.ptr()),
+                        engine.qwen.engine.om(r.own_out.ptr()),
+                        hidden.to_i32(),
+                        sh_local,
+                        b.to_i32(),
+                        if sh.down_rot_in_128 { 1 } else { 0 },
+                        push_tp,
+                        rank_idx.to_i32(),
+                        engine.qwen.engine.om(r.p2p.bf16_push_seq.ptr()),
+                        engine.qwen.engine.om(r.p2p.bf16_arrival.ptr()),
+                        engine.qwen.engine.om(r.p2p.bf16_row_hash.ptr()),
+                        r.p2p.peer_bf16_scratch[0],
+                        r.p2p.peer_bf16_flags[0],
+                        r.p2p.peer_bf16_scratch[1],
+                        r.p2p.peer_bf16_flags[1]
+                    )
+                }
+                .None => {
+                    if push_bf16 {
+                        engine.qwen.engine.push_residual_bf16_rank(
+                            e,
+                            rank_idx,
+                            b,
+                            Option.None,
+                            false
+                        )
+                    }
+                }
+            }
+        }
+        .DenseSwiGlu(dense) => {
+            engine.qwen.engine.run_paired_proj(
+                r,
+                dense.gate_up,
+                std.ffi.Ptr.as_const(r.mixed.ptr()),
+                r.dense_gu.ptr(),
+                dense.inter_local,
+                b
+            )
+            engine.hip.abi.KernelsAbi.fk_swiglu_split(
+                r.s,
+                engine.qwen.engine.oc(r.dense_gu.ptr()),
+                engine.qwen.engine.om(r.dense_act.ptr()),
+                dense.inter_local.to_i32(),
+                b.to_i32()
+            )
+            match engine.qwen.engine.run_out_proj_maybe_defer_had(
+                r,
+                dense.down,
+                std.ffi.Ptr.as_const(r.dense_act.ptr()),
+                r.own_out.ptr(),
+                b,
+                engine.qwen.engine.OutProjOpts { defer_had: push_bf16, quantize: true }
+            ) {
+                .Some(ps) => {
+                    engine.qwen.engine.push_residual_bf16_rank(
+                        e,
+                        rank_idx,
+                        b,
+                        ps.out_signs,
+                        true
+                    )
+                }
+                .None => {
+                    if push_bf16 {
+                        engine.qwen.engine.push_residual_bf16_rank(
+                            e,
+                            rank_idx,
+                            b,
+                            Option.None,
+                            false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn launch_rank_head(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    head_b: u64,
+    row_off: u64,
+    sample_k: engine.sched.SampleTopK,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r: view engine.qwen.engine.RankState = e.ranks[rank_idx]
+    let hidden = e.geom.hidden
+    let hc_dim = e.geom.hc_dim()
+    let hc_rank = e.geom.hc_rank()
+    let eps = e.geom.rms_norm_eps
+    engine.hip.set_device(r.dev)
+    let h4_src = engine.hip.DevBuf.ptr(r.h4).add(row_off)
+    match r.w.final_norm {
+        .HyperConn(fhc) => {
+            engine.hip.abi.KernelsAbi.fk_hc_norm(
+                r.s,
+                engine.qwen.engine.oc(h4_src),
+                engine.qwen.engine.oc(fhc.hc_norm.ptr()),
+                engine.qwen.engine.om(r.hc_normed.ptr()),
+                engine.qwen.engine.om(r.hc_scaled.ptr()),
+                hidden.to_i32(),
+                head_b.to_i32(),
+                eps
+            )
+            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                r.s,
+                engine.qwen.engine.oc(fhc.w_down.ptr()),
+                engine.qwen.engine.oc(r.hc_scaled.ptr()),
+                engine.qwen.engine.om(r.hc_lora.ptr()),
+                hc_rank.to_i32(),
+                hc_dim.to_i32(),
+                head_b.to_i32(),
+                hc_rank.to_i32()
+            )
+            engine.hip.abi.KernelsAbi.fk_silu_inplace(
+                r.s,
+                engine.qwen.engine.om(r.hc_lora.ptr()),
+                (head_b * hc_rank).to_i32()
+            )
+            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                r.s,
+                engine.qwen.engine.oc(fhc.w_up.ptr()),
+                engine.qwen.engine.oc(r.hc_lora.ptr()),
+                engine.qwen.engine.om(r.hc_mix_w.ptr()),
+                hc_dim.to_i32(),
+                hc_rank.to_i32(),
+                head_b.to_i32(),
+                hc_dim.to_i32()
+            )
+            engine.hip.abi.KernelsAbi.fk_hc_mix_combine(
+                r.s,
+                engine.qwen.engine.oc(r.hc_mix_w.ptr()),
+                engine.qwen.engine.oc(r.hc_normed.ptr()),
+                engine.qwen.engine.om(r.mixed.ptr()),
+                hidden.to_i32(),
+                head_b.to_i32()
+            )
+        }
+        .RmsNorm(nw) => {
+            engine.hip.abi.KernelsAbi.fk_rmsnorm(
+                r.s,
+                engine.qwen.engine.oc(h4_src),
+                engine.qwen.engine.oc(nw.ptr()),
+                engine.qwen.engine.om(r.mixed.ptr()),
+                hidden.to_i32(),
+                head_b.to_i32(),
+                eps,
+                1
+            )
+        }
+    }
+    engine.qwen.engine.run_proj(
+        r,
+        r.w.lm_head,
+        std.ffi.Ptr.as_const(r.mixed.ptr()),
+        r.logits.ptr(),
+        head_b,
+        true
+    )
+    engine.hip.abi.KernelsAbi.fk_argmax_fast(
+        r.s,
+        engine.qwen.engine.oc(r.logits.ptr()),
+        r.w.vocab_n.to_i64(),
+        r.w.vocab_n.to_i64(),
+        head_b.to_i32(),
+        engine.qwen.engine.om(r.sample_part_v.ptr()),
+        engine.qwen.engine.om(r.sample_part_i.ptr()),
+        engine.qwen.engine.om(r.best.ptr())
+    )
+    let k_req = std.num.min(sample_k.k_req(), engine.qwen.engine.SAMPLE_K_MAX)
+    if k_req > 0 && head_b <= engine.qwen.engine.SAMPLE_ROWS_MAX {
+        engine.hip.abi.KernelsAbi.fk_sample_topk_shard(
+            r.s,
+            engine.qwen.engine.oc(r.logits.ptr()),
+            r.w.vocab_n.to_i32(),
+            r.w.vocab0.to_i32(),
+            std.num.min(k_req, r.w.vocab_n).to_i32(),
+            engine.qwen.engine.om(r.sample_part_i.ptr()),
+            engine.qwen.engine.om(r.sample_part_v.ptr()),
+            engine.qwen.engine.om(r.sample_part_stats.ptr()),
+            engine.qwen.engine.om(r.sample_out_i.ptr()),
+            engine.qwen.engine.om(r.sample_out_v.ptr()),
+            engine.qwen.engine.om(r.sample_out_stats.ptr()),
+            head_b.to_i32()
+        )
+    }
+}
+
+priv fn launch_rank_full(
+    e: view engine.qwen.engine.QwenEngine,
+    rank_idx: u64,
+    key: GraphKey,
+    first_slot: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env } {
+    launch_rank_embed(e, rank_idx, key.b)
+    let use_bf16 = engine.qwen.engine.can_use_p2p_bf16(e, key.b, key.commit)
+    let fuse_hc = engine.qwen.engine.can_fuse_hc_recv(e, key.b, key.commit)
+    let ple_layer: Option<u64> = match e.geom.ple {
+        .Some(p) => .Some(p.layer)
+        .None => .None
+    }
+    let pending_p2p = false
+    let gdn_idx: u64 = 0
+    let qsa_idx: u64 = 0
+    let l: u64 = 0
+    while l < e.geom.n_layers {
+        if ple_layer is .Some(pl) && pl == l {
+            if pending_p2p {
+                engine.qwen.engine.recv_residual_bf16_rank(e, rank_idx, key.b)
+                pending_p2p = false
+            }
+            let needs_ar = launch_rank_ple_gather(e, rank_idx, l, key.b)
+            if needs_ar {
+                engine.qwen.engine.allreduce_ple_inplace_rank(e, rank_idx, key.b)
+            }
+            launch_rank_ple_rest(e, rank_idx, l, key.b, key.commit)
+        }
+        let is_full = e.geom.is_full_attn(l)
+        let defer_push = use_bf16 && fuse_hc && key.b < 64
+            && match e.ranks[rank_idx].w.layers[l].mlp_res {
+                .HyperConn(hc) => hc.w_down.rot_in == 8192
+                .RmsNorm(_) => false
+            }
+        let deferred_push = launch_rank_attn_core(
+            e,
+            rank_idx,
+            l,
+            gdn_idx,
+            qsa_idx,
+            key.b,
+            key.commit,
+            key.capture_taps,
+            key.qsa_sparse,
+            pending_p2p,
+            use_bf16,
+            defer_push,
+            key.contiguous,
+            first_slot
+        )
+        pending_p2p = false
+        if is_full {
+            qsa_idx += 1
+        } else {
+            gdn_idx += 1
+        }
+        if use_bf16 {
+            if fuse_hc {
+                pending_p2p = true
+            } else {
+                engine.qwen.engine.recv_residual_bf16_rank(e, rank_idx, key.b)
+            }
+        } else {
+            engine.qwen.engine.exchange_residual_rank(e, rank_idx, key.b)
+        }
+        launch_rank_mlp_core(
+            e,
+            rank_idx,
+            l,
+            key.b,
+            pending_p2p,
+            use_bf16,
+            deferred_push
+        )
+        pending_p2p = false
+        if use_bf16 {
+            let next_has_ple = ple_layer is .Some(pl2) && pl2 == l + 1
+            if fuse_hc && l + 1 < e.geom.n_layers && !next_has_ple {
+                pending_p2p = true
+            } else {
+                engine.qwen.engine.recv_residual_bf16_rank(e, rank_idx, key.b)
+            }
+        } else {
+            engine.qwen.engine.exchange_residual_rank(e, rank_idx, key.b)
+        }
+        l += 1
+    }
+    if key.head_b > 0 {
+        launch_rank_head(e, rank_idx, key.head_b, key.row_off, key.sample_k)
+    }
+}
+
+/// Snapshot the bf16 P2P seq counters after a sync: one push value per rank plus the per-row
+/// recv values.
+priv fn p2p_bf16_counters(
+    e: view engine.qwen.engine.QwenEngine,
+) -> (Vec<u32>, Vec<Vec<u32>>) needs { engine.hip.HipRt, std.Unsafe } {
+    let n = e.ranks.len()
+    let pushes: Vec<u32> = Vec.filled(n, 0)
+    let recvs: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let ri: u64 = 0
+    while ri < n {
+        let r: view engine.qwen.engine.RankState = e.ranks[ri]
+        engine.hip.set_device(r.dev)
+        let one: Vec<u32> = Vec.filled(1, 0)
+        engine.hip.DevBuf.download(r.p2p.bf16_push_seq, mut one, r.s)
+        pushes[ri] = one[0]
+        let row: Vec<u32> = Vec.filled(engine.qwen.engine.MAX_VERIFY_ROWS, 0)
+        engine.hip.DevBuf.download(r.p2p.bf16_recv_seq, mut row, r.s)
+        recvs.push(row)
+        engine.hip.sync(r.s)
+        ri += 1
+    }
+    (pushes, recvs)
+}
+
+priv fn debug_u32_vec(v: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < v.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, v[i].to_u64())
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn debug_u32_vec_vec(v: Vec<Vec<u32>>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < v.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(debug_u32_vec(v[i].view_of()))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Forward rows.
+// ---------------------------------------------------------------------------
+
+/// Flags of one `forward_rows` batch: whether this forward commits per-slot state and whether
+/// its rows are captured into the drafter tap planes.
+@derive(Copy, Eq)
+pub struct ForwardControl {
+    pub commit: bool
+    pub capture_taps: bool
+}
+
+/// Run one batch of rows through every layer, plus optional final mixer and `lm_head` per
+/// `head`.
+pub fn forward_rows(
+    mut e: engine.qwen.engine.QwenEngine,
+    rows: [engine.qwen.engine.Row],
+    head: HeadMode,
+    flags: ForwardControl,
+    mut dumps: engine.qwen.engine.Dumps,
+) -> (Vec<u32>, Vec<f32>)
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError }
+{
+    engine.qwen.engine.flush_pending_taps(mut e)
+    let b = rows.len()
+    if b == 0 || b > engine.qwen.engine.MAX_BATCH {
+        fail engine.qwen.engine.EngineError.Message {
+            message: "chunk size $b out of range 1..=${engine.qwen.engine.MAX_BATCH}"
+        }
+    }
+    let vocab = e.geom.vocab
+    let ci: u64 = 0
+    while ci < b {
+        if rows[ci].token.to_u64() >= vocab {
+            let bad = rows[ci].token
+            fail engine.qwen.engine.EngineError.Message {
+                message: "token id $bad out of range (vocab size $vocab)"
+            }
+        }
+        ci += 1
+    }
+    let cs: u64 = 0
+    while cs < b {
+        if rows[cs].slot >= e.n_slots {
+            let bad = rows[cs].slot
+            fail engine.qwen.engine.EngineError.Message {
+                message: "slot $bad out of range (${e.n_slots} slots)"
+            }
+        }
+        cs += 1
+    }
+    let cp: u64 = 0
+    while cp < b {
+        if rows[cp].pos >= e.max_ctx {
+            let bad = rows[cp].pos
+            let max_ctx = e.max_ctx
+            fail engine.qwen.engine.EngineError.Message {
+                message: "position $bad exceeds max_ctx $max_ctx"
+            }
+        }
+        cp += 1
+    }
+    let contiguous = true
+    let ki: u64 = 0
+    while ki < b {
+        if !(rows[ki].pos == rows[0].pos + ki && rows[ki].slot == rows[0].slot) {
+            contiguous = false
+        }
+        ki += 1
+    }
+    if !flags.commit {
+        if b > engine.qwen.engine.MAX_VERIFY_ROWS {
+            fail engine.qwen.engine.EngineError.Message {
+                message: "verify forward rows $b exceed ${engine.qwen.engine.MAX_VERIFY_ROWS}"
+            }
+        }
+        let seen: u32 = 0
+        let i: u64 = 0
+        while i < b {
+            let slot = rows[i].slot
+            let start_pos = rows[i].pos
+            if seen & (1u32 << slot.to_u32()) != 0 {
+                fail engine.qwen.engine.EngineError.Message {
+                    message: "verify rows repeat slot $slot"
+                }
+            }
+            seen |= 1u32 << slot.to_u32()
+            let j = i + 1
+            while j < b && rows[j].slot == slot {
+                if rows[j].pos != start_pos + (j - i) {
+                    let got = rows[j].pos
+                    let prev = rows[j - 1].pos
+                    fail engine.qwen.engine.EngineError.Message {
+                        message: "verify rows of slot $slot are not consecutive positions ($got after $prev)"
+                    }
+                }
+                j += 1
+            }
+            i = j
+        }
+    }
+
+    let hidden = e.geom.hidden
+    let hc_dim = e.geom.hc_dim()
+    let head_b: u64 = 0
+    let row_off: u64 = 0
+    let want_logits = false
+    let sample_k = engine.sched.SampleTopK.None
+    match head {
+        .None => {}
+        .LastRow { sample_k: sk } => {
+            head_b = 1
+            row_off = (b - 1) * hc_dim
+            sample_k = sk
+        }
+        .AllRows { want_logits: wl, sample_k: sk } => {
+            head_b = b
+            row_off = 0
+            want_logits = wl
+            sample_k = sk
+        }
+    }
+    let qsa_sparse = match e.geom.attn {
+        .Qsa { budget, .. } => {
+            let any = false
+            let qi: u64 = 0
+            while qi < b {
+                if rows[qi].pos + 1 > budget {
+                    any = true
+                }
+                qi += 1
+            }
+            any
+        }
+        .DenseGqa => false
+    }
+
+    let tok_i32: Vec<i32> = Vec.with_capacity(b)
+    let pos_i32: Vec<i32> = Vec.with_capacity(b)
+    let slot_i32: Vec<i32> = Vec.with_capacity(b)
+    let vi: u64 = 0
+    while vi < b {
+        tok_i32.push(rows[vi].token.to_i32())
+        pos_i32.push(rows[vi].pos.to_i32())
+        slot_i32.push(rows[vi].slot.to_i32())
+        vi += 1
+    }
+
+    let ple_ids: Option<Vec<i64>> = match std.mem.take(mut e.ple_hasher) {
+        .Some(hashers) => {
+            let ids: Vec<i64> = Vec.with_capacity(b * engine.qwen.PLE_HEADS)
+            let i: u64 = 0
+            while i < b {
+                let slot = rows[i].slot
+                let start = i
+                while i < b && rows[i].slot == slot && rows[i].pos == rows[start].pos + (i - start) {
+                    i += 1
+                }
+                let run: Vec<u32> = Vec.with_capacity(i - start)
+                let j = start
+                while j < i {
+                    run.push(rows[j].token)
+                    j += 1
+                }
+                hashers[slot].hash_tokens_into(run.view_of(), flags.commit, mut ids)
+            }
+            e.ple_hasher = .Some(hashers)
+            .Some(ids)
+        }
+        .None => .None
+    }
+
+    // Allocate KV pages for every written row position before the kernels read the tables.
+    let max_end: Vec<u64> = Vec.filled(engine.qwen.engine.MAX_SLOTS, 0)
+    let mr: u64 = 0
+    while mr < b {
+        let sl = rows[mr].slot
+        let cand = rows[mr].pos + 1
+        if cand > max_end[sl] {
+            max_end[sl] = cand
+        }
+        mr += 1
+    }
+    let page_uploads: Vec<(u64, u64, u64)> = Vec.new()
+    let sl_i: u64 = 0
+    while sl_i < e.n_slots {
+        let end = max_end[sl_i]
+        if end > 0 {
+            match try e.kv.prepare(sl_i, end) {
+                .Ok(upload) => match upload {
+                    .Some(pair) => page_uploads.push((sl_i, pair.0, pair.1))
+                    .None => {}
+                }
+                .Err(err) => fail err
+            }
+        }
+        sl_i += 1
+    }
+
+    if engine.qwen.engine.can_use_p2p_bf16(e, b, flags.commit) {
+        let ri: u64 = 0
+        while ri < e.ranks.len() {
+            let r: view engine.qwen.engine.RankState = e.ranks[ri]
+            engine.hip.set_device(r.dev)
+            engine.hip.DevBuf.zero(r.p2p.bf16_push_seq, r.s)
+            engine.hip.DevBuf.zero(r.p2p.bf16_recv_seq, r.s)
+            ri += 1
+        }
+    }
+
+    let ui: u64 = 0
+    while ui < e.ranks.len() {
+        let r: view engine.qwen.engine.RankState = e.ranks[ui]
+        engine.hip.set_device(r.dev)
+        engine.hip.DevBuf.upload(r.tok_buf, tok_i32.view_of(), r.s)
+        engine.hip.DevBuf.upload(r.pos_buf, pos_i32.view_of(), r.s)
+        engine.hip.DevBuf.upload(r.slot_buf, slot_i32.view_of(), r.s)
+        let pu: u64 = 0
+        while pu < page_uploads.len() {
+            let up = page_uploads[pu]
+            let slot = up.0
+            let old = up.1
+            let new = up.2
+            engine.hip.DevBuf.upload_at(
+                r.kv_page_table,
+                slot * e.kv.pages_per_slot + old,
+                e.kv.slot_pages[slot][old..new],
+                r.s
+            )
+            pu += 1
+        }
+        match ple_ids {
+            .Some(ids) => engine.hip.DevBuf.upload(r.ple_row_ids, ids.view_of(), r.s)
+            .None => {}
+        }
+        ui += 1
+    }
+
+    let can_graph = !dumps.enabled
+        && head_b > 0
+        && ((!flags.commit && b <= engine.qwen.engine.MAX_VERIFY_ROWS)
+            || (flags.commit && (b == 1 || (b <= 8 && head_b == b))))
+
+    if can_graph {
+        let key = GraphKey {
+            b
+            head_b
+            row_off
+            sample_k
+            commit: flags.commit
+            capture_taps: flags.capture_taps
+            qsa_sparse
+            contiguous
+        }
+        let found: Option<u64> = .None
+        let gi: u64 = 0
+        while gi < e.graphs.len() {
+            if e.graphs[gi].0 == key && found is .None {
+                found = .Some(gi)
+            }
+            gi += 1
+        }
+        if found is .None {
+            engine.qwen.engine.sync_all(e)
+            let per_rank: Vec<engine.hip.CapturedGraph> = Vec.with_capacity(e.ranks.len())
+            let ri: u64 = 0
+            while ri < e.ranks.len() {
+                let dev = e.ranks[ri].dev
+                let s = e.ranks[ri].s
+                engine.hip.set_device(dev)
+                let ev: view engine.qwen.engine.QwenEngine = e
+                let first_slot = rows[0].slot
+                let g = engine.hip.CapturedGraph.capture(s, {
+                    _s => launch_rank_full(ev, ri, key, first_slot)
+                })
+                per_rank.push(g)
+                ri += 1
+            }
+            e.graphs.push((key, per_rank))
+            found = .Some(e.graphs.len() - 1)
+        }
+        let gidx = match found {
+            .Some(v) => v
+            .None => 0
+        }
+        let ri2: u64 = 0
+        while ri2 < e.ranks.len() {
+            let dev = e.ranks[ri2].dev
+            let s = e.ranks[ri2].s
+            engine.hip.set_device(dev)
+            e.graphs[gidx].1[ri2].launch(s)
+            ri2 += 1
+        }
+    } else {
+        let n_ranks = e.ranks.len()
+        let ri: u64 = 0
+        while ri < n_ranks {
+            launch_rank_embed(e, ri, b)
+            ri += 1
+        }
+
+        if dumps.enabled {
+            let h4 = engine.qwen.engine.dump_buf(e.ranks[0], e.ranks[0].h4, b * hc_dim)
+            let emb: Vec<f32> = Vec.with_capacity(b * hidden)
+            let t: u64 = 0
+            while t < b {
+                let j: u64 = 0
+                while j < hidden {
+                    emb.push(h4[t * hc_dim + j])
+                    j += 1
+                }
+                t += 1
+            }
+            engine.qwen.engine.Dumps.put(mut dumps, "embed", emb)
+        }
+
+        let gdn_idx: u64 = 0
+        let qsa_idx: u64 = 0
+        let l: u64 = 0
+        while l < e.geom.n_layers {
+            let ple_here = match e.geom.ple {
+                .Some(pc) => pc.layer == l
+                .None => false
+            }
+            if ple_here {
+                let needs_ar = false
+                let ri2: u64 = 0
+                while ri2 < n_ranks {
+                    needs_ar = launch_rank_ple_gather(e, ri2, l, b)
+                    ri2 += 1
+                }
+                if needs_ar {
+                    engine.qwen.engine.allreduce_ple_inplace(e, b)
+                }
+                let ri3: u64 = 0
+                while ri3 < n_ranks {
+                    launch_rank_ple_rest(e, ri3, l, b, flags.commit)
+                    ri3 += 1
+                }
+                if dumps.enabled {
+                    let name = "layer_${l}_after_ple"
+                    let data = engine.qwen.engine.dump_buf(
+                        e.ranks[0],
+                        e.ranks[0].h4,
+                        b * hc_dim
+                    )
+                    engine.qwen.engine.Dumps.put(mut dumps, name, data)
+                }
+            }
+
+            let is_full = e.geom.is_full_attn(l)
+            let use_bf16 = engine.qwen.engine.can_use_p2p_bf16(e, b, flags.commit)
+            let ri4: u64 = 0
+            while ri4 < n_ranks {
+                launch_rank_attn_core(
+                    e,
+                    ri4,
+                    l,
+                    gdn_idx,
+                    qsa_idx,
+                    b,
+                    flags.commit,
+                    flags.capture_taps,
+                    qsa_sparse,
+                    false,
+                    use_bf16,
+                    false,
+                    contiguous,
+                    rows[0].slot
+                )
+                ri4 += 1
+            }
+            if is_full {
+                qsa_idx += 1
+            } else {
+                gdn_idx += 1
+            }
+
+            if use_bf16 {
+                let ri5: u64 = 0
+                while ri5 < n_ranks {
+                    engine.qwen.engine.recv_residual_bf16_rank(e, ri5, b)
+                    ri5 += 1
+                }
+            } else {
+                engine.qwen.engine.exchange_residual(e, b)
+            }
+
+            if dumps.enabled && (l == 0 || is_full) {
+                let name = "layer_${l}_after_attn"
+                let data = engine.qwen.engine.dump_buf(e.ranks[0], e.ranks[0].h4, b * hc_dim)
+                engine.qwen.engine.Dumps.put(mut dumps, name, data)
+            }
+
+            let ri6: u64 = 0
+            while ri6 < n_ranks {
+                launch_rank_mlp_core(e, ri6, l, b, false, use_bf16, .None)
+                ri6 += 1
+            }
+
+            if use_bf16 {
+                let ri7: u64 = 0
+                while ri7 < n_ranks {
+                    engine.qwen.engine.recv_residual_bf16_rank(e, ri7, b)
+                    ri7 += 1
+                }
+            } else {
+                engine.qwen.engine.exchange_residual(e, b)
+            }
+
+            if dumps.enabled && engine.qwen.is_parity_layer(l, e.geom.n_layers) {
+                let name = "layer_${l}"
+                let data = engine.qwen.engine.dump_buf(e.ranks[0], e.ranks[0].h4, b * hc_dim)
+                engine.qwen.engine.Dumps.put(mut dumps, name, data)
+            }
+            l += 1
+        }
+
+        if head_b > 0 {
+            let ri8: u64 = 0
+            while ri8 < n_ranks {
+                launch_rank_head(e, ri8, head_b, row_off, sample_k)
+                ri8 += 1
+            }
+            if dumps.enabled {
+                let data = engine.qwen.engine.dump_buf(
+                    e.ranks[0],
+                    e.ranks[0].mixed,
+                    head_b * hidden
+                )
+                engine.qwen.engine.Dumps.put(mut dumps, "final_mix", data)
+            }
+        }
+    }
+
+    let best_per_rank: Vec<(u64, Vec<i32>)> = Vec.with_capacity(e.ranks.len())
+    let sample_cache: Vec<engine.qwen.engine.RankTopK> = Vec.with_capacity(e.ranks.len())
+    let timed_out_dev: Option<u64> = .None
+    let k_req = std.num.min(sample_k.k_req(), engine.qwen.engine.SAMPLE_K_MAX)
+    let want_samples =
+        k_req > 0 && head_b > 0 && head_b <= engine.qwen.engine.SAMPLE_ROWS_MAX
+
+    let di: u64 = 0
+    while di < e.ranks.len() {
+        let r: view engine.qwen.engine.RankState = e.ranks[di]
+        engine.hip.set_device(r.dev)
+        let host: Vec<i32> = Vec.filled(head_b * 2, 0)
+        let err_v: Vec<i32> = Vec.filled(1, 0)
+        let k_shard: u64 = if want_samples {
+            std.num.min(k_req, r.w.vocab_n)
+        } else {
+            0
+        }
+        let sample_rows: u64 = if want_samples { head_b } else { 0 }
+        let ids: Vec<i32> = Vec.filled(sample_rows * k_shard, 0)
+        let vals: Vec<f32> = Vec.filled(sample_rows * k_shard, 0.0)
+        let stats: Vec<f32> = Vec.filled(sample_rows * 2, 0.0)
+        if head_b > 0 {
+            engine.hip.DevBuf.download(r.best, mut host, r.s)
+        }
+        engine.hip.DevBuf.download(r.err, mut err_v, r.s)
+        if want_samples {
+            engine.hip.DevBuf.download(r.sample_out_i, mut ids, r.s)
+            engine.hip.DevBuf.download(r.sample_out_v, mut vals, r.s)
+            engine.hip.DevBuf.download(r.sample_out_stats, mut stats, r.s)
+        }
+        engine.hip.sync(r.s)
+        if err_v[0] != 0 && timed_out_dev is .None {
+            timed_out_dev = .Some(r.dev)
+        }
+        if head_b > 0 {
+            best_per_rank.push((r.w.vocab0, host))
+        }
+        if want_samples {
+            sample_cache.push(engine.qwen.engine.RankTopK { ids, vals, stats, k_shard })
+        }
+        di += 1
+    }
+
+    if timed_out_dev is .Some(tdev) {
+        let counters = p2p_bf16_counters(e)
+        let push_text = debug_u32_vec(counters.0.view_of())
+        let recv_text = debug_u32_vec_vec(counters.1)
+        e.last_scored_rows = 0
+        engine.qwen.engine.reset_p2p_state(e)
+        fail engine.qwen.engine.EngineError.Message {
+            message: "BAR1 P2P allreduce timed out on GPU $tdev (b=$b push=$push_text recv=$recv_text)"
+        }
+    }
+
+    if engine.qwen.engine.can_use_p2p_bf16(e, b, flags.commit) {
+        match std.sys.Env.var("LEET_P2P_CHECK") {
+            .Some(_) => {
+                let counters = p2p_bf16_counters(e)
+                let pushes = counters.0
+                let recvs = counters.1
+                let row_i: u64 = 0
+                while row_i < b {
+                    let ri: u64 = 0
+                    while ri < pushes.len() {
+                        if !(pushes[ri] == pushes[0] && recvs[ri][row_i] == pushes[0]) {
+                            assert false
+                        }
+                        ri += 1
+                    }
+                    row_i += 1
+                }
+            }
+            .None => {}
+        }
+    }
+
+    e.sample_cache = sample_cache
+    e.last_scored_rows = head_b
+    if head_b == 0 {
+        return (Vec.new(), Vec.new())
+    }
+
+    let argmax: Vec<u32> = Vec.with_capacity(head_b)
+    let t: u64 = 0
+    while t < head_b {
+        let best_id: u32 = 0
+        let best_val: f32 = std.f32.NEG_INFINITY
+        for entry in best_per_rank {
+            let v0 = entry.0
+            let host = entry.1
+            let val = std.f32.from_bits(host[2 * t].to_u32())
+            let idx = host[2 * t + 1].to_u64() + v0
+            if val > best_val {
+                best_val = val
+                best_id = idx.to_u32()
+            }
+        }
+        argmax.push(best_id)
+        t += 1
+    }
+
+    let logits_out: Vec<f32> = Vec.new()
+    if want_logits {
+        let full: Vec<f32> = Vec.filled(head_b * vocab, 0.0)
+        let ri: u64 = 0
+        while ri < e.ranks.len() {
+            let r: view engine.qwen.engine.RankState = e.ranks[ri]
+            engine.hip.set_device(r.dev)
+            let part: Vec<f32> = Vec.filled(head_b * r.w.vocab_n, 0.0)
+            engine.hip.DevBuf.download(r.logits, mut part, r.s)
+            engine.hip.sync(r.s)
+            let tt: u64 = 0
+            while tt < head_b {
+                let j: u64 = 0
+                while j < r.w.vocab_n {
+                    full[tt * vocab + r.w.vocab0 + j] = part[tt * r.w.vocab_n + j]
+                    j += 1
+                }
+                tt += 1
+            }
+            ri += 1
+        }
+        logits_out = full
+    }
+
+    (argmax, logits_out)
+}
+
+/// Run one contiguous chunk of `tokens` for `slot`, committing its state, and advance the
+/// slot's position.
+pub fn forward_chunk_slot(
+    mut e: engine.qwen.engine.QwenEngine,
+    slot: u64,
+    tokens: [u32],
+    head: HeadMode,
+    mut dumps: engine.qwen.engine.Dumps,
+) -> (Vec<u32>, Vec<f32>)
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError }
+{
+    assert slot < e.n_slots
+    let window: Option<(u64, u64)> = if e.drafter.is_some() {
+        engine.qwen.engine.tap_window(e, slot, tokens.len())
+    } else {
+        .None
+    }
+    let capture_taps = window.is_some()
+    let pos0 = e.slot_pos[slot]
+    let rows: Vec<engine.qwen.engine.Row> = Vec.with_capacity(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        rows.push(engine.qwen.engine.Row { token: tokens[i], slot, pos: pos0 + i })
+        i += 1
+    }
+    let res = forward_rows(
+        mut e,
+        rows.view_of(),
+        head,
+        ForwardControl { commit: true, capture_taps },
+        mut dumps
+    )?
+    if capture_taps {
+        match window {
+            .Some(w) => {
+                e.pending_taps = .Some((slot, w.0, w.1, pos0 + w.0))
+            }
+            .None => {}
+        }
+    }
+    e.slot_pos[slot] += tokens.len()
+    res
+}
+
+/// Run one chunk through every layer + final mixer + `lm_head`. Returns full `[B, VOCAB]`
+/// logits when `want_logits` is true.
+pub fn forward_chunk(
+    mut e: engine.qwen.engine.QwenEngine,
+    tokens: [u32],
+    want_logits: bool,
+    mut dumps: engine.qwen.engine.Dumps,
+) -> (Vec<u32>, Vec<f32>)
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError }
+{
+    forward_chunk_with_head(
+        mut e,
+        tokens,
+        HeadMode.AllRows {
+            want_logits
+            sample_k: engine.sched.SampleTopK.None
+        },
+        mut dumps
+    )?
+}
+
+pub fn forward_chunk_with_head(
+    mut e: engine.qwen.engine.QwenEngine,
+    tokens: [u32],
+    head: HeadMode,
+    mut dumps: engine.qwen.engine.Dumps,
+) -> (Vec<u32>, Vec<f32>)
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env
+    }
+    fails { engine.qwen.engine.EngineError }
+{
+    forward_chunk_slot(mut e, 0, tokens, head, mut dumps)?
+}

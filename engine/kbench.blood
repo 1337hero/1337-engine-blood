@@ -1,0 +1,2896 @@
+namespace engine.kbench
+
+// Port of 1337-engine's `src/kbench.rs`: graph-timed, cold-MALL kernel microbenchmarks with CPU
+// oracle gates.
+//
+// Shapes mirror Qwen4-35B-A3B at TP=2 (`hidden=2048`, `inter_local=256`, `top_k=8`). Every
+// timing replays a captured HIP graph over a weight ring larger than 3x the 64 MiB Infinity
+// Cache so launches stream from GDDR6.
+//
+// Conventions of this port:
+// - Rust's `CapturedGraph::capture` record closures borrow the benchmark buffers. Blood takes a
+//   capturing closure straight to a call, so each record closure only forwards read-only pointer
+//   and shape values to the `priv fn` that holds the launch sequence (`launch_plain8_layers`,
+//   `launch_grouped_layers`, `launch_pairs_layers`, or the loop inline in `bench_*`), and one MoE
+//   verification case packs its slices into owned `MoeCase` fields instead of a Rust
+//   lifetime-carrying struct.
+// - Blood has no destructors, so every `DevBuf` and every `CapturedGraph` is released by exactly
+//   one `close`: `defer` where Rust's `Drop` would fire at scope exit, and an explicit
+//   `MoeSetup.close` for the owner struct whose Rust `Drop` frees seventeen buffers.
+// - `usize` indices become `u64`. `f64::total_cmp` over the finite millisecond samples orders
+//   the same values as `std.slice.sort_f64`.
+// - `--verify-only` and `--bench-only` print the Rust report lines (`CHECK`/`CONTROL`/`METRIC`)
+//   and the `kbench: verify failed: <message>` stderr line. Rust's `bench_all` cannot fail (every
+//   `bench_*` returns `Ok`), so there is no `bench failed` path to print.
+
+priv const HIDDEN: u64 = 2048
+priv const INTER_LOCAL: u64 = 256
+priv const GU_ROWS: u64 = 2 * INTER_LOCAL
+priv const N_EXPERTS: u64 = 256
+priv const TOP_K: u64 = 8
+priv const XS: u64 = 64 * TOP_K
+priv const PLAIN8_ROWS: u64 = 6144
+priv const PLAIN8_COLS: u64 = HIDDEN
+priv const HC_DIM: u64 = 4 * HIDDEN
+priv const HC_RANK: u64 = 256
+priv const RING_BYTES: u64 = 192 << 20
+priv const DEFAULT_ITERS: u64 = 20
+priv const DEFAULT_TRIALS: u64 = 5
+priv const MIN_SNR_DB: f64 = 35.0
+priv const DEFAULT_ROUTING_SEED: u64 = 25
+priv const DEFAULT_MIX: f32 = 0.5
+priv const BENCH_LAYERS: u64 = 16
+
+/// The pair lists `verify_all` routes through `MoeCase` (Rust's `TWO`/`TWO_B`/`ONE`/`ONE_B`/
+/// `ALL16` slice constants).
+priv const TWO: [u64; 2] = [0, 1]
+priv const TWO_B: [u64; 2] = [2, 3]
+priv const ONE: [u64; 1] = [0]
+priv const ONE_B: [u64; 1] = [1]
+priv const ALL16: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// A kbench failure (Rust's `Result<_, String>` error payload).
+pub enum KbenchError {
+    Message { text: str }
+}
+
+pub fn KbenchError.format(move e: KbenchError) -> str {
+    match e {
+        .Message { text } => text
+    }
+}
+
+/// Write one report line to stdout. Rust's `println!` panics on a write error; the report is
+/// advisory, so a failed write is dropped (`write_out_or_broken_pipe` for stdout is the same
+/// choice).
+priv fn emit(line: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(line) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+pub fn run(args: [str]) -> u8
+    needs { std.sys.Stdio, engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let do_verify = true
+    let do_bench = true
+    let only: Option<str> = .None
+    let iters = DEFAULT_ITERS
+    let trials = DEFAULT_TRIALS
+    let routing_seed = DEFAULT_ROUTING_SEED
+    let mix = DEFAULT_MIX
+    let scan: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--verify-only" {
+            do_bench = false
+        } else if a == "--bench-only" {
+            do_verify = false
+        } else if a == "--routing-seed" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("kbench: --routing-seed needs a u64")
+                return 2
+            }
+            let failed_parse = false
+            let seed_value = try {
+                std.num.parse_u64(args[i])?
+            } catch {
+                std.Malformed { .. } => {
+                    failed_parse = true
+                    0
+                }
+                std.Overflow { .. } => {
+                    failed_parse = true
+                    0
+                }
+            }
+            if failed_parse {
+                std.sys.Stdio.eprintln("kbench: --routing-seed needs a u64")
+                return 2
+            }
+            routing_seed = seed_value
+        } else if a == "--mix" {
+            i += 1
+            let mix_value: Option<f32> = .None
+            if i < args.len() {
+                match try std.num.parse_f32(args[i]) {
+                    .Ok(v) => {
+                        if v >= 0.0 && v <= 1.0 {
+                            mix_value = .Some(v)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            if mix_value is .Some(v) {
+                mix = v
+            } else {
+                std.sys.Stdio.eprintln("kbench: --mix needs a number in 0..=1")
+                return 2
+            }
+        } else if a == "--scan-seeds" {
+            i += 1
+            scan = parse_u64_or(args, i, DEFAULT_TRIALS)
+        } else if a == "--kernel" {
+            i += 1
+            if i < args.len() {
+                only = .Some(args[i].clone())
+            } else {
+                std.sys.Stdio.eprintln("kbench: --kernel needs a value")
+                return 2
+            }
+        } else if a == "--iters" {
+            i += 1
+            iters = parse_u64_or(args, i, DEFAULT_ITERS)
+        } else if a == "--trials" {
+            i += 1
+            trials = parse_u64_or(args, i, DEFAULT_TRIALS)
+        } else {
+            std.sys.Stdio.eprintln("kbench: unknown argument ${a}")
+            return 2
+        }
+        i += 1
+    }
+
+    if scan > 0 {
+        return scan_seeds(scan)
+    }
+
+    let ndev = engine.hip.init()
+    if ndev == 0 {
+        std.sys.Stdio.eprintln("kbench: no HIP devices")
+        return 1
+    }
+    engine.hip.set_device(0)
+    let s = engine.hip.stream_create()
+    let failed = false
+    if do_verify {
+        match try verify_all(s, only) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("kbench: verify failed: ${KbenchError.format(e)}")
+                failed = true
+            }
+        }
+    }
+    if do_bench {
+        if !failed {
+            bench_all(s, only, iters, trials, routing_seed, mix)
+        }
+    }
+    engine.hip.stream_destroy(s)
+    if failed { 1 } else { 0 }
+}
+
+/// `args[i]` parsed as `u64`, or `fallback` when it is missing or unparseable.
+priv fn parse_u64_or(args: [str], i: u64, fallback: u64) -> u64 {
+    if i >= args.len() {
+        return fallback
+    }
+    let failed = false
+    let value = try {
+        std.num.parse_u64(args[i])?
+    } catch {
+        std.Malformed { .. } => {
+            failed = true
+            0
+        }
+        std.Overflow { .. } => {
+            failed = true
+            0
+        }
+    }
+    if failed {
+        return fallback
+    }
+    value
+}
+
+priv fn wanted(only: Option<str>, name: str) -> bool {
+    if only is .Some(k) {
+        if k == "all" {
+            return true
+        }
+        return std.text.contains(name, k)
+    }
+    true
+}
+
+priv fn kernel_selected(only: Option<str>, k: str) -> bool {
+    if only is .Some(o) {
+        if o == "all" {
+            return true
+        }
+        return std.text.contains(o, k) || std.text.contains(k, o)
+    }
+    true
+}
+
+/// `a / b` rounded up (Rust's `usize::div_ceil`).
+priv fn div_ceil(a: u64, b: u64) -> u64 {
+    a / b + if a % b == 0 { 0 } else { 1 }
+}
+
+/// CPU-only scan of routing seeds: prints n_groups and cnt histogram per seed.
+priv fn scan_seeds(n: u64) -> u8 needs { std.sys.Stdio } {
+    emit("seed\tn_groups\tcnt1\tcnt2\tcnt3+\tmax_cnt\n")
+    let groups: Vec<u64> = Vec.with_capacity<u64>(n)
+    let seed: u64 = 0
+    while seed < n {
+        let r = make_routing(16, seed)
+        let hist: Vec<u64> = Vec.filled<u64>(3, 0)
+        for c in r.grp_cnt {
+            let idx = std.num.min((c - 1).to_u64(), 2)
+            hist[idx] = hist[idx] + 1
+        }
+        let max_cnt: u64 = 0
+        for c in r.grp_cnt {
+            if c.to_u64() > max_cnt {
+                max_cnt = c.to_u64()
+            }
+        }
+        let n_groups = r.n_groups
+        emit("${seed}\t${n_groups}\t${hist[0]}\t${hist[1]}\t${hist[2]}\t${max_cnt}\n")
+        groups.push(n_groups)
+        seed += 1
+    }
+    let sorted = groups.clone()
+    sorted.sort_u64()
+    let p50 = quantile(sorted.view_of(), 0.5)
+    let p75 = quantile(sorted.view_of(), 0.75)
+    let p90 = quantile(sorted.view_of(), 0.9)
+    let lo = sorted[0]
+    let hi = sorted[sorted.len() - 1]
+    emit("n_groups: min=${lo} p50=${p50} p75=${p75} p90=${p90} max=${hi}\n")
+    0
+}
+
+/// The `round((len - 1) * p)` order statistic of an ascending list.
+priv fn quantile(sorted: [u64], p: f64) -> u64 {
+    let at = std.f64.round((sorted.len().to_f64() - 1.0) * p).to_u64()
+    sorted[at]
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic data generation
+// ---------------------------------------------------------------------------
+
+/// xorshift64* generator (Rust's `Rng`), `@derive(Copy)` so callers pass it `mut`.
+@derive(Copy)
+priv struct Rng {
+    priv state: u64
+}
+
+priv fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed | 1 }
+}
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x0 = r.state
+    let x1 = x0 ^ (x0 >> 12)
+    let x2 = x1 ^ (x1 << 25)
+    let x3 = x2 ^ (x2 >> 27)
+    r.state = x3
+    std.u64.wrapping_mul(x3, 0x2545F4914F6CDD1D)
+}
+
+priv fn Rng.range(mut r: Rng, n: u64) -> u64 {
+    Rng.next(mut r) % n
+}
+
+priv fn Rng.unit(mut r: Rng) -> f32 {
+    (Rng.next(mut r) >> 40).to_f32() / 16777216.0
+}
+
+priv fn fill_u32(len: u64, seed: u64) -> Vec<u32> {
+    let block_len: u64 = 1 << 18
+    let rng = Rng.new(seed)
+    let blen = std.num.min(len, block_len)
+    let block: Vec<u32> = Vec.with_capacity<u32>(blen)
+    let i: u64 = 0
+    while i < blen {
+        block.push(Rng.next(mut rng).to_u32())
+        i += 1
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(len)
+    let chunk: u64 = 0
+    while chunk < div_ceil(len, blen) {
+        let n = std.num.min(len - chunk * blen, blen)
+        let j: u64 = 0
+        while j < n {
+            out.push(block[j])
+            j += 1
+        }
+        if n > 0 {
+            let tag = chunk.to_u32().wrapping_mul(0x9E3779B9)
+            out[chunk * blen] = out[chunk * blen] ^ tag
+        }
+        chunk += 1
+    }
+    out
+}
+
+priv fn fill_u8(len: u64, seed: u64) -> Vec<u8> {
+    let block_len: u64 = 1 << 20
+    let rng = Rng.new(seed)
+    let blen = std.num.min(len, block_len)
+    let block: Vec<u8> = Vec.filled<u8>(blen, 0)
+    let i: u64 = 0
+    while i + 8 <= blen {
+        let w = Rng.next(mut rng)
+        let j: u64 = 0
+        while j < 8 {
+            block[i + j] = ((w >> (8 * j).to_u32()) & 0xFF).to_u8()
+            j += 1
+        }
+        i += 8
+    }
+    while i < blen {
+        block[i] = Rng.next(mut rng).to_u8()
+        i += 1
+    }
+    let out: Vec<u8> = Vec.filled<u8>(len, 0)
+    let chunk: u64 = 0
+    while chunk < div_ceil(len, blen) {
+        let at = chunk * blen
+        let n = std.num.min(len - at, blen)
+        let j: u64 = 0
+        while j < n {
+            out[at + j] = block[j]
+            j += 1
+        }
+        if n >= 4 {
+            let tag = chunk.to_u32().wrapping_mul(0x9E3779B9)
+            let k: u64 = 0
+            while k < 4 {
+                out[at + k] = ((tag >> (8 * k).to_u32()) & 0xFF).to_u8()
+                k += 1
+            }
+        }
+        chunk += 1
+    }
+    out
+}
+
+/// Round an f32 to IEEE-754 half precision bits with round-half-to-even (Rust's `f32_to_f16`).
+priv fn f32_to_f16(v: f32) -> u16 {
+    let x = std.f32.to_bits(v)
+    let sign = ((x >> 16) & 0x8000).to_u16()
+    let exp = ((x >> 23) & 0xFF).to_i32() - 127 + 15
+    let mant = x & 0x007FFFFF
+    if exp <= 0 {
+        return sign
+    }
+    if exp >= 31 {
+        return sign | 0x7C00
+    }
+    let m0 = mant >> 13
+    let rem = mant & 0x1FFF
+    let m = if rem > 0x1000 || (rem == 0x1000 && (m0 & 1) == 1) { m0 + 1 } else { m0 }
+    let e0 = exp
+    let e = if m == 0x400 { e0 + 1 } else { e0 }
+    let mf = if m == 0x400 { 0 } else { m }
+    if e >= 31 {
+        return sign | 0x7C00
+    }
+    sign | (e.to_u16() << 10) | mf.to_u16()
+}
+
+priv fn make_activations(cols: u64, n_tokens: u64, seed: u64) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+    let nb = cols / 32
+    let rng = Rng.new(seed)
+    let xq: Vec<i8> = Vec.filled<i8>(nb * XS * 32, 0)
+    let xd: Vec<f32> = Vec.filled<f32>(nb * XS, 0.0)
+    let xtot: Vec<f32> = Vec.filled<f32>(XS, 0.0)
+    let blk: u64 = 0
+    while blk < nb {
+        let b: u64 = 0
+        while b < n_tokens {
+            let cell = blk * XS + b
+            let d: f32 = 0.0005 + 0.002 * Rng.unit(mut rng)
+            xd[cell] = d
+            let qsum: f32 = 0.0
+            let k: u64 = 0
+            while k < 32 {
+                let q = (Rng.range(mut rng, 255).to_i32() - 127).to_i8()
+                xq[cell * 32 + k] = q
+                qsum += q.to_f32()
+                k += 1
+            }
+            xtot[b] = xtot[b] + d * qsum
+            b += 1
+        }
+        blk += 1
+    }
+    (xq, xd, xtot)
+}
+
+/// Signal-to-error ratio in dB and the largest absolute deviation (Rust's `snr_db`).
+priv fn snr_db(gpu: [f32], cpu: [f64]) -> (f64, f64) {
+    let n = std.num.min(gpu.len(), cpu.len())
+    let sig: f64 = 0.0
+    let err: f64 = 0.0
+    let max_abs: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let g = gpu[i].to_f64()
+        let c = cpu[i]
+        let d = std.f64.abs(g - c)
+        sig += c * c
+        err += d * d
+        if d > max_abs {
+            max_abs = d
+        }
+        i += 1
+    }
+    let snr = if err == 0.0 { 999.0 } else { 10.0 * std.f64.log10(sig / err) }
+    (snr, max_abs)
+}
+
+/// In-place Walsh-Hadamard transform (Rust's `fwht`).
+priv fn fwht(mut v: [f64]) {
+    let n = v.len()
+    let m: u64 = 1
+    while m < n {
+        let i: u64 = 0
+        while i < n {
+            let j: u64 = 0
+            while j < m {
+                let a = v[i + j]
+                let b = v[i + j + m]
+                v[i + j] = a + b
+                v[i + j + m] = a - b
+                j += 1
+            }
+            i += 2 * m
+        }
+        m *= 2
+    }
+}
+
+/// `f32::from_bits((bits as u32) << 16)` (Rust's `bf16_to_f32`).
+priv fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+priv fn sign_bit(signs: [u32], i: u64) -> bool {
+    ((signs[i >> 5] >> (i & 31).to_u32()) & 1) == 1
+}
+
+priv fn make_act_xs(cols: u64, xs: u64, n_tokens: u64, seed: u64) -> (Vec<i8>, Vec<f32>) {
+    let nb = cols / 32
+    let rng = Rng.new(seed)
+    let xq: Vec<i8> = Vec.filled<i8>(nb * xs * 32, 0)
+    let xd: Vec<f32> = Vec.filled<f32>(nb * xs, 0.0)
+    let blk: u64 = 0
+    while blk < nb {
+        let b: u64 = 0
+        while b < n_tokens {
+            let cell = blk * xs + b
+            let d: f32 = 0.0005 + 0.002 * Rng.unit(mut rng)
+            xd[cell] = d
+            let k: u64 = 0
+            while k < 32 {
+                xq[cell * 32 + k] = (Rng.range(mut rng, 255).to_i32() - 127).to_i8()
+                k += 1
+            }
+            b += 1
+        }
+        blk += 1
+    }
+    (xq, xd)
+}
+
+priv fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + std.f64.exp(-x))
+}
+
+priv fn silu(x: f64) -> f64 {
+    x / (1.0 + std.f64.exp(-x))
+}
+
+// ---------------------------------------------------------------------------
+// Oracle gates
+// ---------------------------------------------------------------------------
+
+priv fn report_check(name: str, snr: f64, max_abs: f64) needs { std.sys.Stdio } fails { KbenchError } {
+    let ok = snr >= MIN_SNR_DB && std.f64.is_finite(max_abs)
+    let flag: u64 = if ok { 1 } else { 0 }
+    let snr_text = std.text.fmt_f64_fixed_ties_even(snr, 2)
+    let abs_text = std.text.fmt_f64_fixed_ties_even(max_abs, 6)
+    emit("CHECK ${name} snr_db=${snr_text} max_abs=${abs_text} ok=${flag}\n")
+    if !ok {
+        // Rust's `{MIN_SNR_DB}` renders the gate as `35` (shortest decimal, no fraction).
+        let min_text = std.text.fmt_f64_fixed(MIN_SNR_DB, 0)
+        fail KbenchError.Message {
+            text: "${name} below oracle gate: snr_db=${snr_text} (min ${min_text})"
+        }
+    }
+}
+
+/// Assert a deliberate fault cleared the oracle gate. A control that still passes means the
+/// comparison stopped reading that input, which would let the checks above it pass on broken
+/// weights.
+priv fn report_control(name: str, snr: f64, max_abs: f64) needs { std.sys.Stdio } fails { KbenchError } {
+    let broke = !(snr >= MIN_SNR_DB && std.f64.is_finite(max_abs))
+    let flag: u64 = if broke { 1 } else { 0 }
+    let snr_text = std.text.fmt_f64_fixed_ties_even(snr, 2)
+    let abs_text = std.text.fmt_f64_fixed_ties_even(max_abs, 6)
+    emit("CONTROL ${name} snr_db=${snr_text} max_abs=${abs_text} broke_gate=${flag}\n")
+    if !broke {
+        // Rust's `{MIN_SNR_DB}` renders the gate as `35` (shortest decimal, no fraction).
+        let min_text = std.text.fmt_f64_fixed(MIN_SNR_DB, 0)
+        fail KbenchError.Message {
+            text: "${name} control cleared the oracle gate (snr_db=${snr_text} >= ${min_text}): the check no longer reads that input"
+        }
+    }
+}
+
+/// A deliberate corruption of one kernel input. The fault is applied to the copy uploaded to the
+/// card while the CPU oracle keeps the clean bytes, so the kernel is graded against the answer to
+/// the question it was actually asked. A fault the chosen path does not carry (a grouped-route
+/// fault on the pairs path, say) leaves the output clean, and the control fails.
+@derive(Copy)
+priv enum Fault {
+    Clean
+    /// Flip the sign bit of every `plain8` int8 weight.
+    WeightSignFlipped
+    /// Flip every bit of every packed trellis stream word.
+    TrellisWordsFlipped
+    /// Zero the first row's output scale and leave the other rows alone.
+    SrowZeroed
+    /// Route every group to the next group's expert.
+    GroupExpertRotated
+    /// Point every pair at the next expert's weights.
+    ExpertIdsShifted
+}
+
+/// The `plain8` weights as the card sees them.
+priv fn Fault.weights(f: Fault, w: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w.len())
+    let i: u64 = 0
+    while i < w.len() {
+        if f is .WeightSignFlipped {
+            out.push(w[i] ^ 0x80)
+        } else {
+            out.push(w[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// The packed trellis streams as the card sees them.
+priv fn Fault.trellis(f: Fault, words: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(words.len())
+    let i: u64 = 0
+    while i < words.len() {
+        if f is .TrellisWordsFlipped {
+            out.push(words[i] ^ 0xFFFFFFFF)
+        } else {
+            out.push(words[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// The per-row output scales as the card sees them.
+priv fn Fault.srow(f: Fault, s_row: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s_row.len())
+    let i: u64 = 0
+    while i < s_row.len() {
+        out.push(s_row[i])
+        i += 1
+    }
+    if f is .SrowZeroed && out.len() > 0 {
+        out[0] = 0
+    }
+    out
+}
+
+/// The grouped `grp_exp` table as the card sees them (rotated left by one).
+priv fn Fault.group_experts(f: Fault, grp_exp: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(grp_exp.len())
+    let i: u64 = 0
+    while i < grp_exp.len() {
+        out.push(grp_exp[i])
+        i += 1
+    }
+    if f is .GroupExpertRotated && out.len() > 1 {
+        let first = out[0]
+        let j: u64 = 0
+        while j + 1 < out.len() {
+            out[j] = out[j + 1]
+            j += 1
+        }
+        out[out.len() - 1] = first
+    }
+    out
+}
+
+/// The per-pair `exp_ids` table as the card sees them.
+priv fn Fault.expert_ids(f: Fault, exp_ids: [i32], n_experts: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity<i32>(exp_ids.len())
+    let i: u64 = 0
+    while i < exp_ids.len() {
+        if f is .ExpertIdsShifted && n_experts > 1 {
+            out.push((exp_ids[i] + 1) % n_experts.to_i32())
+        } else {
+            out.push(exp_ids[i])
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Correctness gates
+// ---------------------------------------------------------------------------
+
+priv fn verify_all(s: engine.hip.Stream, only: Option<str>)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Stdio }
+    fails { KbenchError }
+{
+    if wanted(only, "plain8_tiled") {
+        let ns: [u64; 3] = [1, 8, 16]
+        for n in ns {
+            let r = verify_plain8(s, n, Fault.Clean)
+            report_check("plain8_tiled_n${n}", r.0, r.1)?
+        }
+        let flipped = verify_plain8(s, 16, Fault.WeightSignFlipped)
+        report_control("plain8_weight_sign_flipped", flipped.0, flipped.1)?
+        let zeroed = verify_plain8(s, 16, Fault.SrowZeroed)
+        report_control("plain8_srow_zeroed", zeroed.0, zeroed.1)?
+    }
+    if wanted(only, "moe_grouped_gu") {
+        let c = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let r = verify_moe_case(s, 32, 512, c)?
+        report_check("moe_grouped_gu", r.0, r.1)?
+        let c1 = MoeCase.grouped([false, true], groups_single(), 2)
+        let r1 = verify_moe_case(s, 32, 512, c1)?
+        report_check("moe_grouped_gu_cnt1", r1.0, r1.1)?
+        let c16 = MoeCase.grouped([true], groups_all16(), 1)
+        let r16 = verify_moe_case(s, 32, 512, c16)?
+        report_check("moe_grouped_gu_cnt16", r16.0, r16.1)?
+        let ct4 = MoeCase.grouped([false], groups_all16(), 1)
+        let rt4 = verify_moe_case(s, 32, 512, ct4)?
+        report_check("moe_grouped_gu_t4", rt4.0, rt4.1)?
+        let ct6 = MoeCase.grouped([true], groups_all16(), 1)
+        let rt6 = verify_moe_case(s, 32, 512, ct6)?
+        report_check("moe_grouped_gu_t6", rt6.0, rt6.1)?
+        let creal = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let rreal = verify_moe_case(s, GU_ROWS, HIDDEN, creal)?
+        report_check("moe_grouped_gu_real", rreal.0, rreal.1)?
+        let cf1 = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let cf1 = MoeCase.with_fault(cf1, Fault.TrellisWordsFlipped)
+        let rt1 = verify_moe_case(s, 32, 512, cf1)?
+        report_control("moe_trellis_words_flipped", rt1.0, rt1.1)?
+        let cf2 = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let cf2 = MoeCase.with_fault(cf2, Fault.GroupExpertRotated)
+        let rt2 = verify_moe_case(s, 32, 512, cf2)?
+        report_control("moe_group_expert_rotated", rt2.0, rt2.1)?
+        let cf3 = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let cf3 = MoeCase.with_fault(cf3, Fault.SrowZeroed)
+        let rt3 = verify_moe_case(s, 32, 512, cf3)?
+        report_control("moe_srow_zeroed", rt3.0, rt3.1)?
+    }
+    if wanted(only, "moe_grouped_down") {
+        let c = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let r = verify_moe_case(s, 128, 256, c)?
+        report_check("moe_grouped_down", r.0, r.1)?
+        let c1 = MoeCase.grouped([false, true], groups_single(), 2)
+        let r1 = verify_moe_case(s, 128, 256, c1)?
+        report_check("moe_grouped_down_cnt1", r1.0, r1.1)?
+        let c16 = MoeCase.grouped([true], groups_all16(), 1)
+        let r16 = verify_moe_case(s, 128, 256, c16)?
+        report_check("moe_grouped_down_cnt16", r16.0, r16.1)?
+        let creal = MoeCase.grouped([false, true], groups_two_by_two(), 4)
+        let rreal = verify_moe_case(s, HIDDEN, INTER_LOCAL, creal)?
+        report_check("moe_grouped_down_real", rreal.0, rreal.1)?
+    }
+    if wanted(only, "moe_pairs_gu") {
+        let c = MoeCase.pairs([false, true], groups_two_by_two())
+        let r = verify_moe_case(s, 32, 512, c)?
+        report_check("moe_pairs_gu", r.0, r.1)?
+        let creal = MoeCase.pairs([false, true], groups_two_by_two())
+        let rreal = verify_moe_case(s, GU_ROWS, HIDDEN, creal)?
+        report_check("moe_pairs_gu_real", rreal.0, rreal.1)?
+        let cf = MoeCase.pairs([false, true], groups_two_by_two())
+        let cf = MoeCase.with_fault(cf, Fault.ExpertIdsShifted)
+        let rc = verify_moe_case(s, 32, 512, cf)?
+        report_control("moe_pairs_expert_shifted", rc.0, rc.1)?
+    }
+    if wanted(only, "hc_norm") {
+        let bs: [u64; 2] = [1, 16]
+        for b in bs {
+            let r = verify_hc_norm_quant_inject(s, b)
+            report_check("hc_norm_quant_inject_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "hc_up") {
+        let bs: [u64; 2] = [1, 16]
+        for b in bs {
+            let r = verify_hc_up_combine(s, b)
+            report_check("hc_up_combine_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "sdot4") {
+        let bs: [u64; 3] = [1, 8, 16]
+        for b in bs {
+            let r = verify_plain8_sdot4(s, b)
+            report_check("plain8_sdot4_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "hadq") {
+        let bs: [u64; 2] = [1, 16]
+        for b in bs {
+            let r = verify_had_quant_2048(s, b)
+            report_check("had_quant_2048_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "bf16_gemm") {
+        let bs: [u64; 2] = [1, 16]
+        for b in bs {
+            let r = verify_bf16_gemm(s, b)
+            report_check("bf16_gemm_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "shared_gu") {
+        let bs: [u64; 2] = [1, 16]
+        for b in bs {
+            let r = verify_shared_gate_up(s, b)
+            report_check("shared_gu_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "shared_dn") {
+        let bs: [u64; 2] = [1, 16]
+        for b in bs {
+            let r = verify_shared_down_add(s, b)
+            report_check("shared_dn_b${b}", r.0, r.1)?
+        }
+    }
+    if wanted(only, "moe_pairs_down") {
+        let c = MoeCase.pairs([false, true], groups_two_by_two())
+        let r = verify_moe_case(s, 128, 256, c)?
+        report_check("moe_pairs_down", r.0, r.1)?
+        let creal = MoeCase.pairs([false, true], groups_two_by_two())
+        let rreal = verify_moe_case(s, HIDDEN, INTER_LOCAL, creal)?
+        report_check("moe_pairs_down_real", rreal.0, rreal.1)?
+    }
+}
+
+priv fn verify_had_quant_2048(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let k = HIDDEN
+    let nb = k / 32
+    let rng = Rng.new(0x48414451)
+    let x: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let signs: Vec<u32> = Vec.filled<u32>(k / 32, 0)
+    let i: u64 = 0
+    while i < k / 32 {
+        signs[i] = Rng.next(mut rng).to_u32()
+        i += 1
+    }
+    let xs = batch
+
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_signs = engine.hip.DevBuf.from_slice(signs.view_of(), s)
+    defer engine.hip.DevBuf.close(d_signs)
+    let d_xq = engine.hip.DevBuf.new<i8>(nb * batch * 32)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.new<f32>(nb * batch)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_xtot = engine.hip.DevBuf.new<f32>(batch)
+    defer engine.hip.DevBuf.close(d_xtot)
+    engine.hip.abi.KernelsAbi.fk_had_quant(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_x.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_signs.ptr())),
+        k.to_i32(),
+        k.to_i32(),
+        batch.to_i32(),
+        Option.Some(d_xq.ptr()),
+        Option.Some(d_xd.ptr()),
+        Option.Some(d_xtot.ptr()),
+        xs.to_i32()
+    )
+    engine.hip.sync(s)
+    let xq: Vec<i8> = Vec.filled<i8>(nb * batch * 32, 0)
+    let xd: Vec<f32> = Vec.filled<f32>(nb * batch, 0.0)
+    engine.hip.DevBuf.download(d_xq, mut xq.view_of_mut(), s)
+    engine.hip.DevBuf.download(d_xd, mut xd.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let sc = 1.0 / std.f64.sqrt(k.to_f64())
+    let gpu: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let reference: Vec<f64> = Vec.filled<f64>(batch * k, 0.0)
+    let b: u64 = 0
+    while b < batch {
+        let v: Vec<f64> = Vec.filled<f64>(k, 0.0)
+        let i: u64 = 0
+        while i < k {
+            let sg: f64 = if sign_bit(signs.view_of(), i) { -1.0 } else { 1.0 }
+            v[i] = x[b * k + i].to_f64() * sc * sg
+            i += 1
+        }
+        fwht(mut v.view_of_mut())
+        let blk: u64 = 0
+        while blk < nb {
+            let cell = blk * batch + b
+            let d = xd[cell].to_f64()
+            let lane: u64 = 0
+            while lane < 32 {
+                gpu[b * k + blk * 32 + lane] = (xq[cell * 32 + lane].to_f64() * d).to_f32()
+                reference[b * k + blk * 32 + lane] = v[blk * 32 + lane]
+                lane += 1
+            }
+            blk += 1
+        }
+        b += 1
+    }
+    snr_db(gpu.view_of(), reference.view_of())
+}
+
+priv fn verify_plain8_sdot4(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let m = HC_RANK
+    let k = HC_DIM
+    let nb = k / 32
+    let rng = Rng.new(0x50385344)
+    let u8_w = fill_u8(m * k, 0x50485344)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(m, 0)
+    let srow_f32: Vec<f32> = Vec.filled<f32>(m, 0.0)
+    let i: u64 = 0
+    while i < m {
+        let bits = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        srow_bits[i] = bits
+        srow_f32[i] = engine.fitq.f16_bits_to_f32(bits)
+        i += 1
+    }
+    let (xq, xd) = make_act_xs(k, batch, batch, 0x5D07)
+
+    let d_w = engine.hip.DevBuf.from_slice(u8_w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_srow = engine.hip.DevBuf.from_slice(srow_bits.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_y = engine.hip.DevBuf.new<f32>(batch * m)
+    defer engine.hip.DevBuf.close(d_y)
+    engine.hip.abi.KernelsAbi.fk_plain8_sdot4(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_srow.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+        batch.to_i32(),
+        Option.Some(d_y.ptr()),
+        m.to_i32(),
+        k.to_i32(),
+        batch.to_i32(),
+        m.to_i32()
+    )
+    engine.hip.sync(s)
+    let y: Vec<f32> = Vec.filled<f32>(batch * m, 0.0)
+    engine.hip.DevBuf.download(d_y, mut y.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let reference: Vec<f64> = Vec.filled<f64>(batch * m, 0.0)
+    let b: u64 = 0
+    while b < batch {
+        let r: u64 = 0
+        while r < m {
+            let acc: f64 = 0.0
+            let blk: u64 = 0
+            while blk < nb {
+                let cell = blk * batch + b
+                let d = xd[cell].to_f64()
+                let sum: f64 = 0.0
+                let kk: u64 = 0
+                while kk < 32 {
+                    let w = (u8_w[r * k + blk * 32 + kk] ^ 0x80).to_i8()
+                    sum += w.to_f64() * xq[cell * 32 + kk].to_f64()
+                    kk += 1
+                }
+                acc += d * sum
+                blk += 1
+            }
+            reference[b * m + r] = acc * srow_f32[r].to_f64()
+            r += 1
+        }
+        b += 1
+    }
+    snr_db(y.view_of(), reference.view_of())
+}
+
+priv fn verify_hc_up_combine(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let h = HIDDEN
+    let rank = HC_RANK
+    let hc_dim = HC_DIM
+    let nb = rank / 32
+    let rng = Rng.new(0x48435550)
+    let u8_w = fill_u8(hc_dim * rank, 0x48435550)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(hc_dim, 0)
+    let srow_f32: Vec<f32> = Vec.filled<f32>(hc_dim, 0.0)
+    let i: u64 = 0
+    while i < hc_dim {
+        let bits = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        srow_bits[i] = bits
+        srow_f32[i] = engine.fitq.f16_bits_to_f32(bits)
+        i += 1
+    }
+    let signs: Vec<u32> = Vec.filled<u32>(hc_dim / 32, 0)
+    let i: u64 = 0
+    while i < hc_dim / 32 {
+        signs[i] = Rng.next(mut rng).to_u32()
+        i += 1
+    }
+    let (xq, xd) = make_act_xs(rank, batch, batch, 0x5550)
+    let normed: Vec<f32> = Vec.filled<f32>(batch * hc_dim, 0.0)
+    let i: u64 = 0
+    while i < batch * hc_dim {
+        normed[i] = Rng.unit(mut rng) - 0.5
+        i += 1
+    }
+
+    let d_w = engine.hip.DevBuf.from_slice(u8_w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_srow = engine.hip.DevBuf.from_slice(srow_bits.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let d_signs = engine.hip.DevBuf.from_slice(signs.view_of(), s)
+    defer engine.hip.DevBuf.close(d_signs)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_normed = engine.hip.DevBuf.from_slice(normed.view_of(), s)
+    defer engine.hip.DevBuf.close(d_normed)
+    let d_mixed = engine.hip.DevBuf.new<f32>(batch * h)
+    defer engine.hip.DevBuf.close(d_mixed)
+    engine.hip.abi.KernelsAbi.fk_hc_up_combine(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_srow.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_signs.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+        batch.to_i32(),
+        Option.Some(std.ffi.Ptr.as_const(d_normed.ptr())),
+        Option.Some(d_mixed.ptr()),
+        h.to_i32(),
+        rank.to_i32(),
+        batch.to_i32()
+    )
+    engine.hip.sync(s)
+    let mixed: Vec<f32> = Vec.filled<f32>(batch * h, 0.0)
+    engine.hip.DevBuf.download(d_mixed, mut mixed.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let reference: Vec<f64> = Vec.filled<f64>(batch * h, 0.0)
+    let nblk = h / 128
+    let b: u64 = 0
+    while b < batch {
+        let g: u64 = 0
+        while g < nblk {
+            let stream_out: Vec<f64> = Vec.filled<f64>(4 * 128, 0.0)
+            let si: u64 = 0
+            while si < 4 {
+                let v: Vec<f64> = Vec.filled<f64>(128, 0.0)
+                let t: u64 = 0
+                while t < 128 {
+                    let r = si * h + g * 128 + t
+                    let acc: f64 = 0.0
+                    let blk: u64 = 0
+                    while blk < nb {
+                        let cell = blk * batch + b
+                        let sum: f64 = 0.0
+                        let kk: u64 = 0
+                        while kk < 32 {
+                            let w = (u8_w[r * rank + blk * 32 + kk] ^ 0x80).to_i8()
+                            sum += w.to_f64() * xq[cell * 32 + kk].to_f64()
+                            kk += 1
+                        }
+                        acc += xd[cell].to_f64() * sum
+                        blk += 1
+                    }
+                    v[t] = acc * srow_f32[r].to_f64()
+                    t += 1
+                }
+                fwht(mut v.view_of_mut())
+                let sc = 1.0 / std.f64.sqrt(128.0)
+                let t: u64 = 0
+                while t < 128 {
+                    let idx = si * h + g * 128 + t
+                    let val0 = v[t] * sc
+                    let val = if sign_bit(signs.view_of(), idx) { -val0 } else { val0 }
+                    let sig = 1.0 / (1.0 + std.f64.exp(-val))
+                    stream_out[si * 128 + t] = sig * normed[b * hc_dim + idx].to_f64()
+                    t += 1
+                }
+                si += 1
+            }
+            let t: u64 = 0
+            while t < 128 {
+                let d = g * 128 + t
+                reference[b * h + d] =
+                    0.25 * (stream_out[t] + stream_out[128 + t] + stream_out[256 + t] + stream_out[384 + t])
+                t += 1
+            }
+            g += 1
+        }
+        b += 1
+    }
+    snr_db(mixed.view_of(), reference.view_of())
+}
+
+priv fn verify_hc_norm_quant_inject(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let h = HIDDEN
+    let hc_dim = HC_DIM
+    let nb = hc_dim / 32
+    let rng = Rng.new(0x48434E51)
+    let x: Vec<f32> = Vec.filled<f32>(batch * hc_dim, 0.0)
+    let i: u64 = 0
+    while i < batch * hc_dim {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let hc_norm_w: Vec<u16> = Vec.filled<u16>(hc_dim, 0)
+    let i: u64 = 0
+    while i < hc_dim {
+        hc_norm_w[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let w_inject: Vec<u16> = Vec.filled<u16>(4 * hc_dim, 0)
+    let i: u64 = 0
+    while i < 4 * hc_dim {
+        w_inject[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let signs: Vec<u32> = Vec.filled<u32>(hc_dim / 32, 0)
+    let i: u64 = 0
+    while i < hc_dim / 32 {
+        signs[i] = Rng.next(mut rng).to_u32()
+        i += 1
+    }
+
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_norm_w = engine.hip.DevBuf.from_slice(hc_norm_w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_norm_w)
+    let d_inject = engine.hip.DevBuf.from_slice(w_inject.view_of(), s)
+    defer engine.hip.DevBuf.close(d_inject)
+    let d_signs = engine.hip.DevBuf.from_slice(signs.view_of(), s)
+    defer engine.hip.DevBuf.close(d_signs)
+    let d_normed = engine.hip.DevBuf.new<f32>(batch * hc_dim)
+    defer engine.hip.DevBuf.close(d_normed)
+    let d_inj = engine.hip.DevBuf.new<f32>(batch * 4)
+    defer engine.hip.DevBuf.close(d_inj)
+    let d_xq = engine.hip.DevBuf.new<i8>(nb * batch * 32)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.new<f32>(nb * batch)
+    defer engine.hip.DevBuf.close(d_xd)
+    let none_xtot: Option<std.ffi.MutPtr<f32>> = .None
+    engine.hip.abi.KernelsAbi.fk_hc_norm_quant_inject(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_x.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_norm_w.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_inject.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_signs.ptr())),
+        Option.Some(d_normed.ptr()),
+        Option.Some(d_inj.ptr()),
+        Option.Some(d_xq.ptr()),
+        Option.Some(d_xd.ptr()),
+        none_xtot,
+        batch.to_i32(),
+        h.to_i32(),
+        hc_dim.to_i32(),
+        batch.to_i32(),
+        1e-6
+    )
+    engine.hip.sync(s)
+    let normed: Vec<f32> = Vec.filled<f32>(batch * hc_dim, 0.0)
+    let inj: Vec<f32> = Vec.filled<f32>(batch * 4, 0.0)
+    let xq: Vec<i8> = Vec.filled<i8>(nb * batch * 32, 0)
+    let xd: Vec<f32> = Vec.filled<f32>(nb * batch, 0.0)
+    engine.hip.DevBuf.download(d_normed, mut normed.view_of_mut(), s)
+    engine.hip.DevBuf.download(d_inj, mut inj.view_of_mut(), s)
+    engine.hip.DevBuf.download(d_xq, mut xq.view_of_mut(), s)
+    engine.hip.DevBuf.download(d_xd, mut xd.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let sc = 1.0 / std.f64.sqrt(hc_dim.to_f64())
+    let gpu_all: Vec<f32> = Vec.new<f32>()
+    let ref_all: Vec<f64> = Vec.new<f64>()
+    let b: u64 = 0
+    while b < batch {
+        let rs: Vec<f64> = Vec.filled<f64>(4, 0.0)
+        let si: u64 = 0
+        while si < 4 {
+            let ss: f64 = 0.0
+            let i: u64 = 0
+            while i < h {
+                let v = x[b * hc_dim + si * h + i].to_f64()
+                ss += v * v
+                i += 1
+            }
+            rs[si] = 1.0 / std.f64.sqrt(ss / h.to_f64() + 1e-6)
+            si += 1
+        }
+        let nv: Vec<f64> = Vec.filled<f64>(hc_dim, 0.0)
+        let i: u64 = 0
+        while i < hc_dim {
+            nv[i] = x[b * hc_dim + i].to_f64() * rs[i / h] * (1.0 + bf16_to_f32(hc_norm_w[i]).to_f64())
+            i += 1
+        }
+        let inj_ref: Vec<f64> = Vec.filled<f64>(4, 0.0)
+        let t: u64 = 0
+        while t < 4 {
+            let acc: f64 = 0.0
+            let i: u64 = 0
+            while i < hc_dim {
+                acc += nv[i] * 0.25 * bf16_to_f32(w_inject[t * hc_dim + i]).to_f64()
+                i += 1
+            }
+            inj_ref[t] = acc
+            t += 1
+        }
+        let v: Vec<f64> = Vec.filled<f64>(hc_dim, 0.0)
+        let i: u64 = 0
+        while i < hc_dim {
+            let sg: f64 = if sign_bit(signs.view_of(), i) { -1.0 } else { 1.0 }
+            v[i] = nv[i] * 0.25 * sc * sg
+            i += 1
+        }
+        fwht(mut v.view_of_mut())
+        let i: u64 = 0
+        while i < hc_dim {
+            gpu_all.push(normed[b * hc_dim + i])
+            ref_all.push(nv[i])
+            i += 1
+        }
+        let t: u64 = 0
+        while t < 4 {
+            gpu_all.push(inj[b * 4 + t])
+            ref_all.push(inj_ref[t])
+            t += 1
+        }
+        let blk: u64 = 0
+        while blk < nb {
+            let cell = blk * batch + b
+            let d = xd[cell].to_f64()
+            let lane: u64 = 0
+            while lane < 32 {
+                gpu_all.push((xq[cell * 32 + lane].to_f64() * d).to_f32())
+                ref_all.push(v[blk * 32 + lane])
+                lane += 1
+            }
+            blk += 1
+        }
+        b += 1
+    }
+    snr_db(gpu_all.view_of(), ref_all.view_of())
+}
+
+priv fn verify_bf16_gemm(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let m = N_EXPERTS
+    let k = HIDDEN
+    let rng = Rng.new(0x42463136 ^ batch)
+    let w: Vec<u16> = Vec.filled<u16>(m * k, 0)
+    let i: u64 = 0
+    while i < m * k {
+        w[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let x: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let d_w = engine.hip.DevBuf.from_slice(w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_y = engine.hip.DevBuf.new<f32>(batch * m)
+    defer engine.hip.DevBuf.close(d_y)
+    engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_x.ptr())),
+        Option.Some(d_y.ptr()),
+        m.to_i32(),
+        k.to_i32(),
+        batch.to_i32(),
+        m.to_i32()
+    )
+    engine.hip.sync(s)
+    let y: Vec<f32> = Vec.filled<f32>(batch * m, 0.0)
+    engine.hip.DevBuf.download(d_y, mut y.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let reference: Vec<f64> = Vec.filled<f64>(batch * m, 0.0)
+    let b: u64 = 0
+    while b < batch {
+        let r: u64 = 0
+        while r < m {
+            let acc: f64 = 0.0
+            let kk: u64 = 0
+            while kk < k {
+                acc += bf16_to_f32(w[r * k + kk]).to_f64() * x[b * k + kk].to_f64()
+                kk += 1
+            }
+            reference[b * m + r] = acc
+            r += 1
+        }
+        b += 1
+    }
+    snr_db(y.view_of(), reference.view_of())
+}
+
+priv fn verify_shared_gate_up(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let sh = INTER_LOCAL
+    let k = HIDDEN
+    let rng = Rng.new(0x53475550 ^ batch)
+    let w_gate: Vec<u16> = Vec.filled<u16>(sh * k, 0)
+    let i: u64 = 0
+    while i < sh * k {
+        w_gate[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let w_up: Vec<u16> = Vec.filled<u16>(sh * k, 0)
+    let i: u64 = 0
+    while i < sh * k {
+        w_up[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let w_gsc: Vec<u16> = Vec.filled<u16>(k, 0)
+    let i: u64 = 0
+    while i < k {
+        w_gsc[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let x: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+
+    let d_gate = engine.hip.DevBuf.from_slice(w_gate.view_of(), s)
+    defer engine.hip.DevBuf.close(d_gate)
+    let d_up = engine.hip.DevBuf.from_slice(w_up.view_of(), s)
+    defer engine.hip.DevBuf.close(d_up)
+    let d_gsc = engine.hip.DevBuf.from_slice(w_gsc.view_of(), s)
+    defer engine.hip.DevBuf.close(d_gsc)
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_act = engine.hip.DevBuf.new<f32>(batch * sh)
+    defer engine.hip.DevBuf.close(d_act)
+    let d_gsc_out = engine.hip.DevBuf.new<f32>(batch)
+    defer engine.hip.DevBuf.close(d_gsc_out)
+    engine.hip.abi.KernelsAbi.fk_shared_gate_up_swiglu(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_gate.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_up.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_gsc.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_x.ptr())),
+        Option.Some(d_act.ptr()),
+        Option.Some(d_gsc_out.ptr()),
+        sh.to_i32(),
+        k.to_i32(),
+        batch.to_i32()
+    )
+    engine.hip.sync(s)
+    let act: Vec<f32> = Vec.filled<f32>(batch * sh, 0.0)
+    let gsc: Vec<f32> = Vec.filled<f32>(batch, 0.0)
+    engine.hip.DevBuf.download(d_act, mut act.view_of_mut(), s)
+    engine.hip.DevBuf.download(d_gsc_out, mut gsc.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let gpu = act.clone()
+    let reference: Vec<f64> = Vec.filled<f64>(batch * sh, 0.0)
+    let b: u64 = 0
+    while b < batch {
+        let g: f64 = 0.0
+        let kk: u64 = 0
+        while kk < k {
+            g += bf16_to_f32(w_gsc[kk]).to_f64() * x[b * k + kk].to_f64()
+            kk += 1
+        }
+        gpu.push(gsc[b])
+        reference.push(sigmoid(g))
+        let r: u64 = 0
+        while r < sh {
+            let gate: f64 = 0.0
+            let up: f64 = 0.0
+            let kk: u64 = 0
+            while kk < k {
+                let xv = x[b * k + kk].to_f64()
+                gate += bf16_to_f32(w_gate[r * k + kk]).to_f64() * xv
+                up += bf16_to_f32(w_up[r * k + kk]).to_f64() * xv
+                kk += 1
+            }
+            reference[b * sh + r] = silu(gate) * up
+            r += 1
+        }
+        b += 1
+    }
+    snr_db(gpu.view_of(), reference.view_of())
+}
+
+priv fn verify_shared_down_add(s: engine.hip.Stream, batch: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let m = HIDDEN
+    let k = INTER_LOCAL
+    let rng = Rng.new(0x53444E41 ^ batch)
+    let w: Vec<u16> = Vec.filled<u16>(m * k, 0)
+    let i: u64 = 0
+    while i < m * k {
+        w[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let act: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        act[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let gsc: Vec<f32> = Vec.filled<f32>(batch, 0.0)
+    let i: u64 = 0
+    while i < batch {
+        gsc[i] = Rng.unit(mut rng) - 0.5
+        i += 1
+    }
+    let own: Vec<f32> = Vec.filled<f32>(batch * m, 0.0)
+    let i: u64 = 0
+    while i < batch * m {
+        own[i] = Rng.unit(mut rng) - 0.5
+        i += 1
+    }
+
+    let d_w = engine.hip.DevBuf.from_slice(w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_act = engine.hip.DevBuf.from_slice(act.view_of(), s)
+    defer engine.hip.DevBuf.close(d_act)
+    let d_gsc = engine.hip.DevBuf.from_slice(gsc.view_of(), s)
+    defer engine.hip.DevBuf.close(d_gsc)
+    let d_own = engine.hip.DevBuf.from_slice(own.view_of(), s)
+    defer engine.hip.DevBuf.close(d_own)
+    engine.hip.abi.KernelsAbi.fk_shared_down_add(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_act.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_gsc.ptr())),
+        Option.Some(d_own.ptr()),
+        m.to_i32(),
+        k.to_i32(),
+        batch.to_i32()
+    )
+    engine.hip.sync(s)
+    let out: Vec<f32> = Vec.filled<f32>(batch * m, 0.0)
+    engine.hip.DevBuf.download(d_own, mut out.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let reference: Vec<f64> = Vec.filled<f64>(batch * m, 0.0)
+    let b: u64 = 0
+    while b < batch {
+        let r: u64 = 0
+        while r < m {
+            let acc: f64 = 0.0
+            let kk: u64 = 0
+            while kk < k {
+                acc += bf16_to_f32(w[r * k + kk]).to_f64() * act[b * k + kk].to_f64()
+                kk += 1
+            }
+            reference[b * m + r] = own[b * m + r].to_f64() + gsc[b].to_f64() * acc
+            r += 1
+        }
+        b += 1
+    }
+    snr_db(out.view_of(), reference.view_of())
+}
+
+priv fn verify_plain8(s: engine.hip.Stream, n: u64, fault: Fault) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let rows: u64 = 64
+    let cols: u64 = 128
+    let ntr = rows / 16
+    let nb = cols / 32
+    let rng = Rng.new(0x5041494E38)
+    let u8_tiled = fill_u8(rows * cols, 0x5041494E)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(rows, 0)
+    let srow_f32: Vec<f32> = Vec.filled<f32>(rows, 0.0)
+    let r: u64 = 0
+    while r < rows {
+        let bits = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        srow_bits[r] = bits
+        srow_f32[r] = engine.fitq.f16_bits_to_f32(bits)
+        r += 1
+    }
+    let (xq, xd, _xtot) = make_activations(cols, n, 0xA11CE)
+
+    let uploaded_u8 = Fault.weights(fault, u8_tiled.view_of())
+    let uploaded_srow = Fault.srow(fault, srow_bits.view_of())
+    let d_u8 = engine.hip.DevBuf.from_slice(uploaded_u8.view_of(), s)
+    defer engine.hip.DevBuf.close(d_u8)
+    let d_srow = engine.hip.DevBuf.from_slice(uploaded_srow.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_y = engine.hip.DevBuf.new<f32>(n * rows)
+    defer engine.hip.DevBuf.close(d_y)
+    engine.hip.abi.KernelsAbi.fk_plain8_tiled(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_u8.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_srow.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+        XS.to_i32(),
+        0,
+        Option.Some(d_y.ptr()),
+        rows.to_i64(),
+        cols.to_i32(),
+        n.to_i32(),
+        rows.to_i32()
+    )
+    engine.hip.sync(s)
+    let y: Vec<f32> = Vec.filled<f32>(n * rows, 0.0)
+    engine.hip.DevBuf.download(d_y, mut y.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let w: Vec<i8> = Vec.filled<i8>(rows * cols, 0)
+    let tile: u64 = 0
+    while tile < ntr {
+        let blk: u64 = 0
+        while blk < nb {
+            let base = (tile * nb + blk) * 512
+            let lane: u64 = 0
+            while lane < 32 {
+                let lo = lane & 15
+                let hi = lane >> 4
+                let row = tile * 16 + lo
+                let i: u64 = 0
+                while i < 8 {
+                    // Packed bytes are two's-complement int8 weights; WMMA A_sign=true.
+                    w[row * cols + blk * 32 + hi * 8 + i] = u8_tiled[base + lane * 16 + i].to_i8()
+                    w[row * cols + blk * 32 + 16 + hi * 8 + i] = u8_tiled[base + lane * 16 + 8 + i].to_i8()
+                    i += 1
+                }
+                lane += 1
+            }
+            blk += 1
+        }
+        tile += 1
+    }
+    let ref_y: Vec<f64> = Vec.filled<f64>(n * rows, 0.0)
+    let b: u64 = 0
+    while b < n {
+        let r: u64 = 0
+        while r < rows {
+            let acc: f64 = 0.0
+            let blk: u64 = 0
+            while blk < nb {
+                let cell = blk * XS + b
+                let dx = xd[cell].to_f64()
+                let sum: f64 = 0.0
+                let k: u64 = 0
+                while k < 32 {
+                    sum += w[r * cols + blk * 32 + k].to_f64() * xq[cell * 32 + k].to_f64()
+                    k += 1
+                }
+                acc += dx * sum
+                blk += 1
+            }
+            ref_y[b * rows + r] = acc * srow_f32[r].to_f64()
+            r += 1
+        }
+        b += 1
+    }
+    snr_db(y.view_of(), ref_y.view_of())
+}
+
+/// One MoE verify group: an expert id and the pair indices routed to it.
+priv struct MoeGroup {
+    expert: u64
+    pairs: Vec<u64>
+}
+
+priv fn moe_group(expert: u64, pairs: [u64]) -> MoeGroup {
+    MoeGroup { expert, pairs: std.slice.to_vec(pairs) }
+}
+
+/// `&[(0, &TWO), (1, &TWO_B)]` — two groups of two pairs each.
+priv fn groups_two_by_two() -> Vec<MoeGroup> {
+    let gs: Vec<MoeGroup> = Vec.new()
+    gs.push(moe_group(0, TWO))
+    gs.push(moe_group(1, TWO_B))
+    gs
+}
+
+/// `&[(0, &ONE), (1, &ONE_B)]` — two groups of one pair each.
+priv fn groups_single() -> Vec<MoeGroup> {
+    let gs: Vec<MoeGroup> = Vec.new()
+    gs.push(moe_group(0, ONE))
+    gs.push(moe_group(1, ONE_B))
+    gs
+}
+
+/// `&[(0, &ALL16)]` — one group of sixteen pairs.
+priv fn groups_all16() -> Vec<MoeGroup> {
+    let gs: Vec<MoeGroup> = Vec.new()
+    gs.push(moe_group(0, ALL16))
+    gs
+}
+
+/// One MoE verify case: the per-expert codec mix, the routed batch, and the fault to inject.
+priv struct MoeCase {
+    grouped: bool
+    is_t6: Vec<bool>
+    /// `(expert, pairs)`; pair index equals token index, so both the grouped `grp_toks` path and
+    /// the k256 `p`-as-token path are exercised.
+    groups: Vec<MoeGroup>
+    /// May exceed `groups.len()` to exercise the empty-group early return.
+    max_groups: u64
+    /// Corrupts one uploaded input while the oracle keeps the clean bytes.
+    fault: Fault
+}
+
+/// The grouped GEMM path over `groups`, in `max_groups` slots (`max_groups` may exceed
+/// `groups.len()` to exercise the empty-group early return).
+priv fn MoeCase.grouped(is_t6: [bool], move groups: Vec<MoeGroup>, max_groups: u64) -> MoeCase {
+    MoeCase {
+        grouped: true
+        is_t6: std.slice.to_vec(is_t6)
+        groups
+        max_groups
+        fault: Fault.Clean
+    }
+}
+
+/// The pairs path: pair index is the token index.
+priv fn MoeCase.pairs(is_t6: [bool], move groups: Vec<MoeGroup>) -> MoeCase {
+    MoeCase {
+        grouped: false
+        is_t6: std.slice.to_vec(is_t6)
+        groups
+        max_groups: 0
+        fault: Fault.Clean
+    }
+}
+
+priv fn MoeCase.with_fault(move c: MoeCase, fault: Fault) -> MoeCase {
+    c.fault = fault
+    c
+}
+
+/// Run one MoE case (grouped or pairs) and compare against the CPU oracle.
+priv fn verify_moe_case(s: engine.hip.Stream, rows: u64, cols: u64, move case: MoeCase)
+    -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+    fails { KbenchError }
+{
+    let MoeCase { grouped, is_t6, groups, max_groups, fault } = case
+    let n_experts = is_t6.len()
+    let n_pairs: u64 = 0
+    for g in groups {
+        n_pairs += g.pairs.len()
+    }
+    let nb = cols / 32
+    let rng = Rng.new(0x4D4FE0 ^ rows ^ (cols << 20) ^ (n_pairs << 44))
+
+    let streams: Vec<u32> = Vec.new<u32>()
+    let word_off: Vec<i64> = Vec.filled<i64>(n_experts, 0)
+    let decoded: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let srow_bits: Vec<u16> = Vec.filled<u16>(n_experts * rows, 0)
+    let srow_f32: Vec<f32> = Vec.filled<f32>(n_experts * rows, 0.0)
+    let units: Vec<f32> = Vec.filled<f32>(n_experts, 0.0)
+    let e: u64 = 0
+    while e < n_experts {
+        let ct = match engine.fitq.code_type_from_str(if is_t6[e] { "t6" } else { "t4" }) {
+            .Some(c) => c
+            .None => fail KbenchError.Message { text: "unknown codec for expert ${e}" }
+        }
+        let w_words: u64 = if is_t6[e] { 48 } else { 32 }
+        let words_per_expert = (rows / 16) * (cols / 16) * w_words
+        word_off[e] = streams.len().to_i64()
+        let wi: u64 = 0
+        while wi < words_per_expert {
+            streams.push(Rng.next(mut rng).to_u32())
+            wi += 1
+        }
+        let raw: Vec<u8> = Vec.with_capacity<u8>((streams.len() - word_off[e].to_u64()) * 4)
+        let wi: u64 = word_off[e].to_u64()
+        while wi < streams.len() {
+            let w = streams[wi]
+            let j: u64 = 0
+            while j < 4 {
+                raw.push(((w >> (8 * j).to_u32()) & 0xFF).to_u8())
+                j += 1
+            }
+            wi += 1
+        }
+        decoded.push(engine.fitq.decode_packed_matrix_q(raw.view_of(), rows, cols, ct))
+        let r: u64 = 0
+        while r < rows {
+            let bits = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+            srow_bits[e * rows + r] = bits
+            srow_f32[e * rows + r] = engine.fitq.f16_bits_to_f32(bits)
+            r += 1
+        }
+        units[e] = 0.01 + 0.05 * Rng.unit(mut rng)
+        e += 1
+    }
+
+    let exp_of_pair: Vec<u64> = Vec.filled<u64>(n_pairs, 0)
+    for g in groups {
+        for p in g.pairs {
+            exp_of_pair[p] = g.expert
+        }
+    }
+
+    let (xq, xd, xtot) = make_activations(cols, n_pairs, 0xBEEF)
+
+    let uploaded_streams = Fault.trellis(fault, streams.view_of())
+    let uploaded_srow = Fault.srow(fault, srow_bits.view_of())
+    let d_streams = engine.hip.DevBuf.from_slice(uploaded_streams.view_of(), s)
+    defer engine.hip.DevBuf.close(d_streams)
+    let d_word_off = engine.hip.DevBuf.from_slice(word_off.view_of(), s)
+    defer engine.hip.DevBuf.close(d_word_off)
+    let is_t6_u8: Vec<u8> = Vec.filled<u8>(n_experts, 0)
+    let e: u64 = 0
+    while e < n_experts {
+        is_t6_u8[e] = if is_t6[e] { 1 } else { 0 }
+        e += 1
+    }
+    let d_is_t6 = engine.hip.DevBuf.from_slice(is_t6_u8.view_of(), s)
+    defer engine.hip.DevBuf.close(d_is_t6)
+    let d_srow = engine.hip.DevBuf.from_slice(uploaded_srow.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let d_units = engine.hip.DevBuf.from_slice(units.view_of(), s)
+    defer engine.hip.DevBuf.close(d_units)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_xtot = engine.hip.DevBuf.from_slice(xtot.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xtot)
+    let d_y = engine.hip.DevBuf.new<f32>(n_pairs * rows)
+    defer engine.hip.DevBuf.close(d_y)
+
+    if grouped {
+        let n_groups = groups.len()
+        let grp_exp: Vec<i32> = Vec.filled<i32>(n_groups, 0)
+        let grp_cnt: Vec<i32> = Vec.filled<i32>(n_groups, 0)
+        let grp_pairs: Vec<i32> = Vec.filled<i32>(n_groups * 16, 0)
+        let grp_toks: Vec<i32> = Vec.filled<i32>(n_groups * 16, 0)
+        let g: u64 = 0
+        while g < n_groups {
+            let grp = groups[g]
+            grp_exp[g] = grp.expert.to_i32()
+            grp_cnt[g] = grp.pairs.len().to_i32()
+            let i: u64 = 0
+            while i < grp.pairs.len() {
+                grp_pairs[g * 16 + i] = grp.pairs[i].to_i32()
+                grp_toks[g * 16 + i] = grp.pairs[i].to_i32()
+                i += 1
+            }
+            g += 1
+        }
+        let n_groups_arr = std.slice.to_vec([n_groups.to_i32()])
+        let d_n_groups = engine.hip.DevBuf.from_slice(n_groups_arr.view_of(), s)
+        defer engine.hip.DevBuf.close(d_n_groups)
+        let uploaded_grp_exp = Fault.group_experts(fault, grp_exp.view_of())
+        let d_grp_exp = engine.hip.DevBuf.from_slice(uploaded_grp_exp.view_of(), s)
+        defer engine.hip.DevBuf.close(d_grp_exp)
+        let d_grp_cnt = engine.hip.DevBuf.from_slice(grp_cnt.view_of(), s)
+        defer engine.hip.DevBuf.close(d_grp_cnt)
+        let d_grp_pairs = engine.hip.DevBuf.from_slice(grp_pairs.view_of(), s)
+        defer engine.hip.DevBuf.close(d_grp_pairs)
+        let d_grp_toks = engine.hip.DevBuf.from_slice(grp_toks.view_of(), s)
+        defer engine.hip.DevBuf.close(d_grp_toks)
+        engine.hip.abi.KernelsAbi.fk_moe_grouped(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_streams.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_word_off.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_is_t6.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_srow.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_units.ptr())),
+            rows.to_i32(),
+            cols.to_i32(),
+            std.num.max(max_groups, n_groups).to_i32(),
+            Option.Some(std.ffi.Ptr.as_const(d_n_groups.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_grp_exp.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_grp_cnt.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_grp_pairs.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_grp_toks.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xtot.ptr())),
+            XS.to_i32(),
+            Option.Some(d_y.ptr())
+        )
+    } else {
+        let tok_idx: Vec<i32> = Vec.filled<i32>(n_pairs, 0)
+        let i: u64 = 0
+        while i < n_pairs {
+            tok_idx[i] = i.to_i32()
+            i += 1
+        }
+        let exp_ids: Vec<i32> = Vec.filled<i32>(n_pairs, 0)
+        let i: u64 = 0
+        while i < n_pairs {
+            exp_ids[i] = exp_of_pair[i].to_i32()
+            i += 1
+        }
+        let uploaded_exp_ids = Fault.expert_ids(fault, exp_ids.view_of(), n_experts)
+        let d_tok_idx = engine.hip.DevBuf.from_slice(tok_idx.view_of(), s)
+        defer engine.hip.DevBuf.close(d_tok_idx)
+        let d_exp_ids = engine.hip.DevBuf.from_slice(uploaded_exp_ids.view_of(), s)
+        defer engine.hip.DevBuf.close(d_exp_ids)
+        engine.hip.abi.KernelsAbi.fk_moe_pairs(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_streams.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_word_off.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_is_t6.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_srow.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_units.ptr())),
+            rows.to_i32(),
+            cols.to_i32(),
+            n_pairs.to_i32(),
+            Option.Some(std.ffi.Ptr.as_const(d_tok_idx.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_exp_ids.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xtot.ptr())),
+            XS.to_i32(),
+            Option.Some(d_y.ptr())
+        )
+    }
+    engine.hip.sync(s)
+    let y: Vec<f32> = Vec.filled<f32>(n_pairs * rows, 0.0)
+    engine.hip.DevBuf.download(d_y, mut y.view_of_mut(), s)
+    engine.hip.sync(s)
+
+    let ref_y: Vec<f64> = Vec.filled<f64>(n_pairs * rows, 0.0)
+    let p: u64 = 0
+    while p < n_pairs {
+        let e = exp_of_pair[p]
+        let b = p
+        let centre: f64 = if is_t6[e] { 28800.0 / 256.0 } else { 7296.0 / 256.0 }
+        let r: u64 = 0
+        while r < rows {
+            let acc: f64 = 0.0
+            let blk: u64 = 0
+            while blk < nb {
+                let cell = blk * XS + b
+                let dx = xd[cell].to_f64()
+                let sum: f64 = 0.0
+                let k: u64 = 0
+                while k < 32 {
+                    sum += decoded[e][r * cols + blk * 32 + k].to_f64() * xq[cell * 32 + k].to_f64()
+                    k += 1
+                }
+                acc += dx * sum
+                blk += 1
+            }
+            let corr = centre * xtot[b].to_f64()
+            ref_y[p * rows + r] = (acc - corr) * units[e].to_f64() * srow_f32[e * rows + r].to_f64()
+            r += 1
+        }
+        p += 1
+    }
+    snr_db(y.view_of(), ref_y.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Graph-timed benchmarks
+// ---------------------------------------------------------------------------
+
+/// Kick the graph warm, then take the median per-call microseconds over `trials` samples of
+/// `iters` replays each.
+priv fn time_graph(graph: engine.hip.CapturedGraph, s: engine.hip.Stream, layers: u64, iters: u64, trials: u64)
+    -> f64
+    needs { engine.hip.HipRt, std.Unsafe }
+{
+    let w: u64 = 0
+    while w < 3 {
+        engine.hip.CapturedGraph.launch(graph, s)
+        w += 1
+    }
+    engine.hip.sync(s)
+    let e0 = engine.hip.event_create()
+    let e1 = engine.hip.event_create()
+    let samples: Vec<f64> = Vec.with_capacity<f64>(trials)
+    let t: u64 = 0
+    while t < trials {
+        engine.hip.event_record(e0, s)
+        let i: u64 = 0
+        while i < iters {
+            engine.hip.CapturedGraph.launch(graph, s)
+            i += 1
+        }
+        engine.hip.event_record(e1, s)
+        engine.hip.sync(s)
+        let ms = engine.hip.event_elapsed_ms(e0, e1).to_f64()
+        samples.push(ms * 1000.0 / (iters * layers).to_f64())
+        t += 1
+    }
+    engine.hip.event_destroy(e0)
+    engine.hip.event_destroy(e1)
+    std.slice.sort_f64(mut samples.view_of_mut())
+    samples[samples.len() / 2]
+}
+
+/// Layers in a ring of `per_layer_bytes` that exceeds 3x the 64 MiB Infinity Cache.
+priv fn ring_layers(per_layer_bytes: u64) -> u64 {
+    std.num.max(div_ceil(RING_BYTES, std.num.max(per_layer_bytes, 1)), 2)
+}
+
+/// The `layers` recorded `fk_plain8_tiled` launches of `bench_plain8`, one weight slice per layer.
+priv fn launch_plain8_layers(
+    s: engine.hip.Stream,
+    pool: std.ffi.MutPtr<u8>,
+    s_row: std.ffi.Ptr<u16>,
+    xq: std.ffi.Ptr<i8>,
+    xd: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    layers: u64,
+    mat_bytes: u64,
+    cols: u64,
+    n: u64,
+    rows: u64
+) -> ()
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let l: u64 = 0
+    while l < layers {
+        let base = pool.add(l * mat_bytes)
+        engine.hip.abi.KernelsAbi.fk_plain8_tiled(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(base)),
+            Option.Some(s_row),
+            Option.Some(xq),
+            Option.Some(xd),
+            XS.to_i32(),
+            0,
+            Option.Some(y),
+            rows.to_i64(),
+            cols.to_i32(),
+            n.to_i32(),
+            rows.to_i32()
+        )
+        l += 1
+    }
+}
+
+priv fn bench_plain8(s: engine.hip.Stream, iters: u64, trials: u64) -> (f64, f64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let rows = PLAIN8_ROWS
+    let cols = PLAIN8_COLS
+    let mat_bytes = rows * cols
+    let layers = ring_layers(mat_bytes)
+    let pool = fill_u8(layers * mat_bytes, 0x0091A780)
+    let d_pool = engine.hip.DevBuf.from_slice(pool.view_of(), s)
+    defer engine.hip.DevBuf.close(d_pool)
+    let rng = Rng.new(0x00051075)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(rows, 0)
+    let r: u64 = 0
+    while r < rows {
+        srow_bits[r] = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        r += 1
+    }
+    let d_srow = engine.hip.DevBuf.from_slice(srow_bits.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let (xq, xd, _xtot) = make_activations(cols, 16, 0xAC7)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_y = engine.hip.DevBuf.new<f32>(16 * rows)
+    defer engine.hip.DevBuf.close(d_y)
+
+    let pool_ptr = d_pool.ptr()
+    let srow_ptr = std.ffi.Ptr.as_const(d_srow.ptr())
+    let xq_ptr = std.ffi.Ptr.as_const(d_xq.ptr())
+    let xd_ptr = std.ffi.Ptr.as_const(d_xd.ptr())
+    let y_ptr = d_y.ptr()
+    let out: Vec<f64> = Vec.filled<f64>(2, 0.0)
+    let slot: u64 = 0
+    while slot < 2 {
+        let n: u64 = if slot == 0 { 16 } else { 1 }
+        let graph = engine.hip.CapturedGraph.capture(s) { st =>
+            launch_plain8_layers(st, pool_ptr, srow_ptr, xq_ptr, xd_ptr, y_ptr, layers, mat_bytes, cols, n, rows)
+        }
+        out[slot] = time_graph(graph, s, layers, iters, trials)
+        engine.hip.CapturedGraph.close(graph)
+        slot += 1
+    }
+    (out[0], out[1])
+}
+
+/// Every device buffer and schedule of one MoE benchmark shape (Rust's `MoeSetup`).
+priv struct MoeSetup {
+    rows: u64
+    cols: u64
+    layers: u64
+    layer_words: u64
+    streams: engine.hip.DevBuf<u32>
+    word_off: engine.hip.DevBuf<i64>
+    is_t6: engine.hip.DevBuf<u8>
+    srow: engine.hip.DevBuf<u16>
+    units: engine.hip.DevBuf<f32>
+    n_groups_d: engine.hip.DevBuf<i32>
+    grp_exp: engine.hip.DevBuf<i32>
+    grp_cnt: engine.hip.DevBuf<i32>
+    grp_pairs: engine.hip.DevBuf<i32>
+    grp_toks: engine.hip.DevBuf<i32>
+    n_pairs: u64
+    max_groups: u64
+    tok_idx: engine.hip.DevBuf<i32>
+    exp_ids: engine.hip.DevBuf<i32>
+    xq: engine.hip.DevBuf<i8>
+    xd: engine.hip.DevBuf<f32>
+    xtot: engine.hip.DevBuf<f32>
+    y: engine.hip.DevBuf<f32>
+}
+
+/// Free every device buffer of `MoeSetup` (Rust's `Drop for MoeSetup`).
+priv fn MoeSetup.close(move set: MoeSetup) needs { engine.hip.HipRt } {
+    let MoeSetup {
+        rows
+        cols
+        layers
+        layer_words
+        streams
+        word_off
+        is_t6
+        srow
+        units
+        n_groups_d
+        grp_exp
+        grp_cnt
+        grp_pairs
+        grp_toks
+        n_pairs
+        max_groups
+        tok_idx
+        exp_ids
+        xq
+        xd
+        xtot
+        y
+    } = set
+    let _ = rows
+    let _ = cols
+    let _ = layers
+    let _ = layer_words
+    let _ = n_pairs
+    let _ = max_groups
+    engine.hip.DevBuf.close(move streams)
+    engine.hip.DevBuf.close(move word_off)
+    engine.hip.DevBuf.close(move is_t6)
+    engine.hip.DevBuf.close(move srow)
+    engine.hip.DevBuf.close(move units)
+    engine.hip.DevBuf.close(move n_groups_d)
+    engine.hip.DevBuf.close(move grp_exp)
+    engine.hip.DevBuf.close(move grp_cnt)
+    engine.hip.DevBuf.close(move grp_pairs)
+    engine.hip.DevBuf.close(move grp_toks)
+    engine.hip.DevBuf.close(move tok_idx)
+    engine.hip.DevBuf.close(move exp_ids)
+    engine.hip.DevBuf.close(move xq)
+    engine.hip.DevBuf.close(move xd)
+    engine.hip.DevBuf.close(move xtot)
+    engine.hip.DevBuf.close(move y)
+}
+
+/// One sampled routing of `batch` tokens x `top_k=8` onto the 256 local experts.
+priv struct Routing {
+    tok_idx: Vec<i32>
+    exp_ids: Vec<i32>
+    grp_exp: Vec<i32>
+    grp_cnt: Vec<i32>
+    grp_pairs: Vec<i32>
+    grp_toks: Vec<i32>
+    n_groups: u64
+    max_groups: u64
+}
+
+/// Deterministic routing: a distinct top-k subset per token, then the grouped table sorted by
+/// expert id (Rust's `make_routing`).
+priv fn make_routing(batch: u64, seed: u64) -> Routing {
+    let n_pairs = batch * TOP_K
+    let rng = Rng.new(seed)
+    let tok_idx: Vec<i32> = Vec.with_capacity<i32>(n_pairs)
+    let exp_ids: Vec<i32> = Vec.with_capacity<i32>(n_pairs)
+    let b: u64 = 0
+    while b < batch {
+        let pool: Vec<u64> = Vec.with_capacity<u64>(N_EXPERTS)
+        let e: u64 = 0
+        while e < N_EXPERTS {
+            pool.push(e)
+            e += 1
+        }
+        let j: u64 = 0
+        while j < TOP_K {
+            let k = j + Rng.range(mut rng, N_EXPERTS - j)
+            pool.swap(j, k)
+            tok_idx.push(b.to_i32())
+            exp_ids.push(pool[j].to_i32())
+            j += 1
+        }
+        b += 1
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n_pairs)
+    let p: u64 = 0
+    while p < n_pairs {
+        order.push(p)
+        p += 1
+    }
+    // Rust's `order.sort_by_key(|&p| exp_ids[p])` is a stable sort by expert id; insertion sort
+    // moves only strictly greater keys, so equal expert ids keep their pair order.
+    let pos: u64 = 1
+    while pos < order.len() {
+        let key = order[pos]
+        let key_e = exp_ids[key]
+        let at = pos
+        while at > 0 && exp_ids[order[at - 1]] > key_e {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = key
+        pos += 1
+    }
+    let grp_exp: Vec<i32> = Vec.new<i32>()
+    let grp_cnt: Vec<i32> = Vec.new<i32>()
+    let grp_pairs: Vec<i32> = Vec.new<i32>()
+    let grp_toks: Vec<i32> = Vec.new<i32>()
+    let i: u64 = 0
+    while i < order.len() {
+        let e = exp_ids[order[i]]
+        let start = i
+        while i < order.len() && exp_ids[order[i]] == e {
+            i += 1
+        }
+        let cnt = std.num.min(i - start, 16)
+        grp_exp.push(e)
+        grp_cnt.push(cnt.to_i32())
+        let k: u64 = 0
+        while k < 16 {
+            if k < cnt {
+                let p = order[start + k]
+                grp_pairs.push(p.to_i32())
+                grp_toks.push(tok_idx[p])
+            } else {
+                grp_pairs.push(0)
+                grp_toks.push(0)
+            }
+            k += 1
+        }
+    }
+    let n_groups = grp_exp.len()
+    Routing {
+        tok_idx
+        exp_ids
+        grp_exp
+        grp_cnt
+        grp_pairs
+        grp_toks
+        n_groups
+        max_groups: std.num.min(n_pairs, N_EXPERTS + n_pairs / 16)
+    }
+}
+
+/// The per-expert codec mix (`mix` fraction t6), the weight ring and the routed activations of
+/// one MoE benchmark shape (Rust's `moe_setup`).
+priv fn moe_setup(
+    s: engine.hip.Stream,
+    rows: u64,
+    cols: u64,
+    batch: u64,
+    routing_seed: u64,
+    seed: u64,
+    mix: f32
+) -> MoeSetup
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let routing = make_routing(batch, routing_seed)
+    let n_pairs = batch * TOP_K
+
+    let used: Vec<u64> = Vec.with_capacity<u64>(routing.exp_ids.len())
+    for e in routing.exp_ids {
+        used.push(e.to_u64())
+    }
+    used.sort()
+    used.dedup()
+    let word_off: Vec<i64> = Vec.filled<i64>(N_EXPERTS, 0)
+    let is_t6: Vec<u8> = Vec.filled<u8>(N_EXPERTS, 0)
+    let units: Vec<f32> = Vec.filled<f32>(N_EXPERTS, 0.0)
+    let rng = Rng.new(seed)
+    let layer_words: u64 = 0
+    let n_t6 = std.f32.round(mix * used.len().to_f32()).to_u64()
+    let slot: u64 = 0
+    while slot < used.len() {
+        let e = used[slot]
+        let t6 = slot < n_t6
+        is_t6[e] = if t6 { 1 } else { 0 }
+        let w_words: u64 = if t6 { 48 } else { 32 }
+        word_off[e] = layer_words.to_i64()
+        layer_words += (rows / 16) * (cols / 16) * w_words
+        slot += 1
+    }
+    let u: u64 = 0
+    while u < N_EXPERTS {
+        units[u] = 0.01 + 0.05 * Rng.unit(mut rng)
+        u += 1
+    }
+    let layers = ring_layers(layer_words * 4)
+    let pool = fill_u32(layers * layer_words, seed ^ 0xF00D)
+    let streams = engine.hip.DevBuf.from_slice(pool.view_of(), s)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(N_EXPERTS * rows, 0)
+    let i: u64 = 0
+    while i < N_EXPERTS * rows {
+        srow_bits[i] = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        i += 1
+    }
+    let (xq, xd, xtot) = make_activations(cols, n_pairs, seed ^ 0xA110)
+    let n_groups_arr = std.slice.to_vec([routing.n_groups.to_i32()])
+
+    MoeSetup {
+        rows
+        cols
+        layers
+        layer_words
+        streams
+        word_off: engine.hip.DevBuf.from_slice(word_off.view_of(), s)
+        is_t6: engine.hip.DevBuf.from_slice(is_t6.view_of(), s)
+        srow: engine.hip.DevBuf.from_slice(srow_bits.view_of(), s)
+        units: engine.hip.DevBuf.from_slice(units.view_of(), s)
+        n_groups_d: engine.hip.DevBuf.from_slice(n_groups_arr.view_of(), s)
+        grp_exp: engine.hip.DevBuf.from_slice(routing.grp_exp.view_of(), s)
+        grp_cnt: engine.hip.DevBuf.from_slice(routing.grp_cnt.view_of(), s)
+        grp_pairs: engine.hip.DevBuf.from_slice(routing.grp_pairs.view_of(), s)
+        grp_toks: engine.hip.DevBuf.from_slice(routing.grp_toks.view_of(), s)
+        n_pairs
+        max_groups: routing.max_groups
+        tok_idx: engine.hip.DevBuf.from_slice(routing.tok_idx.view_of(), s)
+        exp_ids: engine.hip.DevBuf.from_slice(routing.exp_ids.view_of(), s)
+        xq: engine.hip.DevBuf.from_slice(xq.view_of(), s)
+        xd: engine.hip.DevBuf.from_slice(xd.view_of(), s)
+        xtot: engine.hip.DevBuf.from_slice(xtot.view_of(), s)
+        y: engine.hip.DevBuf.new<f32>(n_pairs * rows)
+    }
+}
+
+/// The `set.layers` recorded `fk_moe_grouped` launches, one weight slice per layer.
+priv fn launch_grouped_layers(set: MoeSetup, s: engine.hip.Stream) -> ()
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let l: u64 = 0
+    while l < set.layers {
+        let base = set.streams.ptr().add(l * set.layer_words)
+        engine.hip.abi.KernelsAbi.fk_moe_grouped(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(base)),
+            Option.Some(std.ffi.Ptr.as_const(set.word_off.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.is_t6.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.srow.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.units.ptr())),
+            set.rows.to_i32(),
+            set.cols.to_i32(),
+            set.max_groups.to_i32(),
+            Option.Some(std.ffi.Ptr.as_const(set.n_groups_d.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.grp_exp.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.grp_cnt.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.grp_pairs.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.grp_toks.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.xq.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.xd.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.xtot.ptr())),
+            XS.to_i32(),
+            Option.Some(set.y.ptr())
+        )
+        l += 1
+    }
+}
+
+/// The `set.layers` recorded `fk_moe_pairs` launches, one weight slice per layer.
+priv fn launch_pairs_layers(set: MoeSetup, s: engine.hip.Stream) -> ()
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let l: u64 = 0
+    while l < set.layers {
+        let base = set.streams.ptr().add(l * set.layer_words)
+        engine.hip.abi.KernelsAbi.fk_moe_pairs(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(base)),
+            Option.Some(std.ffi.Ptr.as_const(set.word_off.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.is_t6.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.srow.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.units.ptr())),
+            set.rows.to_i32(),
+            set.cols.to_i32(),
+            set.n_pairs.to_i32(),
+            Option.Some(std.ffi.Ptr.as_const(set.tok_idx.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.exp_ids.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.xq.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.xd.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(set.xtot.ptr())),
+            XS.to_i32(),
+            Option.Some(set.y.ptr())
+        )
+        l += 1
+    }
+}
+
+priv fn capture_grouped(set: MoeSetup, s: engine.hip.Stream) -> engine.hip.CapturedGraph
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    engine.hip.CapturedGraph.capture(s, { st => launch_grouped_layers(set, st) })
+}
+
+priv fn capture_pairs(set: MoeSetup, s: engine.hip.Stream) -> engine.hip.CapturedGraph
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    engine.hip.CapturedGraph.capture(s, { st => launch_pairs_layers(set, st) })
+}
+
+priv fn bench_hc_norm(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let h = HIDDEN
+    let hc_dim = HC_DIM
+    let nb = hc_dim / 32
+    let rng = Rng.new(0x48434E51 ^ batch)
+    let x: Vec<f32> = Vec.filled<f32>(batch * hc_dim, 0.0)
+    let i: u64 = 0
+    while i < batch * hc_dim {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let hc_norm_w: Vec<u16> = Vec.filled<u16>(hc_dim, 0)
+    let i: u64 = 0
+    while i < hc_dim {
+        hc_norm_w[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let w_inject: Vec<u16> = Vec.filled<u16>(4 * hc_dim, 0)
+    let i: u64 = 0
+    while i < 4 * hc_dim {
+        w_inject[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let signs: Vec<u32> = Vec.filled<u32>(hc_dim / 32, 0)
+    let i: u64 = 0
+    while i < hc_dim / 32 {
+        signs[i] = Rng.next(mut rng).to_u32()
+        i += 1
+    }
+
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_norm_w = engine.hip.DevBuf.from_slice(hc_norm_w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_norm_w)
+    let d_inject = engine.hip.DevBuf.from_slice(w_inject.view_of(), s)
+    defer engine.hip.DevBuf.close(d_inject)
+    let d_signs = engine.hip.DevBuf.from_slice(signs.view_of(), s)
+    defer engine.hip.DevBuf.close(d_signs)
+    let d_normed = engine.hip.DevBuf.new<f32>(batch * hc_dim)
+    defer engine.hip.DevBuf.close(d_normed)
+    let d_inj = engine.hip.DevBuf.new<f32>(batch * 4)
+    defer engine.hip.DevBuf.close(d_inj)
+    let d_xq = engine.hip.DevBuf.new<i8>(nb * batch * 32)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.new<f32>(nb * batch)
+    defer engine.hip.DevBuf.close(d_xd)
+
+    let x_ptr = std.ffi.Ptr.as_const(d_x.ptr())
+    let nw_ptr = std.ffi.Ptr.as_const(d_norm_w.ptr())
+    let inj_w_ptr = std.ffi.Ptr.as_const(d_inject.ptr())
+    let sg_ptr = std.ffi.Ptr.as_const(d_signs.ptr())
+    let normed_ptr = d_normed.ptr()
+    let inj_ptr = d_inj.ptr()
+    let xq_ptr = d_xq.ptr()
+    let xd_ptr = d_xd.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_hc_norm_quant_inject(
+                st,
+                Option.Some(x_ptr),
+                Option.Some(nw_ptr),
+                Option.Some(inj_w_ptr),
+                Option.Some(sg_ptr),
+                Option.Some(normed_ptr),
+                Option.Some(inj_ptr),
+                Option.Some(xq_ptr),
+                Option.Some(xd_ptr),
+                Option.None,
+                batch.to_i32(),
+                h.to_i32(),
+                hc_dim.to_i32(),
+                batch.to_i32(),
+                1e-6
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+priv fn bench_hc_up_combine(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let h = HIDDEN
+    let rank = HC_RANK
+    let hc_dim = HC_DIM
+    let rng = Rng.new(0x48435550 ^ batch)
+    let u8_w = fill_u8(hc_dim * rank, 0x48435550)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(hc_dim, 0)
+    let i: u64 = 0
+    while i < hc_dim {
+        srow_bits[i] = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        i += 1
+    }
+    let signs: Vec<u32> = Vec.filled<u32>(hc_dim / 32, 0)
+    let i: u64 = 0
+    while i < hc_dim / 32 {
+        signs[i] = Rng.next(mut rng).to_u32()
+        i += 1
+    }
+    let (xq, xd) = make_act_xs(rank, batch, batch, 0x5550)
+    let normed: Vec<f32> = Vec.filled<f32>(batch * hc_dim, 0.0)
+    let i: u64 = 0
+    while i < batch * hc_dim {
+        normed[i] = Rng.unit(mut rng) - 0.5
+        i += 1
+    }
+
+    let d_w = engine.hip.DevBuf.from_slice(u8_w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_srow = engine.hip.DevBuf.from_slice(srow_bits.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let d_signs = engine.hip.DevBuf.from_slice(signs.view_of(), s)
+    defer engine.hip.DevBuf.close(d_signs)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_normed = engine.hip.DevBuf.from_slice(normed.view_of(), s)
+    defer engine.hip.DevBuf.close(d_normed)
+    let d_mixed = engine.hip.DevBuf.new<f32>(batch * h)
+    defer engine.hip.DevBuf.close(d_mixed)
+
+    let w_ptr = std.ffi.Ptr.as_const(d_w.ptr())
+    let srow_ptr = std.ffi.Ptr.as_const(d_srow.ptr())
+    let signs_ptr = std.ffi.Ptr.as_const(d_signs.ptr())
+    let xq_ptr = std.ffi.Ptr.as_const(d_xq.ptr())
+    let xd_ptr = std.ffi.Ptr.as_const(d_xd.ptr())
+    let normed_ptr = std.ffi.Ptr.as_const(d_normed.ptr())
+    let mixed_ptr = d_mixed.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_hc_up_combine(
+                st,
+                Option.Some(w_ptr),
+                Option.Some(srow_ptr),
+                Option.Some(signs_ptr),
+                Option.Some(xq_ptr),
+                Option.Some(xd_ptr),
+                batch.to_i32(),
+                Option.Some(normed_ptr),
+                Option.Some(mixed_ptr),
+                h.to_i32(),
+                rank.to_i32(),
+                batch.to_i32()
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+priv fn bench_plain8_sdot4(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let m = HC_RANK
+    let k = HC_DIM
+    let rng = Rng.new(0x53444F54 ^ batch)
+    let u8_w = fill_u8(m * k, 0x53444F54)
+    let srow_bits: Vec<u16> = Vec.filled<u16>(m, 0)
+    let i: u64 = 0
+    while i < m {
+        srow_bits[i] = f32_to_f16(0.001 + 0.01 * Rng.unit(mut rng))
+        i += 1
+    }
+    let (xq, xd) = make_act_xs(k, batch, batch, 0x5D07)
+
+    let d_w = engine.hip.DevBuf.from_slice(u8_w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_srow = engine.hip.DevBuf.from_slice(srow_bits.view_of(), s)
+    defer engine.hip.DevBuf.close(d_srow)
+    let d_xq = engine.hip.DevBuf.from_slice(xq.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.from_slice(xd.view_of(), s)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_y = engine.hip.DevBuf.new<f32>(batch * m)
+    defer engine.hip.DevBuf.close(d_y)
+
+    let w_ptr = std.ffi.Ptr.as_const(d_w.ptr())
+    let srow_ptr = std.ffi.Ptr.as_const(d_srow.ptr())
+    let xq_ptr = std.ffi.Ptr.as_const(d_xq.ptr())
+    let xd_ptr = std.ffi.Ptr.as_const(d_xd.ptr())
+    let y_ptr = d_y.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_plain8_sdot4(
+                st,
+                Option.Some(w_ptr),
+                Option.Some(srow_ptr),
+                Option.Some(xq_ptr),
+                Option.Some(xd_ptr),
+                batch.to_i32(),
+                Option.Some(y_ptr),
+                m.to_i32(),
+                k.to_i32(),
+                batch.to_i32(),
+                m.to_i32()
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+priv fn bench_had_quant_2048(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let k = HIDDEN
+    let nb = k / 32
+    let rng = Rng.new(0x48414451 ^ batch)
+    let x: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let signs: Vec<u32> = Vec.filled<u32>(k / 32, 0)
+    let i: u64 = 0
+    while i < k / 32 {
+        signs[i] = Rng.next(mut rng).to_u32()
+        i += 1
+    }
+
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_signs = engine.hip.DevBuf.from_slice(signs.view_of(), s)
+    defer engine.hip.DevBuf.close(d_signs)
+    let d_xq = engine.hip.DevBuf.new<i8>(nb * batch * 32)
+    defer engine.hip.DevBuf.close(d_xq)
+    let d_xd = engine.hip.DevBuf.new<f32>(nb * batch)
+    defer engine.hip.DevBuf.close(d_xd)
+    let d_xtot = engine.hip.DevBuf.new<f32>(batch)
+    defer engine.hip.DevBuf.close(d_xtot)
+
+    let x_ptr = std.ffi.Ptr.as_const(d_x.ptr())
+    let signs_ptr = std.ffi.Ptr.as_const(d_signs.ptr())
+    let xq_ptr = d_xq.ptr()
+    let xd_ptr = d_xd.ptr()
+    let xtot_ptr = d_xtot.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_had_quant(
+                st,
+                Option.Some(x_ptr),
+                Option.Some(signs_ptr),
+                k.to_i32(),
+                k.to_i32(),
+                batch.to_i32(),
+                Option.Some(xq_ptr),
+                Option.Some(xd_ptr),
+                Option.Some(xtot_ptr),
+                batch.to_i32()
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+priv fn bench_bf16_gemm(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let m = N_EXPERTS
+    let k = HIDDEN
+    let rng = Rng.new(0x42463136 ^ batch)
+    let w: Vec<u16> = Vec.filled<u16>(m * k, 0)
+    let i: u64 = 0
+    while i < m * k {
+        w[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let x: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let d_w = engine.hip.DevBuf.from_slice(w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_y = engine.hip.DevBuf.new<f32>(batch * m)
+    defer engine.hip.DevBuf.close(d_y)
+
+    let w_ptr = std.ffi.Ptr.as_const(d_w.ptr())
+    let x_ptr = std.ffi.Ptr.as_const(d_x.ptr())
+    let y_ptr = d_y.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                st,
+                Option.Some(w_ptr),
+                Option.Some(x_ptr),
+                Option.Some(y_ptr),
+                m.to_i32(),
+                k.to_i32(),
+                batch.to_i32(),
+                m.to_i32()
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+priv fn bench_shared_gate_up(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let sh = INTER_LOCAL
+    let k = HIDDEN
+    let rng = Rng.new(0x53475550 ^ batch)
+    let w_gate: Vec<u16> = Vec.filled<u16>(sh * k, 0)
+    let i: u64 = 0
+    while i < sh * k {
+        w_gate[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let w_up: Vec<u16> = Vec.filled<u16>(sh * k, 0)
+    let i: u64 = 0
+    while i < sh * k {
+        w_up[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let w_gsc: Vec<u16> = Vec.filled<u16>(k, 0)
+    let i: u64 = 0
+    while i < k {
+        w_gsc[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let x: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        x[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let d_gate = engine.hip.DevBuf.from_slice(w_gate.view_of(), s)
+    defer engine.hip.DevBuf.close(d_gate)
+    let d_up = engine.hip.DevBuf.from_slice(w_up.view_of(), s)
+    defer engine.hip.DevBuf.close(d_up)
+    let d_gsc = engine.hip.DevBuf.from_slice(w_gsc.view_of(), s)
+    defer engine.hip.DevBuf.close(d_gsc)
+    let d_x = engine.hip.DevBuf.from_slice(x.view_of(), s)
+    defer engine.hip.DevBuf.close(d_x)
+    let d_act = engine.hip.DevBuf.new<f32>(batch * sh)
+    defer engine.hip.DevBuf.close(d_act)
+    let d_gsc_out = engine.hip.DevBuf.new<f32>(batch)
+    defer engine.hip.DevBuf.close(d_gsc_out)
+
+    let gate_ptr = std.ffi.Ptr.as_const(d_gate.ptr())
+    let up_ptr = std.ffi.Ptr.as_const(d_up.ptr())
+    let gsc_ptr = std.ffi.Ptr.as_const(d_gsc.ptr())
+    let x_ptr = std.ffi.Ptr.as_const(d_x.ptr())
+    let act_ptr = d_act.ptr()
+    let gsc_out_ptr = d_gsc_out.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_shared_gate_up_swiglu(
+                st,
+                Option.Some(gate_ptr),
+                Option.Some(up_ptr),
+                Option.Some(gsc_ptr),
+                Option.Some(x_ptr),
+                Option.Some(act_ptr),
+                Option.Some(gsc_out_ptr),
+                sh.to_i32(),
+                k.to_i32(),
+                batch.to_i32()
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+priv fn bench_shared_down(s: engine.hip.Stream, batch: u64, iters: u64, trials: u64) -> f64
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+{
+    let m = HIDDEN
+    let k = INTER_LOCAL
+    let rng = Rng.new(0x53444E41 ^ batch)
+    let w: Vec<u16> = Vec.filled<u16>(m * k, 0)
+    let i: u64 = 0
+    while i < m * k {
+        w[i] = (std.f32.to_bits((Rng.unit(mut rng) - 0.5) * 0.2) >> 16).to_u16()
+        i += 1
+    }
+    let act: Vec<f32> = Vec.filled<f32>(batch * k, 0.0)
+    let i: u64 = 0
+    while i < batch * k {
+        act[i] = (Rng.unit(mut rng) - 0.5) * 2.0
+        i += 1
+    }
+    let gsc: Vec<f32> = Vec.filled<f32>(batch, 0.0)
+    let i: u64 = 0
+    while i < batch {
+        gsc[i] = Rng.unit(mut rng) - 0.5
+        i += 1
+    }
+    let own: Vec<f32> = Vec.filled<f32>(batch * m, 0.0)
+    let i: u64 = 0
+    while i < batch * m {
+        own[i] = Rng.unit(mut rng) - 0.5
+        i += 1
+    }
+    let d_w = engine.hip.DevBuf.from_slice(w.view_of(), s)
+    defer engine.hip.DevBuf.close(d_w)
+    let d_act = engine.hip.DevBuf.from_slice(act.view_of(), s)
+    defer engine.hip.DevBuf.close(d_act)
+    let d_gsc = engine.hip.DevBuf.from_slice(gsc.view_of(), s)
+    defer engine.hip.DevBuf.close(d_gsc)
+    let d_own = engine.hip.DevBuf.from_slice(own.view_of(), s)
+    defer engine.hip.DevBuf.close(d_own)
+
+    let w_ptr = std.ffi.Ptr.as_const(d_w.ptr())
+    let act_ptr = std.ffi.Ptr.as_const(d_act.ptr())
+    let gsc_ptr = std.ffi.Ptr.as_const(d_gsc.ptr())
+    let own_ptr = d_own.ptr()
+    let graph = engine.hip.CapturedGraph.capture(s) { st =>
+        let l: u64 = 0
+        while l < BENCH_LAYERS {
+            engine.hip.abi.KernelsAbi.fk_shared_down_add(
+                st,
+                Option.Some(w_ptr),
+                Option.Some(act_ptr),
+                Option.Some(gsc_ptr),
+                Option.Some(own_ptr),
+                m.to_i32(),
+                k.to_i32(),
+                batch.to_i32()
+            )
+            l += 1
+        }
+    }
+    let ms = time_graph(graph, s, BENCH_LAYERS, iters, trials)
+    engine.hip.CapturedGraph.close(graph)
+    ms
+}
+
+/// Kernel calls per decode step, for the ledger totals.
+priv fn calls_per_step(name: str) -> f64 {
+    if name == "plain8" {
+        return 83.0
+    }
+    if name == "moe_gu" {
+        return 40.0
+    }
+    if name == "moe_down" {
+        return 40.0
+    }
+    if name == "hc_norm" {
+        return 80.0
+    }
+    if name == "hc_up" {
+        return 80.0
+    }
+    if name == "sdot4" {
+        return 80.0
+    }
+    if name == "hadq" {
+        return 122.0
+    }
+    if name == "bf16_gemm" {
+        return 62.0
+    }
+    if name == "shared_gu" {
+        return 40.0
+    }
+    if name == "shared_dn" {
+        return 40.0
+    }
+    1.0
+}
+
+/// One measured kernel pair: the B=16 and B=1 per-call microseconds.
+priv struct NamedTime {
+    name: str
+    t16: f64
+    t1: f64
+}
+
+priv fn bench_all(
+    s: engine.hip.Stream,
+    only: Option<str>,
+    iters: u64,
+    trials: u64,
+    routing_seed: u64,
+    mix: f32
+) -> ()
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Stdio }
+{
+    let times: Vec<NamedTime> = Vec.new<NamedTime>()
+    let names: [str; 10] = [
+        "plain8",
+        "moe_gu",
+        "moe_down",
+        "hc_norm",
+        "hc_up",
+        "sdot4",
+        "hadq",
+        "bf16_gemm",
+        "shared_gu",
+        "shared_dn"
+    ]
+    for k in names {
+        if kernel_selected(only, k) {
+            let t16: f64 = 0.0
+            let t1: f64 = 0.0
+            if k == "plain8" {
+                let r = bench_plain8(s, iters, trials)
+                t16 = r.0
+                t1 = r.1
+            } else if k == "moe_gu" {
+                let set = moe_setup(s, GU_ROWS, HIDDEN, 16, routing_seed, 0xAA, mix)
+                let graph = capture_grouped(set, s)
+                let ms16 = time_graph(graph, s, set.layers, iters, trials)
+                engine.hip.CapturedGraph.close(graph)
+                MoeSetup.close(set)
+                let set1 = moe_setup(s, GU_ROWS, HIDDEN, 1, routing_seed, 0xCC, mix)
+                let graph1 = capture_pairs(set1, s)
+                let ms1 = time_graph(graph1, s, set1.layers, iters, trials)
+                engine.hip.CapturedGraph.close(graph1)
+                MoeSetup.close(set1)
+                t16 = ms16
+                t1 = ms1
+            } else if k == "moe_down" {
+                let set = moe_setup(s, HIDDEN, INTER_LOCAL, 16, routing_seed, 0xBB, mix)
+                let graph = capture_grouped(set, s)
+                let ms16 = time_graph(graph, s, set.layers, iters, trials)
+                engine.hip.CapturedGraph.close(graph)
+                MoeSetup.close(set)
+                let set1 = moe_setup(s, HIDDEN, INTER_LOCAL, 1, routing_seed, 0xDD, mix)
+                let graph1 = capture_pairs(set1, s)
+                let ms1 = time_graph(graph1, s, set1.layers, iters, trials)
+                engine.hip.CapturedGraph.close(graph1)
+                MoeSetup.close(set1)
+                t16 = ms16
+                t1 = ms1
+            } else if k == "hc_norm" {
+                t16 = bench_hc_norm(s, 16, iters, trials)
+                t1 = bench_hc_norm(s, 1, iters, trials)
+            } else if k == "hc_up" {
+                t16 = bench_hc_up_combine(s, 16, iters, trials)
+                t1 = bench_hc_up_combine(s, 1, iters, trials)
+            } else if k == "sdot4" {
+                // The B=8 verify batch is what the engine actually runs; reported beside the
+                // ledger arms so a geometry tuned for decode stays visible.
+                let b8 = bench_plain8_sdot4(s, 8, iters, trials)
+                let b8_text = std.text.fmt_f64_fixed_ties_even(b8, 2)
+                emit("METRIC sdot4_b8_us=${b8_text}\n")
+                t16 = bench_plain8_sdot4(s, 16, iters, trials)
+                t1 = bench_plain8_sdot4(s, 1, iters, trials)
+            } else if k == "hadq" {
+                t16 = bench_had_quant_2048(s, 16, iters, trials)
+                t1 = bench_had_quant_2048(s, 1, iters, trials)
+            } else if k == "bf16_gemm" {
+                t16 = bench_bf16_gemm(s, 16, iters, trials)
+                t1 = bench_bf16_gemm(s, 1, iters, trials)
+            } else if k == "shared_gu" {
+                t16 = bench_shared_gate_up(s, 16, iters, trials)
+                t1 = bench_shared_gate_up(s, 1, iters, trials)
+            } else if k == "shared_dn" {
+                t16 = bench_shared_down(s, 16, iters, trials)
+                t1 = bench_shared_down(s, 1, iters, trials)
+            }
+            times.push(NamedTime { name: k.clone(), t16, t1 })
+        }
+    }
+
+    let n16: f64 = 0.0
+    let n1: f64 = 0.0
+    let step16: f64 = 0.0
+    let step1: f64 = 0.0
+    for nt in times {
+        let t16_text = std.text.fmt_f64_fixed_ties_even(nt.t16, 2)
+        let t1_text = std.text.fmt_f64_fixed_ties_even(nt.t1, 2)
+        emit("METRIC ${nt.name}_n16_us=${t16_text}\n")
+        emit("METRIC ${nt.name}_n1_us=${t1_text}\n")
+        n16 += nt.t16
+        n1 += nt.t1
+        let calls = calls_per_step(nt.name)
+        step16 += calls * nt.t16
+        step1 += calls * nt.t1
+    }
+    let n16_text = std.text.fmt_f64_fixed_ties_even(n16, 2)
+    let n1_text = std.text.fmt_f64_fixed_ties_even(n1, 2)
+    let step16_text = std.text.fmt_f64_fixed_ties_even(step16, 2)
+    let step1_text = std.text.fmt_f64_fixed_ties_even(step1, 2)
+    emit("METRIC n16_us=${n16_text}\n")
+    emit("METRIC n1_us=${n1_text}\n")
+    emit("METRIC step16_us=${step16_text}\n")
+    emit("METRIC step1_us=${step1_text}\n")
+}

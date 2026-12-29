@@ -1,0 +1,2172 @@
+/// Test support for `engine/regressions_tests.blood`: the CPU-only integration acceptance
+/// suite of 1337-engine's `tests/regressions.rs`.
+///
+/// Rust's suite replaces only the GPU engine with a deterministic A/B/C token source and
+/// drives the real adapters, scheduler and server. Here each fake backend is a `ServeBackend`
+/// layer (the mock `Engine`, `FailingEngine`, `GatedEngine`, `SnapshotEngine`,
+/// `DraftingEngine`, `SharedPinEngine`, `PacedEngine` and `ScriptEngine` of the Rust file,
+/// folded into the layers below), and its shared counters live in a `std.sync.Mutex` state
+/// cell because Blood has no `Arc<Mutex<..>>` or threads.
+///
+/// Two structural differences from the Rust harness, both from `engine/sched.blood`'s
+/// synchronous driver:
+///
+/// 1. A job's events are not streamed: `Driver.run` returns `RunOutcome.results`, so the
+///    helpers below read a job's event list after the run instead of from an `mpsc` channel.
+///    Per-job event order and content are identical.
+/// 2. Sequential submission is expressed by calling `Driver.run` once per job on the same
+///    driver (Rust's `submit` + `done_of`), and concurrent submission by queueing several
+///    jobs before one `run` (Rust's several `submit`s before collecting). Jobs that Rust's
+///    tests send while an earlier one runs are expressed the same way: `Driver` keeps its
+///    slots and snapshots across `run` calls.
+///
+/// Streaming adapters return their frames instead of writing to a socket, so the SSE helpers
+/// join the frames back into the wire text the Rust tests parse.
+namespace engine.regressions
+
+// ---------------------------------------------------------------------------
+// Protocol fixtures
+// ---------------------------------------------------------------------------
+
+pub fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+pub fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+pub fn done() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+/// Log-probability of logit `v` under the mock engine's distribution.
+pub fn stub_logprob(v: f64) -> f32 {
+    (v - std.f64.ln(std.f64.exp(2.0) + std.f64.exp(1.0) + 254.0)).to_f32()
+}
+
+/// One scored token with a `-0.5` log-probability and an impossible runner-up.
+pub fn scored(token: u32) -> engine.sched.Event {
+    let top: Vec<(u32, f32)> = []
+    top.push((token, -0.5))
+    top.push((token + 1, std.f32.NEG_INFINITY))
+    engine.sched.Event.Logprobs([engine.sampler.TokenLogprob { token, logprob: -0.5, top }])
+}
+
+/// The one-tool schema set the parser tests offer: a single function named `f`.
+pub fn one_tool() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.Some(j(r#"[{"name": "f"}]"#)))
+}
+
+pub fn text_parser(
+    thinking: engine.api.internal.Thinking,
+    move tools: engine.api.toolcall.ToolSchemas,
+) -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.for_text_only(thinking, move tools)
+}
+
+pub fn ids(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+pub fn stops(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+pub fn list_str(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON access
+// ---------------------------------------------------------------------------
+
+pub fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+/// Follow a `/`-separated path of object keys and decimal array indexes; `.None` when the
+/// path leaves the document (Rust's `Value::pointer(..)` returning `None`).
+pub fn opt_at(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let parts = path.split("/")
+    let here = v.clone()
+    let missing = false
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part.len() > 0 {
+            if !missing {
+                let b = part.byte(0)
+                let next: Option<std.json.Value> = if b >= '0' && b <= '9' {
+                    let idx = std.num.parse_u64(part) ?? 0
+                    match try std.json.Value.at(here, idx) {
+                        .Ok(item) => .Some(item)
+                        .Err(_) => .None
+                    }
+                } else {
+                    engine.api.internal.json_get(here, part)
+                }
+                if move next is .Some(found) {
+                    here = found
+                } else {
+                    missing = true
+                }
+            }
+        }
+        i += 1
+    }
+    if missing { .None } else { .Some(here) }
+}
+
+/// The value a path addresses, or JSON null.
+pub fn at(v: std.json.Value, path: str) -> std.json.Value {
+    opt_at(v, path) ?? std.json.Value.Null
+}
+
+/// Whether a path addresses a value at all (a present null counts).
+pub fn has_at(v: std.json.Value, path: str) -> bool {
+    opt_at(v, path).is_some()
+}
+
+/// The string a path addresses, or the empty string.
+pub fn text_at(v: std.json.Value, path: str) -> str {
+    std.json.Value.as_str(at(v, path)) ?? ""
+}
+
+/// Compact JSON of the value a path addresses.
+pub fn raw_at(v: std.json.Value, path: str) -> str {
+    std.json.Value.encode(at(v, path))
+}
+
+/// The string a value holds, or the empty string.
+pub fn as_text(v: std.json.Value) -> str {
+    std.json.Value.as_str(v) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// SSE wire helpers
+// ---------------------------------------------------------------------------
+
+/// The bytes a client receives for a response's frames.
+pub fn wire_of(frames: [str]) -> str {
+    let out = ""
+    for frame in frames {
+        out.push(frame)
+    }
+    out
+}
+
+/// Every `data: <json>` payload of a wire, parsed in order (Rust's
+/// `.filter_map(|l| l.strip_prefix("data: ")).filter_map(|l| serde_json::from_str(l).ok())`).
+pub fn data_chunks(wire: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for line in wire.lines() {
+        if line.starts_with("data: ") {
+            let payload = line[6..].clone()
+            match try std.json.Value.parse(payload) {
+                .Ok(value) => out.push(value)
+                .Err(_) => {}
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The mock engine: a deterministic A/B/C token source
+// ---------------------------------------------------------------------------
+
+/// Token the fake engines emit for a scored row; never the byte tokenizer's EOS/BOS (0).
+pub const OUT_TOKEN: u32 = 120
+
+/// Debug formatting of a token list, as Rust's `format!("{tokens:?}")` prints it.
+pub fn fmt_ids(tokens: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < tokens.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, tokens[i].to_u64())
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+// --- MockEngine (`mod engine::Engine` + `FailingEngine` in Rust) ---
+
+pub service MockControl {
+    /// The `FailingEngine` fault: the nth `step` call fails with a device error (0 = never).
+    fn fail_on_step(step: u64);
+    fn reset_state();
+}
+
+pub service MockSpy {
+    fn logit_reads() -> u64;
+    fn recorded_steps() -> Vec<(u64, engine.sched.StepMode)>;
+    fn recorded_batches() -> Vec<u64>;
+    fn recorded_logit_rows() -> Vec<u64>;
+}
+
+priv struct MockState {
+    /// Rust `Engine.calls`.
+    calls: u32
+    last_scored_rows: u64
+    logit_reads: u64
+    steps: u64
+    fail_at: u64
+    recorded_steps: Vec<(u64, engine.sched.StepMode)>
+    recorded_batches: Vec<u64>
+    recorded_logit_rows: Vec<u64>
+}
+
+priv fn fresh_mock_state() -> MockState {
+    MockState {
+        calls: 0
+        last_scored_rows: 0
+        logit_reads: 0
+        steps: 0
+        fail_at: 0
+        recorded_steps: Vec.new()
+        recorded_batches: Vec.new()
+        recorded_logit_rows: Vec.new()
+    }
+}
+
+/// Rust's `engine::Engine`: logit 2 on the token the last step chose, 1 on the next id, 0
+/// elsewhere, and `step` returning `65 + calls` for every scored row. `fail_on_step` folds in
+/// `engine::FailingEngine`, which only overrides `step` to fail its nth call.
+pub layer MockEngine() : engine.sched.ServeBackend, MockControl, MockSpy {
+    let st: std.sync.Mutex<MockState> = std.sync.Mutex.new(fresh_mock_state())
+
+    fn reset(slot: u64) {
+        let _ = slot
+        st.with { mut s => {
+            s.last_scored_rows = 0
+        } }
+    }
+
+    fn accept(slot: u64, n: u64) {
+        let _ = slot
+        let _ = n
+    }
+
+    fn prefill_len(len: u64) {
+        let _ = len
+    }
+
+    fn step(move groups: Vec<engine.sched.StepGroup>) -> Vec<engine.sched.RowOut> fails { engine.sched.SchedError } {
+        let fault = st.with { mut s => {
+            s.steps += 1
+            s.fail_at > 0 && s.steps == s.fail_at
+        } }
+        if fault {
+            fail engine.sched.SchedError.Device("hip launch failed")
+        }
+        st.with { mut s => {
+            s.recorded_batches.push(groups.len())
+            for g in groups {
+                s.recorded_steps.push((g.tokens.len(), g.mode))
+            }
+            let rows: Vec<engine.sched.RowOut> = Vec.new()
+            if groups.len() > 1 {
+                let mode = groups[0].mode
+                for g in groups {
+                    // "batched step mixes modes"
+                    assert g.mode == mode
+                    match mode {
+                        .DecodeOne(_) => {
+                            // "decode rows carry one token"
+                            assert g.tokens.len() == 1
+                            let token = 65 + s.calls
+                            s.calls += 1
+                            rows.push(engine.sched.RowOut { token })
+                        }
+                        .VerifyAll(_) => {
+                            let j: u64 = 0
+                            while j < g.tokens.len() {
+                                let token = if j + 1 < g.tokens.len() {
+                                    g.tokens[j + 1]
+                                } else {
+                                    let t = 65 + s.calls
+                                    s.calls += 1
+                                    t
+                                }
+                                rows.push(engine.sched.RowOut { token })
+                                j += 1
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                s.last_scored_rows = rows.len()
+            } else {
+                let tokens = groups[0].tokens.clone()
+                match groups[0].mode {
+                    .PrefillOnly => {
+                        s.last_scored_rows = 0
+                    }
+                    .PrefillLast(_) => {
+                        let token = 65 + s.calls
+                        s.calls += 1
+                        s.last_scored_rows = 1
+                        rows.push(engine.sched.RowOut { token })
+                    }
+                    .VerifyAll(_) => {
+                        s.last_scored_rows = tokens.len()
+                        let j: u64 = 0
+                        while j < tokens.len() {
+                            let token = 65 + s.calls
+                            s.calls += 1
+                            rows.push(engine.sched.RowOut { token })
+                            j += 1
+                        }
+                    }
+                    .DecodeOne(_) => {
+                        assert tokens.len() == 1
+                        let token = 65 + s.calls
+                        s.calls += 1
+                        s.last_scored_rows = 1
+                        rows.push(engine.sched.RowOut { token })
+                    }
+                }
+            }
+            rows
+        } }
+    }
+
+    /// Draft `n` tokens after each slot's last token: `last + i`, the same ids the mock's
+    /// verify arm emits for rows that continue the block.
+    fn draft(lasts: [engine.sched.DraftReq], n: u64) -> Vec<Vec<u32>> fails { engine.sched.SchedError } {
+        let out: Vec<Vec<u32>> = Vec.with_capacity(lasts.len())
+        for l in lasts {
+            let seq: Vec<u32> = Vec.with_capacity(n)
+            let i: u64 = 1
+            while i <= n {
+                seq.push(l.last.wrapping_add(i.to_u32()))
+                i += 1
+            }
+            out.push(move seq)
+        }
+        out
+    }
+
+    fn logits(row: u64) -> Vec<f32> {
+        st.with { mut s => {
+            // "logit row {row} out of range (last step scored {} rows)"
+            assert row < s.last_scored_rows
+            s.recorded_logit_rows.push(row)
+            s.logit_reads += 1
+            let chosen = 64 + s.calls.to_u64()
+            let logits: Vec<f32> = Vec.filled(256, 0.0f32)
+            logits[chosen] = 2.0
+            logits[chosen + 1] = 1.0
+            logits
+        } }
+    }
+
+    fn sample_row(row: u64, params: engine.sampler.SampleParams, mut rng: engine.sampler.Rng) -> Option<u32> {
+        let _ = row
+        let _ = params
+        let _ = rng
+        Option.None
+    }
+
+    fn snapshot_bytes() -> u64 {
+        0
+    }
+
+    fn snapshot_budget() -> u64 {
+        0
+    }
+
+    fn pinned_tokens() -> u64 {
+        0
+    }
+
+    fn snapshot_free_tokens(id: u64) -> u64 {
+        let _ = id
+        0
+    }
+
+    fn snapshot_shares(id: u64) -> bool {
+        let _ = id
+        false
+    }
+
+    fn snapshot(slot: u64, pos: u64) -> Option<u64> {
+        let _ = slot
+        let _ = pos
+        Option.None
+    }
+
+    fn restore(slot: u64, id: u64) -> bool {
+        let _ = slot
+        let _ = id
+        false
+    }
+
+    fn drop_snapshot(id: u64) {
+        let _ = id
+    }
+
+    fn fail_on_step(step: u64) {
+        st.with { mut s => {
+            s.fail_at = step
+        } }
+    }
+
+    fn reset_state() {
+        st.with { mut s => {
+            s.calls = 0
+            s.last_scored_rows = 0
+            s.logit_reads = 0
+            s.steps = 0
+            s.fail_at = 0
+            s.recorded_steps.clear()
+            s.recorded_batches.clear()
+            s.recorded_logit_rows.clear()
+        } }
+    }
+
+    fn logit_reads() -> u64 {
+        st.with { mut s => s.logit_reads }
+    }
+
+    fn recorded_steps() -> Vec<(u64, engine.sched.StepMode)> {
+        st.with { mut s => s.recorded_steps.clone() }
+    }
+
+    fn recorded_batches() -> Vec<u64> {
+        st.with { mut s => s.recorded_batches.clone() }
+    }
+
+    fn recorded_logit_rows() -> Vec<u64> {
+        st.with { mut s => s.recorded_logit_rows.clone() }
+    }
+
+}
+
+// --- SnapshotEngine, DraftingEngine and SharedPinEngine ---
+
+pub service SnapControl {
+    /// `SnapshotEngine::new(n_slots, bytes, budget)`.
+    fn snapshot_config(slots: u64, bytes: u64, budget: u64);
+    /// `DraftEngine` drafts `OUT_TOKEN` n times.
+    fn draft_out();
+    fn reset_state();
+}
+
+pub service SnapSpy {
+    fn snap_log() -> Vec<str>;
+}
+
+priv struct SnapHold {
+    id: u64
+    tokens: Vec<u32>
+    pinned: u64
+}
+
+priv struct SnapState {
+    /// Committed tokens per slot; `slot_set` is false after `reset` until a step writes again.
+    slots: Vec<Vec<u32>>
+    slot_set: Vec<bool>
+    pool: Vec<SnapHold>
+    next_id: u64
+    bytes: u64
+    budget: u64
+    draft_enabled: bool
+    log: Vec<str>
+    last_scored_rows: u64
+}
+
+priv fn fresh_snap_state() -> SnapState {
+    SnapState {
+        slots: Vec.new()
+        slot_set: Vec.new()
+        pool: Vec.new()
+        next_id: 0
+        bytes: 0
+        budget: 0
+        draft_enabled: false
+        log: Vec.new()
+        last_scored_rows: 0
+    }
+}
+
+priv fn snap_div_ceil(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0
+    }
+    a / b + if a % b == 0 { 0 } else { 1 }
+}
+
+priv fn snap_starts_with(list: [u32], prefix: [u32]) -> bool {
+    if prefix.len() > list.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if list[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// KV tokens a snapshot monopolises: its pages stay resident through any live slot that still
+/// covers them, so only an uncovered snapshot pins pages.
+priv fn snap_pinned_by(s: SnapState, tokens: [u32], pinned: u64) -> u64 {
+    let i: u64 = 0
+    while i < s.slots.len() {
+        if s.slot_set[i] && snap_starts_with(s.slots[i].view_of(), tokens) {
+            return 0
+        }
+        i += 1
+    }
+    pinned
+}
+
+priv fn snap_pool_pinned(s: SnapState) -> u64 {
+    let total: u64 = 0
+    for hold in s.pool {
+        total += snap_pinned_by(s, hold.tokens.view_of(), hold.pinned)
+    }
+    total
+}
+
+priv fn snap_find(s: SnapState, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.pool.len() {
+        if s.pool[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Rust's `SnapshotEngine` (and `DraftingEngine`, whose only difference is that it drafts
+/// `OUT_TOKEN` n times, and whose `reset`/`accept` are empty).
+pub layer SnapshotEngine() : engine.sched.ServeBackend, SnapControl, SnapSpy {
+    let st: std.sync.Mutex<SnapState> = std.sync.Mutex.new(fresh_snap_state())
+
+    fn reset(slot: u64) {
+        let _ = slot
+        st.with { mut s => {
+            s.log.push("reset $slot")
+            let i = slot
+            s.slots[i].clear()
+            s.slot_set[i] = false
+            s.last_scored_rows = 0
+        } }
+    }
+
+    fn step(move groups: Vec<engine.sched.StepGroup>) -> Vec<engine.sched.RowOut> fails { engine.sched.SchedError } {
+        st.with { mut s => {
+            let rows: Vec<engine.sched.RowOut> = Vec.new()
+            for g in groups {
+                let label = match g.mode {
+                    .PrefillOnly | .PrefillLast(_) => "prefill"
+                    .DecodeOne(_) => "decode"
+                    .VerifyAll(_) => "verify"
+                }
+                s.log.push("step ${g.slot} $label ${fmt_ids(g.tokens.view_of())}")
+                // Every mode commits its input tokens into the slot's state; the sampled token
+                // only joins it on the next step, exactly as the real driver's accounting does.
+                let slot = g.slot
+                s.slot_set[slot] = true
+                for t in g.tokens {
+                    s.slots[slot].push(t)
+                }
+                match g.mode {
+                    .PrefillOnly => {}
+                    .PrefillLast(_) => rows.push(engine.sched.RowOut { token: OUT_TOKEN })
+                    .DecodeOne(_) => {
+                        assert g.tokens.len() == 1
+                        rows.push(engine.sched.RowOut { token: OUT_TOKEN })
+                    }
+                    .VerifyAll(_) => {
+                        let j: u64 = 0
+                        while j < g.tokens.len() {
+                            rows.push(engine.sched.RowOut { token: OUT_TOKEN })
+                            j += 1
+                        }
+                    }
+                }
+            }
+            s.last_scored_rows = rows.len()
+            rows
+        } }
+    }
+
+    fn draft(lasts: [engine.sched.DraftReq], n: u64) -> Vec<Vec<u32>> fails { engine.sched.SchedError } {
+        let out: Vec<Vec<u32>> = Vec.with_capacity(lasts.len())
+        let drafted = st.with { mut s => {
+            if s.draft_enabled { n } else { 0 }
+        } }
+        for l in lasts {
+            let _ = l
+            let seq: Vec<u32> = Vec.with_capacity(drafted)
+            let i: u64 = 0
+            while i < drafted {
+                seq.push(OUT_TOKEN)
+                i += 1
+            }
+            out.push(move seq)
+        }
+        out
+    }
+
+    fn accept(slot: u64, n: u64) {
+        let _ = slot
+        let _ = n
+    }
+
+    fn prefill_len(len: u64) {
+        let _ = len
+    }
+
+    fn logits(row: u64) -> Vec<f32> {
+        let _ = row
+        assert false
+        Vec.new()
+    }
+
+    fn sample_row(row: u64, params: engine.sampler.SampleParams, mut rng: engine.sampler.Rng) -> Option<u32> {
+        let _ = row
+        let _ = params
+        let _ = rng
+        Option.None
+    }
+
+    fn snapshot_bytes() -> u64 {
+        st.with { mut s => s.bytes }
+    }
+
+    fn snapshot_budget() -> u64 {
+        st.with { mut s => s.budget }
+    }
+
+    fn pinned_tokens() -> u64 {
+        st.with { mut s => snap_pool_pinned(s) }
+    }
+
+    fn snapshot_free_tokens(id: u64) -> u64 {
+        st.with { mut s => match snap_find(s, id) {
+            .Some(idx) => snap_pinned_by(s, s.pool[idx].tokens.view_of(), s.pool[idx].pinned)
+            .None => 0
+        } }
+    }
+
+    fn snapshot_shares(id: u64) -> bool {
+        let _ = id
+        false
+    }
+
+    fn snapshot(slot: u64, pos: u64) -> Option<u64> {
+        st.with { mut s => {
+            if !s.slot_set[slot] {
+                return Option.None
+            }
+            let tokens = s.slots[slot].clone()
+            // "scheduler and engine disagree on slot {slot}'s committed length"
+            assert tokens.len() == pos
+            let capacity = s.budget / s.bytes
+            // "driver overran the snapshot byte budget"
+            assert s.pool.len() < capacity
+            let id = s.next_id
+            s.next_id += 1
+            let pinned = snap_div_ceil(tokens.len(), 16) * 16
+            s.pool.push(SnapHold { id, tokens, pinned })
+            s.log.push("snapshot $id")
+            Option.Some(id)
+        } }
+    }
+
+    fn restore(slot: u64, id: u64) -> bool {
+        st.with { mut s => {
+            match snap_find(s, id) {
+                .Some(idx) => {
+                    let tokens = s.pool[idx].tokens.clone()
+                    s.log.push("restore $slot $id")
+                    s.slots[slot] = tokens
+                    s.slot_set[slot] = true
+                    true
+                }
+                .None => false
+            }
+        } }
+    }
+
+    fn drop_snapshot(id: u64) {
+        st.with { mut s => {
+            s.log.push("drop $id")
+            match snap_find(s, id) {
+                .Some(idx) => {
+                    match try { std.Vec.remove(mut s.pool, idx)? } {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                // "dropped unknown snapshot {id}"
+                .None => assert false
+            }
+        } }
+    }
+
+    fn snapshot_config(slots: u64, bytes: u64, budget: u64) {
+        st.with { mut s => {
+            s.bytes = bytes
+            s.budget = budget
+            s.slots.clear()
+            s.slot_set.clear()
+            let i: u64 = 0
+            while i < slots {
+                s.slots.push(Vec.new())
+                s.slot_set.push(false)
+                i += 1
+            }
+        } }
+    }
+
+    fn draft_out() {
+        st.with { mut s => {
+            s.draft_enabled = true
+        } }
+    }
+
+    fn reset_state() {
+        st.with { mut s => {
+            let slots = s.slots.len()
+            s.pool.clear()
+            s.next_id = 0
+            s.log.clear()
+            s.last_scored_rows = 0
+            s.draft_enabled = false
+            s.slots.clear()
+            s.slot_set.clear()
+            let i: u64 = 0
+            while i < slots {
+                s.slots.push(Vec.new())
+                s.slot_set.push(false)
+                i += 1
+            }
+        } }
+    }
+
+    fn snap_log() -> Vec<str> {
+        st.with { mut s => s.log.clone() }
+    }
+}
+
+// --- SharedPinEngine ---
+
+pub const PIN_PAGE: u64 = 16
+
+pub service PinControl {
+    /// `SharedPinEngine::new(n_slots, pages_total)`.
+    fn pin_config(slots: u64, pages_total: u64);
+}
+
+pub service PinSpy {
+    fn pin_exhausted() -> bool;
+}
+
+priv struct PinSnap {
+    id: u64
+    tokens: Vec<u32>
+    pages: Vec<u64>
+}
+
+priv struct PinState {
+    holds: Vec<u32>
+    pins: Vec<u32>
+    slot_pages: Vec<Vec<u64>>
+    slot_tokens: Vec<Vec<u32>>
+    snaps: Vec<PinSnap>
+    next_id: u64
+    exhausted: bool
+}
+
+priv fn fresh_pin_state() -> PinState {
+    PinState {
+        holds: Vec.new()
+        pins: Vec.new()
+        slot_pages: Vec.new()
+        slot_tokens: Vec.new()
+        snaps: Vec.new()
+        next_id: 0
+        exhausted: false
+    }
+}
+
+priv fn pin_alloc_for(mut s: PinState, slot: u64, end: u64) {
+    let need = snap_div_ceil(end, PIN_PAGE)
+    while s.slot_pages[slot].len() < need {
+        let p: Option<u64> = .None
+        let i: u64 = 0
+        while i < s.holds.len() {
+            if s.holds[i] == 0 && p is .None {
+                p = .Some(i)
+            }
+            i += 1
+        }
+        match p {
+            .Some(page) => {
+                s.holds[page] = 1
+                s.slot_pages[slot].push(page)
+            }
+            // "KV pool exhausted"
+            .None => {
+                s.exhausted = true
+                return
+            }
+        }
+    }
+}
+
+priv fn pin_find(s: PinState, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.snaps.len() {
+        if s.snaps[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pin_reset_slot(mut s: PinState, slot: u64) {
+    let pages = std.mem.take(mut s.slot_pages[slot])
+    for p in pages {
+        let pi = p
+        s.holds[pi] -= 1
+    }
+    s.slot_tokens[slot].clear()
+}
+
+/// Rust's `SharedPinEngine`: per-slot page lists and snapshot pins over a shared page pool.
+pub layer PinEngine() : engine.sched.ServeBackend, PinControl, PinSpy {
+    let st: std.sync.Mutex<PinState> = std.sync.Mutex.new(fresh_pin_state())
+
+    fn reset(slot: u64) {
+        st.with { mut s => {
+            if slot < s.slot_pages.len() {
+                pin_reset_slot(mut s, slot)
+            }
+        } }
+    }
+
+    fn step(move groups: Vec<engine.sched.StepGroup>) -> Vec<engine.sched.RowOut> fails { engine.sched.SchedError } {
+        st.with { mut s => {
+            let rows: Vec<engine.sched.RowOut> = Vec.new()
+            for g in groups {
+                let slot = g.slot
+                let end = s.slot_tokens[slot].len() + g.tokens.len()
+                pin_alloc_for(mut s, slot, end)
+                for t in g.tokens {
+                    s.slot_tokens[slot].push(t)
+                }
+                match g.mode {
+                    .PrefillOnly => {}
+                    _ => rows.push(engine.sched.RowOut { token: OUT_TOKEN })
+                }
+            }
+            rows
+        } }
+    }
+
+    fn draft(lasts: [engine.sched.DraftReq], n: u64) -> Vec<Vec<u32>> fails { engine.sched.SchedError } {
+        let _ = n
+        let out: Vec<Vec<u32>> = Vec.with_capacity(lasts.len())
+        for l in lasts {
+            let _ = l
+            out.push(Vec.new())
+        }
+        out
+    }
+
+    fn accept(slot: u64, n: u64) {
+        let _ = slot
+        let _ = n
+    }
+
+    fn prefill_len(len: u64) {
+        let _ = len
+    }
+
+    fn logits(row: u64) -> Vec<f32> {
+        let _ = row
+        assert false
+        Vec.new()
+    }
+
+    fn sample_row(row: u64, params: engine.sampler.SampleParams, mut rng: engine.sampler.Rng) -> Option<u32> {
+        let _ = row
+        let _ = params
+        let _ = rng
+        Option.None
+    }
+
+    fn snapshot_bytes() -> u64 {
+        1000
+    }
+
+    fn snapshot_budget() -> u64 {
+        4000
+    }
+
+    fn pinned_tokens() -> u64 {
+        st.with { mut s => {
+            let n: u64 = 0
+            let p: u64 = 0
+            while p < s.pins.len() {
+                if s.pins[p] > 0 && s.holds[p] == s.pins[p] {
+                    n += 1
+                }
+                p += 1
+            }
+            n * PIN_PAGE
+        } }
+    }
+
+    fn snapshot_free_tokens(id: u64) -> u64 {
+        st.with { mut s => match pin_find(s, id) {
+            .Some(idx) => {
+                let n: u64 = 0
+                for p in s.snaps[idx].pages {
+                    let pi = p
+                    if s.pins[pi] == 1 && s.holds[pi] == 1 {
+                        n += 1
+                    }
+                }
+                n * PIN_PAGE
+            }
+            .None => 0
+        } }
+    }
+
+    fn snapshot_shares(id: u64) -> bool {
+        st.with { mut s => match pin_find(s, id) {
+            .Some(idx) => {
+                let shared = false
+                for p in s.snaps[idx].pages {
+                    let pi = p
+                    if s.pins[pi] > 1 && s.holds[pi] == s.pins[pi] {
+                        shared = true
+                    }
+                }
+                shared
+            }
+            .None => false
+        } }
+    }
+
+    fn snapshot(slot: u64, pos: u64) -> Option<u64> {
+        st.with { mut s => {
+            assert s.slot_tokens[slot].len() == pos
+            let full = pos / PIN_PAGE
+            let pages: Vec<u64> = Vec.with_capacity(full)
+            let p: u64 = 0
+            while p < full {
+                let page = s.slot_pages[slot][p]
+                s.pins[page] += 1
+                s.holds[page] += 1
+                pages.push(page)
+                p += 1
+            }
+            let id = s.next_id
+            s.next_id += 1
+            let tokens = s.slot_tokens[slot].clone()
+            s.snaps.push(PinSnap { id, tokens, pages })
+            Option.Some(id)
+        } }
+    }
+
+    fn restore(slot: u64, id: u64) -> bool {
+        st.with { mut s => {
+            match pin_find(s, id) {
+                .Some(idx) => {
+                    let tokens = s.snaps[idx].tokens.clone()
+                    let pages = s.snaps[idx].pages.clone()
+                    pin_reset_slot(mut s, slot)
+                    for p in pages {
+                        let pi = p
+                        s.holds[pi] += 1
+                    }
+                    s.slot_pages[slot] = pages.clone()
+                    if tokens.len() % PIN_PAGE != 0 {
+                        let tail: Option<u64> = .None
+                        let i: u64 = 0
+                        while i < s.holds.len() {
+                            if s.holds[i] == 0 && tail is .None {
+                                tail = .Some(i)
+                            }
+                            i += 1
+                        }
+                        match tail {
+                            .Some(p) => {
+                                s.holds[p] = 1
+                                s.slot_pages[slot].push(p)
+                            }
+                            // "free tail page"
+                            .None => assert false
+                        }
+                    }
+                    s.slot_tokens[slot] = tokens
+                    true
+                }
+                .None => false
+            }
+        } }
+    }
+
+    fn drop_snapshot(id: u64) {
+        st.with { mut s => {
+            match pin_find(s, id) {
+                .Some(idx) => {
+                    let gone = match try { std.Vec.remove(mut s.snaps, idx)? } {
+                        .Ok(entry) => entry
+                        .Err(_) => return
+                    }
+                    for p in gone.pages {
+                        let pi = p
+                        s.pins[pi] -= 1
+                        s.holds[pi] -= 1
+                    }
+                }
+                // "known snapshot"
+                .None => assert false
+            }
+        } }
+    }
+
+    fn pin_config(slots: u64, pages_total: u64) {
+        st.with { mut s => {
+            s.holds = Vec.filled(pages_total, 0u32)
+            s.pins = Vec.filled(pages_total, 0u32)
+            s.slot_pages.clear()
+            s.slot_tokens.clear()
+            let i: u64 = 0
+            while i < slots {
+                s.slot_pages.push(Vec.new())
+                s.slot_tokens.push(Vec.new())
+                i += 1
+            }
+            s.snaps.clear()
+            s.next_id = 0
+            s.exhausted = false
+        } }
+    }
+
+    fn pin_exhausted() -> bool {
+        st.with { mut s => s.exhausted }
+    }
+}
+
+// --- ScriptEngine (`driver_to_response_parser_end_to_end`) ---
+
+pub service ScriptControl {
+    fn set_script(ids: [u32]);
+}
+
+priv struct ScriptState {
+    tokens: Vec<u32>
+    at: u64
+}
+
+/// Rust's `ScriptEngine`: hands out the scripted token ids one scored row at a time, 0 past
+/// the end of the script.
+pub layer ScriptEngine() : engine.sched.ServeBackend, ScriptControl {
+    let st: std.sync.Mutex<ScriptState> = std.sync.Mutex.new(ScriptState { tokens: Vec.new(), at: 0 })
+
+    fn reset(slot: u64) {
+        let _ = slot
+    }
+
+    fn accept(slot: u64, n: u64) {
+        let _ = slot
+        let _ = n
+    }
+
+    fn prefill_len(len: u64) {
+        let _ = len
+    }
+
+    fn step(move groups: Vec<engine.sched.StepGroup>) -> Vec<engine.sched.RowOut> fails { engine.sched.SchedError } {
+        st.with { mut s => {
+            let rows: Vec<engine.sched.RowOut> = Vec.new()
+            for g in groups {
+                match g.mode {
+                    .PrefillOnly => {}
+                    _ => {
+                        let token = if s.at < s.tokens.len() { s.tokens[s.at] } else { 0u32 }
+                        s.at += 1
+                        rows.push(engine.sched.RowOut { token })
+                    }
+                }
+            }
+            rows
+        } }
+    }
+
+    fn draft(lasts: [engine.sched.DraftReq], n: u64) -> Vec<Vec<u32>> fails { engine.sched.SchedError } {
+        let _ = n
+        let out: Vec<Vec<u32>> = Vec.with_capacity(lasts.len())
+        for l in lasts {
+            let _ = l
+            out.push(Vec.new())
+        }
+        out
+    }
+
+    fn logits(row: u64) -> Vec<f32> {
+        let _ = row
+        assert false
+        Vec.new()
+    }
+
+    fn sample_row(row: u64, params: engine.sampler.SampleParams, mut rng: engine.sampler.Rng) -> Option<u32> {
+        let _ = row
+        let _ = params
+        let _ = rng
+        Option.None
+    }
+
+    fn snapshot_bytes() -> u64 {
+        0
+    }
+
+    fn snapshot_budget() -> u64 {
+        0
+    }
+
+    fn pinned_tokens() -> u64 {
+        0
+    }
+
+    fn snapshot_free_tokens(id: u64) -> u64 {
+        let _ = id
+        0
+    }
+
+    fn snapshot_shares(id: u64) -> bool {
+        let _ = id
+        false
+    }
+
+    fn snapshot(slot: u64, pos: u64) -> Option<u64> {
+        let _ = slot
+        let _ = pos
+        Option.None
+    }
+
+    fn restore(slot: u64, id: u64) -> bool {
+        let _ = slot
+        let _ = id
+        false
+    }
+
+    fn drop_snapshot(id: u64) {
+        let _ = id
+    }
+
+    fn set_script(ids: [u32]) {
+        st.with { mut s => {
+            s.tokens.clear()
+            for id in ids {
+                s.tokens.push(id)
+            }
+            s.at = 0
+        } }
+    }
+}
+
+// --- PacedEngine and the TestServer harness ---
+
+pub service PacedControl {
+    /// Milliseconds each `step` sleeps (Rust's `PacedEngine` sleeps 2ms per step).
+    fn step_sleep_ms(ms: u64);
+    fn reset_state();
+}
+
+pub service PacedSpy {
+    /// Every prefilled token, and the number of engine steps (Rust's `TestServer::fed`/`steps`).
+    fn fed_tokens() -> Vec<u32>;
+    fn engine_steps() -> u64;
+}
+
+priv struct PacedState {
+    fed: Vec<u32>
+    steps: u64
+    sleep_ns: u64
+}
+
+/// Rust's `PacedEngine`: an endless one-token-per-step backend that records what the server
+/// fed it.
+pub layer PacedEngine() : engine.sched.ServeBackend, PacedControl, PacedSpy needs { std.sys.Clock } {
+    let st: std.sync.Mutex<PacedState> = std.sync.Mutex.new(PacedState { fed: Vec.new(), steps: 0u64, sleep_ns: 2000000u64 })
+
+    fn reset(slot: u64) {
+        let _ = slot
+    }
+
+    fn step(move groups: Vec<engine.sched.StepGroup>) -> Vec<engine.sched.RowOut> fails { engine.sched.SchedError } {
+        let sleep_ns = st.with { mut s => s.sleep_ns }
+        if sleep_ns > 0 {
+            std.time.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+        }
+        st.with { mut s => {
+            s.steps += 1
+            match groups[0].mode {
+                .DecodeOne(_) => {}
+                _ => {
+                    for t in groups[0].tokens {
+                        s.fed.push(t)
+                    }
+                }
+            }
+            let rows: Vec<engine.sched.RowOut> = Vec.with_capacity(groups.len())
+            for g in groups {
+                let _ = g
+                rows.push(engine.sched.RowOut { token: OUT_TOKEN })
+            }
+            rows
+        } }
+    }
+
+    fn draft(lasts: [engine.sched.DraftReq], n: u64) -> Vec<Vec<u32>> fails { engine.sched.SchedError } {
+        let _ = lasts
+        let _ = n
+        // "served without a drafter"
+        assert false
+        Vec.new()
+    }
+
+    fn accept(slot: u64, n: u64) {
+        let _ = slot
+        let _ = n
+    }
+
+    fn prefill_len(len: u64) {
+        let _ = len
+    }
+
+    fn logits(row: u64) -> Vec<f32> {
+        let _ = row
+        // "greedy requests read no logits"
+        assert false
+        Vec.new()
+    }
+
+    fn sample_row(row: u64, params: engine.sampler.SampleParams, mut rng: engine.sampler.Rng) -> Option<u32> {
+        let _ = row
+        let _ = params
+        let _ = rng
+        Option.None
+    }
+
+    fn snapshot_bytes() -> u64 {
+        0
+    }
+
+    fn snapshot_budget() -> u64 {
+        0
+    }
+
+    fn pinned_tokens() -> u64 {
+        0
+    }
+
+    fn snapshot_free_tokens(id: u64) -> u64 {
+        let _ = id
+        0
+    }
+
+    fn snapshot_shares(id: u64) -> bool {
+        let _ = id
+        false
+    }
+
+    fn snapshot(slot: u64, pos: u64) -> Option<u64> {
+        let _ = slot
+        let _ = pos
+        Option.None
+    }
+
+    fn restore(slot: u64, id: u64) -> bool {
+        let _ = slot
+        let _ = id
+        false
+    }
+
+    fn drop_snapshot(id: u64) {
+        let _ = id
+    }
+
+    fn step_sleep_ms(ms: u64) {
+        st.with { mut s => {
+            s.sleep_ns = ms * 1000000
+        } }
+    }
+
+    fn reset_state() {
+        st.with { mut s => {
+            s.fed.clear()
+            s.steps = 0
+            s.sleep_ns = 2000000
+        } }
+    }
+
+    fn fed_tokens() -> Vec<u32> {
+        st.with { mut s => s.fed.clone() }
+    }
+
+    fn engine_steps() -> u64 {
+        st.with { mut s => s.steps }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Qwen3.8 tokenizer directory (Rust's `write_synthetic_qwen38_dir`)
+// ---------------------------------------------------------------------------
+
+/// The character the byte-level BPE vocabulary uses for byte `b`.
+priv fn qwen38_byte_char(b: u8) -> str {
+    let u = b.to_u32()
+    let c = if (u >= 0x21 && u <= 0x7E) || (u >= 0xA1 && u <= 0xAC) || (u >= 0xAE && u <= 0xFF) {
+        u
+    } else if u <= 0x20 {
+        0x100 + u
+    } else if u == 0xAD {
+        0x143
+    } else {
+        0x121 + (u - 0x7F)
+    }
+    std.text.from_scalar(c)
+}
+
+/// Write the synthetic Qwen3.8 tokenizer directory used by the end-to-end and server tests
+/// into `dir` (Rust's `write_synthetic_qwen38_dir`).
+pub fn write_synthetic_qwen38_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let vocab = std.json.Value.Object { keys: std.buf.new(), values: std.buf.new() }
+    let b: u32 = 0
+    while b <= 255 {
+        let key = qwen38_byte_char(b.to_u8())
+        let value = engine.api.internal.json_u64(b.to_u64())
+        vocab = engine.api.internal.json_set(move vocab, key, value)
+        b += 1
+    }
+
+    let added: Vec<std.json.Value> = Vec.new()
+    let added_tokens: Vec<(u64, str, bool)> = [
+        (300, "<|endoftext|>", true),
+        (301, "<|im_start|>", true),
+        (302, "<|im_end|>", true),
+        (303, "<tool_call>", false),
+        (304, "</tool_call>", false),
+        (305, "<tool_response>", false),
+        (306, "</tool_response>", false),
+        (307, "<think>", false),
+        (308, "</think>", false),
+    ]
+    for entry in added_tokens {
+        added.push(engine.api.internal.json_object([
+            ("id", engine.api.internal.json_u64(entry.0)),
+            ("content", engine.api.internal.json_string(entry.1.clone())),
+            ("special", engine.api.internal.json_bool(entry.2)),
+        ]))
+    }
+    let merges: Vec<std.json.Value> = Vec.new()
+    let model = engine.api.internal.json_object([
+        ("type", engine.api.internal.json_string("BPE")),
+        ("vocab", vocab),
+        ("merges", engine.api.internal.json_array(merges)),
+    ])
+    let tok_json = engine.api.internal.json_object([
+        ("normalizer", engine.api.internal.json_object([("type", engine.api.internal.json_string("NFC"))])),
+        ("added_tokens", engine.api.internal.json_array(added)),
+        ("model", model),
+    ])
+    std.sys.write_text(std.path.join(dir, "tokenizer.json"), std.json.Value.encode(tok_json))?
+    std.sys.write_text(
+        std.path.join(dir, "config.json"),
+        std.json.Value.encode(engine.api.internal.json_object([("model_type", engine.api.internal.json_string("qwen3_5"))]))
+    )?
+    std.sys.write_text(
+        std.path.join(dir, "tokenizer_config.json"),
+        std.json.Value.encode(engine.api.internal.json_object([
+            ("eos_token", engine.api.internal.json_string("<|im_end|>")),
+            ("pad_token", engine.api.internal.json_string("<|endoftext|>")),
+            ("chat_template", engine.api.internal.json_string("Reasoning effort is set to xhigh.")),
+        ]))
+    )?
+}
+
+/// Rust's `TestServer::start`: the real HTTP server core and a one-slot scheduler over a
+/// `PacedEngine`, with the synthetic Qwen3.8 tokenizer and chat template.
+pub fn test_server_start(
+    tag: str, queue: u64
+) -> engine.server.Server needs { std.sys.Host } fails { std.sys.IoError, engine.tokenizer.TokenizerError, engine.chat.ChatError } {
+    let tmp = std.r#test.TempDir.with_prefix("leet-reg-$tag")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    write_synthetic_qwen38_dir(tmp.path())?
+    let tok = engine.tokenizer.Tokenizer.from_model_dir(tmp.path())?
+    let template = engine.chat.ChatTemplate.from_model_dir(tmp.path())?
+    let shared = engine.server.Shared {
+        model: "test"
+        tok: tok.clone()
+        template
+        default_kwargs: engine.api.internal.json_object([])
+        defaults: defaults()
+        jobs: engine.sched.job_queue(queue)
+        n_slots: 1
+        ctx_size: 100000
+    }
+    let driver = engine.sched.Driver.new(
+        tok,
+        1,
+        engine.sched.Config { draft_n: 0, ctx: 100000, chunk: 16 }
+    )
+    engine.server.Server.new(move shared, move driver)
+}
+
+/// One request's response bytes against `srv` (Rust's `TestServer::send`/`post`/`response`
+/// over the server's request core).
+pub fn answer_bytes(
+    mut srv: engine.server.Server, bytes: [u8]
+) -> str needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let resp = engine.server.handle_request(mut srv, bytes)
+    wire_of(resp.frames.view_of())
+}
+
+pub fn post_to(
+    mut srv: engine.server.Server, path: str, body: str
+) -> str needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let raw = "POST $path HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    answer_bytes(mut srv, std.bytes.of_str(raw))
+}
+
+// ---------------------------------------------------------------------------
+// Driver helpers
+// ---------------------------------------------------------------------------
+
+/// Send one greedy CPU job to the queue.
+pub fn send_job(
+    mut q: engine.sched.JobSender, move job: engine.sched.Job
+) -> engine.sched.CancelFlag {
+    match q.send(move job) {
+        .Ok(flag) => flag
+        .Err(_) => {
+            assert false
+            engine.sched.CancelFlag { id: 0 }
+        }
+    }
+}
+
+pub fn greedy_job(
+    move prompt: Vec<u32>, max_tokens: u64, move stop: Vec<str>, logprobs: Option<u64>
+) -> engine.sched.Job {
+    engine.sched.Job { prompt, max_tokens, sampling: defaults(), stop, logprobs }
+}
+
+pub fn result_of(outcome: engine.sched.RunOutcome, id: u64) -> engine.sched.JobResult {
+    let results = outcome.results.clone()
+    let i: u64 = 0
+    while i < results.len() {
+        if results[i].id == id {
+            let found = results[i].clone()
+            return found
+        }
+        i += 1
+    }
+    assert false
+    engine.sched.JobResult { id, events: Vec.new() }
+}
+
+/// A job's concatenated text, its terminal `Done`, its logprob events, its first error.
+pub fn text_of(r: engine.sched.JobResult) -> str {
+    let out = ""
+    for ev in r.events {
+        match ev {
+            .Text(t) => out.push(t)
+            .Special { text, .. } => out.push(text)
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn done_of(r: engine.sched.JobResult) -> engine.sched.Done {
+    let copy = r.clone()
+    let events = std.mem.take(mut copy.events)
+    for ev in move events {
+        match move ev {
+            .Done(d) => return d,
+            _ => {}
+        }
+    }
+    assert false
+    done()
+}
+
+pub fn error_of(r: engine.sched.JobResult) -> Option<engine.sched.SchedError> {
+    let copy = r.clone()
+    let events = std.mem.take(mut copy.events)
+    for ev in move events {
+        match move ev {
+            .Error(e) => return .Some(e),
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn lp_ids(lps: Vec<engine.sampler.TokenLogprob>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(lps.len())
+    for lp in lps {
+        out.push(lp.token)
+    }
+    out
+}
+
+/// Rust's `Run`: what `run_job` observed of one job.
+pub struct Run {
+    pub text: str
+    pub completion_tokens: u64
+    pub logprobs: Vec<engine.sampler.TokenLogprob>
+    pub logit_reads: u64
+    pub error: Option<engine.sched.SchedError>
+}
+
+/// Rust's `run_job`: one greedy job over the mock engine with `n_slots` 1, `chunk` 16, and
+/// the fixture's one-byte tokens.
+pub fn run_job(
+    max_tokens: u64, move stop: Vec<str>, ctx: u64, logprobs: Option<u64>
+) -> Run needs { engine.sched.ServeBackend, MockControl, MockSpy, std.sys.Clock } {
+    // Rust builds a fresh `Engine::new(logit_reads)` per run; the layer is one instance.
+    MockControl.reset_state()
+    let tok = byte_tok()
+    let queue = engine.sched.job_queue(64)
+    let flag = send_job(
+        mut queue,
+        greedy_job(ids([1]), max_tokens, move stop, logprobs)
+    )
+    let driver = engine.sched.Driver.new(
+        move tok,
+        1,
+        engine.sched.Config { draft_n: 0, ctx, chunk: 16 }
+    )
+    let outcome = driver.run(move queue)
+    let result = result_of(outcome, flag.id)
+    let text = ""
+    let scored: Vec<engine.sampler.TokenLogprob> = Vec.new()
+    let completion_tokens: u64 = 0
+    let error: Option<engine.sched.SchedError> = .None
+    let events = std.mem.take(mut result.events)
+    for ev in move events {
+        match move ev {
+            .Text(t) => {
+                text.push(t)
+                // Fixture tokens are one byte each: sent text never runs ahead of its tokens.
+                assert logprobs.is_none() || scored.len() >= text.len()
+            }
+            .Special { text: t, .. } => {
+                text.push(t)
+                assert logprobs.is_none() || scored.len() >= text.len()
+            }
+            .Logprobs(list) => {
+                for lp in list {
+                    scored.push(lp.clone())
+                }
+            }
+            .Done(d) => {
+                completion_tokens = d.completion_tokens
+                break
+            }
+            .Error(e) => {
+                error = .Some(e)
+                break
+            }
+        }
+    }
+    Run {
+        text
+        completion_tokens
+        logprobs: scored
+        logit_reads: MockSpy.logit_reads()
+        error
+    }
+}
+
+/// Rust's `run_driver`: a greedy job that must be accepted, with no logits downloaded.
+pub fn run_driver(
+    max_tokens: u64, move stop: Vec<str>, ctx: u64
+) -> (str, u64) needs { engine.sched.ServeBackend, MockControl, MockSpy, std.sys.Clock } {
+    let run = run_job(max_tokens, move stop, ctx, .None)
+    // "unexpected rejection: {:?}"
+    assert run.error.is_none()
+    assert run.logprobs.is_empty()
+    // "greedy decode downloaded logits"
+    assert run.logit_reads == 0
+    (run.text, run.completion_tokens)
+}
+
+// ---------------------------------------------------------------------------
+// Request and response fixtures for the protocol tests
+// ---------------------------------------------------------------------------
+
+/// `v.get(path)` as a `u64`, for `json!(n)` comparisons.
+pub fn u64_at(v: std.json.Value, path: str) -> Option<u64> {
+    std.json.Value.as_u64(at(v, path))
+}
+
+/// How many entries of `tokens` equal `id`.
+pub fn count_of(tokens: [u32], id: u32) -> u64 {
+    let n: u64 = 0
+    for t in tokens {
+        if t == id {
+            n += 1
+        }
+    }
+    n
+}
+
+/// One token's chat logprob entry, as Rust's `entry(id)` in
+/// `chat_logprobs_serialize_in_sync_and_stream_shapes` builds it.
+pub fn lp_entry(id: u32) -> std.json.Value {
+    let piece = std.text.from_scalar(id)
+    let next_piece = std.text.from_scalar(id + 1)
+    j("{\"id\":$id,\"token\":\"$piece\",\"bytes\":[$id],\"logprob\":-0.5,\"top_logprobs\":[{\"id\":$id,\"token\":\"$piece\",\"bytes\":[$id],\"logprob\":-0.5},{\"id\":${id + 1},\"token\":\"$next_piece\",\"bytes\":[${id + 1}],\"logprob\":-9999.0}]}")
+}
+
+/// The events `chat_logprobs_serialize_in_sync_and_stream_shapes` streams.
+pub fn logprob_events() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = Vec.new()
+    events.push(scored(65))
+    events.push(engine.sched.Event.Text("A"))
+    events.push(scored(66))
+    events.push(engine.sched.Event.Done(done()))
+    events
+}
+
+/// The events `completion_and_native_logprobs_serialize` streams.
+pub fn completion_logprob_events() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = Vec.new()
+    events.push(scored(65))
+    events.push(scored(66))
+    events.push(engine.sched.Event.Text("AB"))
+    events.push(engine.sched.Event.Done(done()))
+    events
+}
+
+/// `openai_chat::parse_request` over the suite's base chat request with `extra`'s members
+/// merged in, mapped to its `logprobs` (Rust's `chat` closure in
+/// `logprobs_requests_are_validated`).
+pub fn chat_logprobs(
+    template: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    extra: std.json.Value,
+) -> Result<Option<u64>, engine.sched.SchedError> needs { std.sys.Clock } {
+    let base = j(r#"{"messages": [{"role": "user", "content": "A"}]}"#)
+    let req = engine.api.internal.merge_kwargs(base, .Some(extra.clone()))
+    match try engine.api.openai_chat.parse_request(
+        req,
+        template,
+        tok,
+        engine.api.internal.json_object([]),
+        defaults()
+    ) {
+        .Ok(r) => .Ok(r.logprobs)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `openai_completions::parse_request` mapped to its `logprobs`.
+pub fn completion_logprobs(
+    tok: engine.tokenizer.Tokenizer, req: std.json.Value
+) -> Result<Option<u64>, engine.sched.SchedError> needs { std.sys.Clock } {
+    match try engine.api.openai_completions.parse_request(req, tok, defaults()) {
+        .Ok(r) => .Ok(r.logprobs)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `llama_native::parse_completion_request` mapped to its `logprobs`.
+pub fn native_logprobs(
+    tok: engine.tokenizer.Tokenizer, req: std.json.Value
+) -> Result<Option<u64>, engine.sched.SchedError> needs { std.sys.Clock } {
+    match try engine.api.llama_native.parse_completion_request(req, tok, defaults()) {
+        .Ok(r) => .Ok(r.logprobs)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Whether a parse returned `Ok(want)` for its logprob setting.
+pub fn lp_is(r: Result<Option<u64>, engine.sched.SchedError>, want: Option<u64>) -> bool {
+    match r {
+        .Ok(v) => match (v, want) {
+            (.Some(a), .Some(b)) => a == b
+            (.None, .None) => true
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+/// The `/choices/0` objects of a chat stream's chunks, in order.
+pub fn chat_stream_choices(wire: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for chunk in data_chunks(wire) {
+        if has_at(chunk, "/choices/0") {
+            out.push(at(chunk, "/choices/0"))
+        }
+    }
+    out
+}
+
+/// The events `malformed_tool_calls_reach_the_client_as_text` and
+/// `inline_closing_tags_and_missing_parameter_close_work_end_to_end` feed every adapter:
+/// one text event and a `Done`.
+pub fn text_events(raw: str) -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = Vec.new()
+    events.push(engine.sched.Event.Text(raw.clone()))
+    events.push(engine.sched.Event.Done(done()))
+    events
+}
+
+/// Whether the legacy completions adapter refuses `req`.
+pub fn completions_rejects(req: std.json.Value, tok: engine.tokenizer.Tokenizer) -> bool needs { std.sys.Clock } {
+    match try engine.api.openai_completions.parse_request(req, tok, defaults()) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+/// Whether the llama-native adapter refuses `req`.
+pub fn native_rejects(req: std.json.Value, tok: engine.tokenizer.Tokenizer) -> bool needs { std.sys.Clock } {
+    match try engine.api.llama_native.parse_completion_request(req, tok, defaults()) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event and error tags: `matches!(ev, Event::X(..))` spelled out
+// ---------------------------------------------------------------------------
+
+/// A stable name for a failure: `Invalid:msg`, `Unsupported:param:msg`,
+/// `PromptTooLong:got:max`, `Device:msg`, `AtCapacity`, `QueueFull`, `Stopped`.
+pub fn sched_error_tag(e: engine.sched.SchedError) -> str {
+    match e {
+        .Invalid { message, .. } => "Invalid:$message"
+        .Unsupported { param, message } => "Unsupported:$param:$message"
+        .PromptTooLong { got, max } => "PromptTooLong:$got:$max"
+        .BodyTooLarge { got, max } => "BodyTooLarge:$got:$max"
+        .Device(m) => "Device:$m"
+        .AtCapacity => "AtCapacity"
+        .QueueFull => "QueueFull"
+        .Stopped => "Stopped"
+    }
+}
+
+/// A stable name for an event: `Text`, `Special`, `Logprobs`, `Done` or `Error:<tag>`.
+pub fn error_tag(move ev: engine.sched.Event) -> str {
+    match move ev {
+        .Text(_) => "Text"
+        .Special { .. } => "Special"
+        .Logprobs(_) => "Logprobs"
+        .Done(_) => "Done"
+        .Error(e) => "Error:${sched_error_tag(e)}"
+    }
+}
+
+/// A job's result in a run's result list.
+pub fn result_in(results: [engine.sched.JobResult], id: u64) -> engine.sched.JobResult {
+    let i: u64 = 0
+    while i < results.len() {
+        if results[i].id == id {
+            return results[i].clone()
+        }
+        i += 1
+    }
+    assert false
+    engine.sched.JobResult { id, events: Vec.new() }
+}
+
+/// Rust's `first_event`: the first event of one job on one slot.
+pub fn first_event(
+    move prompt: Vec<u32>, max_tokens: u64, ctx: u64
+) -> engine.sched.Event needs { MockControl, engine.sched.ServeBackend, std.sys.Clock } {
+    MockControl.reset_state()
+    let tok = byte_tok()
+    let queue = engine.sched.job_queue(64)
+    let flag = send_job(mut queue, greedy_job(move prompt, max_tokens, [], .None))
+    let driver = engine.sched.Driver.new(
+        move tok,
+        1,
+        engine.sched.Config { draft_n: 0, ctx, chunk: 16 }
+    )
+    let outcome = driver.run(move queue)
+    let result = result_of(outcome, flag.id)
+    let events = result.events.clone()
+    events[0].clone()
+}
+
+/// What Rust's `run_device_failure` observed: job 1's events, job 2's first event, and
+/// whether the stopped driver still accepted a job.
+pub struct DeviceFailure {
+    pub job1: Vec<engine.sched.Event>
+    pub job2: engine.sched.Event
+    pub accepted_after: bool
+}
+
+/// Rust's `run_device_failure`: two jobs on a one-slot driver whose nth engine step faults.
+pub fn run_device_failure(
+    fail_on: u64
+) -> DeviceFailure needs { MockControl, engine.sched.ServeBackend, std.sys.Clock } {
+    MockControl.reset_state()
+    MockControl.fail_on_step(fail_on)
+    let tok = byte_tok()
+    let queue = engine.sched.job_queue(64)
+    let f1 = send_job(mut queue, greedy_job(ids([1]), 10, [], .None))
+    let f2 = send_job(mut queue, greedy_job(ids([2]), 10, [], .None))
+    let driver = engine.sched.Driver.new(
+        move tok,
+        1,
+        engine.sched.Config { draft_n: 0, ctx: 16, chunk: 16 }
+    )
+    let outcome = driver.run(move queue)
+    let r1 = result_in(outcome.results.view_of(), f1.id)
+    let r2 = result_in(outcome.results.view_of(), f2.id)
+    // The driver stopped: a later job is refused, as Rust's disconnected channel is.
+    let probe_queue = outcome.queue
+    let probe = greedy_job(ids([1]), 1, [], .None)
+    let accepted_after = match probe_queue.send(move probe) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    DeviceFailure {
+        job1: r1.events.clone()
+        job2: r2.events[0].clone()
+        accepted_after
+    }
+}
+
+/// A job's `(cached_tokens, completion_tokens)` from its `Done` event.
+pub fn done_pair(r: engine.sched.JobResult) -> (u64, u64) {
+    let d = done_of(r)
+    (d.cached_tokens, d.completion_tokens)
+}
+
+/// The index of the first log entry equal to `entry`, if any.
+pub fn log_position(log: Vec<str>, entry: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < log.len() {
+        if log[i] == entry {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the first log entry equal to `entry` at or after `from`.
+pub fn log_position_from(log: Vec<str>, entry: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < log.len() {
+        if log[i] == entry {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Local sockets for the client-hangup test
+// ---------------------------------------------------------------------------
+
+pub fn listen_local() -> std.os.Fd needs { std.sys.Net } {
+    match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: Option.None }
+    ) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            assert false
+            std.os.from_raw(-1)
+        }
+    }
+}
+
+pub fn local_port_of(listener: std.os.Fd) -> u16 needs { std.sys.Net } {
+    match try std.sys.Net.local_port(listener) {
+        .Ok(port) => port
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+pub fn connect_local(port: u16) -> std.os.Fd needs { std.os.Libc } {
+    match try std.os.tcp_connect(0x7f000001, port, Option.None) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            assert false
+            std.os.from_raw(-1)
+        }
+    }
+}
+
+pub fn accept_local(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net } {
+    match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            assert false
+            std.os.from_raw(-1)
+        }
+    }
+}
+
+pub fn send_bytes(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } {
+    match try std.os.write_all(fd, bytes) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+pub fn close_fd(move fd: std.os.Fd) needs { std.os.Libc } {
+    match try std.os.close(move fd) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+pub fn read_all(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let out: Vec<u8> = Vec.new()
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    loop {
+        match try std.os.Fd.read(fd, mut buf.items.slice_mut(0, 4096)) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                let i: u64 = 0
+                while i < n {
+                    out.push(buf[i])
+                    i += 1
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(text) => text
+        .Err(_) => ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parse helpers for the adapter option matrix
+// ---------------------------------------------------------------------------
+
+/// `base` with `extra`'s object members overlaid, as Rust's `with` helper does.
+pub fn with_extra(base: str, extra: std.json.Value) -> std.json.Value {
+    engine.api.internal.merge_kwargs(j(base), .Some(extra.clone()))
+}
+
+/// `openai_chat::parse_request` over the suite's chat request with `extra` merged in.
+pub fn chat_request(
+    template: engine.chat.ChatTemplate, tok: engine.tokenizer.Tokenizer, extra: std.json.Value
+) -> Result<engine.api.internal.GenRequest, engine.sched.SchedError> needs { std.sys.Clock } {
+    let req = with_extra(r#"{"messages": [{"role": "user", "content": "A"}]}"#, extra)
+    match try engine.api.openai_chat.parse_request(req, template, tok, engine.api.internal.json_object([]), defaults()) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `openai_responses::parse_request` over `{"input": "A"}` with `extra` merged in.
+pub fn responses_request(
+    template: engine.chat.ChatTemplate, tok: engine.tokenizer.Tokenizer, extra: std.json.Value
+) -> Result<engine.api.internal.GenRequest, engine.sched.SchedError> needs { std.sys.Clock } {
+    let req = with_extra(r#"{"input": "A"}"#, extra)
+    match try engine.api.openai_responses.parse_request(req, template, tok, engine.api.internal.json_object([]), defaults()) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `anthropic::parse_request` over the suite's chat request with `extra` merged in.
+pub fn anthropic_request(
+    template: engine.chat.ChatTemplate, tok: engine.tokenizer.Tokenizer, extra: std.json.Value
+) -> Result<engine.api.internal.GenRequest, engine.sched.SchedError> needs { std.sys.Clock } {
+    let req = with_extra(r#"{"messages": [{"role": "user", "content": "A"}]}"#, extra)
+    match try engine.api.anthropic.parse_request(req, template, tok, engine.api.internal.json_object([]), defaults()) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `llama_native::parse_completion_request` over `{"prompt": "A"}` with `extra` merged in.
+pub fn native_request(
+    tok: engine.tokenizer.Tokenizer, extra: std.json.Value
+) -> Result<engine.api.internal.GenRequest, engine.sched.SchedError> needs { std.sys.Clock } {
+    let req = with_extra(r#"{"prompt": "A"}"#, extra)
+    match try engine.api.llama_native.parse_completion_request(req, tok, defaults()) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// The status a refused parse reports, and 0 when it was accepted.
+pub fn parse_fail_status(r: Result<engine.api.internal.GenRequest, engine.sched.SchedError>) -> u16 {
+    match r {
+        .Ok(_) => 0
+        .Err(e) => engine.sched.SchedError.status(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Special-token boundary fixtures
+// ---------------------------------------------------------------------------
+
+/// The tokenizer the special-boundary tests add to the byte vocabulary.
+pub fn boundary_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab_with_added([
+        ("<|im_start|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<|im_end|>", engine.tokenizer.TokenKind.SilentControl),
+        ("</think>", engine.tokenizer.TokenKind.Special),
+        ("<tool_call>", engine.tokenizer.TokenKind.Special),
+        ("</tool_call>", engine.tokenizer.TokenKind.Special),
+    ])
+}
+
+/// A `ResponseParser` over the Qwen4 protocol with thinking on and `tools` offered.
+pub fn qwen_parser(
+    tok: engine.tokenizer.Tokenizer, move tools: engine.api.toolcall.ToolSchemas
+) -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(
+        engine.chat.ChatProtocol.Qwen4,
+        tok,
+        engine.api.internal.Thinking.Enabled,
+        move tools
+    )
+}
+
+/// The `write_file` tool schema the special-boundary tests offer.
+pub fn write_file_tools(properties: str, required: str) -> engine.api.toolcall.ToolSchemas {
+    let out = r#"[{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "required": "#
+    out.push(required)
+    out.push(r#", "properties": "#)
+    out.push(properties)
+    out.push("}}}]")
+    engine.api.toolcall.ToolSchemas.new(.Some(j(out)))
+}
+
+/// The events `special_token_boundaries_protect_reasoning_and_tool_calls_across_all_adapters`
+/// feeds every adapter: reasoning text, the `</think>` special, the `<tool_call>` special
+/// around the tool body, `</tool_call>` and a `Done`.
+pub fn boundary_events(
+    think_close: u32, tool_open: u32, tool_close: u32, body: str
+) -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = Vec.new()
+    events.push(engine.sched.Event.Text("Mention </think> inside reasoning.\n"))
+    events.push(engine.sched.Event.Special { id: think_close, text: "</think>" })
+    events.push(engine.sched.Event.Text("\n\n"))
+    events.push(engine.sched.Event.Special { id: tool_open, text: "<tool_call>" })
+    events.push(engine.sched.Event.Text(body.clone()))
+    events.push(engine.sched.Event.Special { id: tool_close, text: "</tool_call>" })
+    events.push(engine.sched.Event.Done(done()))
+    events
+}
+
+/// The events the raw completion adapters stream: text, a special token, text.
+pub fn raw_special_events(tool_open: u32) -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = Vec.new()
+    events.push(engine.sched.Event.Text("a"))
+    events.push(engine.sched.Event.Special { id: tool_open, text: "<tool_call>" })
+    events.push(engine.sched.Event.Text("b"))
+    events.push(engine.sched.Event.Done(done()))
+    events
+}
+
+/// Concatenate the string `path` addresses in every chunk, in order.
+pub fn join_text_at(chunks: Vec<std.json.Value>, path: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < chunks.len() {
+        let chunk = chunks[i].clone()
+        match opt_at(chunk, path) {
+            .Some(value) => match std.json.Value.as_str(value) {
+                .Some(piece) => out.push(piece)
+                .None => {}
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+/// The first chunk whose `path` is present, or JSON null.
+pub fn first_chunk_at(chunks: Vec<std.json.Value>, path: str) -> std.json.Value {
+    let i: u64 = 0
+    while i < chunks.len() {
+        let chunk = chunks[i].clone()
+        if has_at(chunk, path) {
+            return at(chunk, path)
+        }
+        i += 1
+    }
+    std.json.Value.Null
+}
+
+/// The first chunk whose `/type` equals `kind`, or JSON null.
+pub fn chunk_of_type(chunks: Vec<std.json.Value>, kind: str) -> std.json.Value {
+    let i: u64 = 0
+    while i < chunks.len() {
+        let chunk = chunks[i].clone()
+        if text_at(chunk, "/type") == kind {
+            return chunk
+        }
+        i += 1
+    }
+    std.json.Value.Null
+}
+
+/// The bytes of `text` as token ids, as Rust's `text.bytes().map(u32::from)`.
+pub fn byte_ids(text: str) -> Vec<u32> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u32> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(b.to_u32())
+    }
+    out
+}

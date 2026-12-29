@@ -1,0 +1,35 @@
+namespace engine.qwen.limits
+
+// The batch, slot and sampling ceilings that `qwen/engine.rs`, `forward.rs`, `spec.rs` and
+// `dflash.rs` share. They live in one place because the three GPU modules import them from
+// each other in Rust (`engine::MAX_VERIFY_ROWS`, `engine::MAX_BATCH`, ...).
+
+/// Largest chunk one forward call accepts.
+pub const MAX_BATCH: u64 = 512
+
+/// Largest verify block for one slot.
+pub const VERIFY_MAX_BATCH: u64 = 16
+
+/// Verify rows across all slots in one forward: MAX_SLOTS slots x (1 anchor + 7 drafts).
+pub const MAX_VERIFY_ROWS: u64 = 64
+
+/// Concurrent sequences (`--slots`).
+pub const MAX_SLOTS: u64 = 8
+
+/// Must equal `MOE_FUSE_MAX_BATCH` in `kernels/fitq.cpp`.
+pub const MOE_FUSE_MAX_BATCH: u64 = 64
+
+/// Tokens per KV page.
+pub const KV_PAGE_TOKENS: u64 = 16
+
+/// Snapshot pool entries.
+pub const SNAPSHOT_SLOTS: u64 = 4
+
+/// Shards a device top-K sample merge runs over.
+pub const SAMPLE_PARTS: u64 = 64
+
+/// Widest device top-K candidate list (`SampleTopK.Top256`).
+pub const SAMPLE_K_MAX: u64 = 256
+
+/// Logit rows one sample merge may read at once.
+pub const SAMPLE_ROWS_MAX: u64 = MAX_VERIFY_ROWS

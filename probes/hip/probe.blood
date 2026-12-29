@@ -1,0 +1,48 @@
+namespace hip_probe
+
+extern service HipRt {
+    fn hipGetDeviceCount(mut count: i32) -> i32 = "hipGetDeviceCount"
+    fn hipDeviceGetName(@ptr mut name: [u8], len: u32, device: i32) -> i32 = "hipDeviceGetName"
+}
+
+extern service Kernels {
+    fn probe_add_init(n: i32) -> i32 = "probe_add_init"
+    fn probe_add_run(@ptr a: [f32], @ptr b: [f32], @ptr mut out: [f32]) -> i32 = "probe_add_run"
+    fn probe_add_launch(reps: i32) -> i32 = "probe_add_launch"
+    fn probe_add_shutdown() -> i32 = "probe_add_shutdown"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { HipRt, Kernels } {
+        let n: i32 = 0
+        assert HipRt.hipGetDeviceCount(mut n) == 0
+        std.sys.Stdio.eprintln("hipGetDeviceCount -> $n")
+
+        let cname: [u8; 256] = [0; 256]
+        assert HipRt.hipDeviceGetName(mut cname, 256, 0) == 0
+        let end: u64 = 0
+        while end < 256 && cname[end] != 0 { end += 1 }
+        let nm = std.text.from_utf8_slice(cname[0..end]) ?? "?"
+        std.sys.Stdio.eprintln("hipDeviceGetName(0) -> $nm")
+
+        let a: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.5, 6.25, 7.0, 8.0]
+        let b: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 0.5, 0.75, 1.0, 2.0]
+        let out: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert Kernels.probe_add_init(8) == 0
+        assert Kernels.probe_add_run(a, b, mut out) == 0
+        std.sys.Stdio.eprintln("out[0]=${out[0].to_f64()} out[7]=${out[7].to_f64()}")
+        assert Kernels.probe_add_shutdown() == 0
+        let n: i32 = 1 << 20
+        assert Kernels.probe_add_init(n) == 0
+        let reps: i32 = 100
+        let t0 = std.perf.now_ns()
+        assert Kernels.probe_add_launch(reps) == 0
+        let launch_ns = std.perf.now_ns() - t0
+        std.sys.Stdio.eprintln("launch: ${launch_ns / reps.to_u64()} ns/launch over $reps launches of ${n} floats")
+        assert Kernels.probe_add_shutdown() == 0
+
+        let ok = provide { std.Unsafe, hip_probe.HipDev, hip_probe.DevAdd } { device_add() }
+        std.sys.Stdio.eprintln("device_add (raw pointers, out-param err) -> $ok")
+        0
+    }
+}

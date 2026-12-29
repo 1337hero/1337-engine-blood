@@ -1,0 +1,363 @@
+/// Tests for `engine.api.toolcall`, whose Rust counterpart (`src/api/toolcall.rs`) carries no
+/// `#[cfg(test)]` module. Every expected value below was read off the Rust implementation compiled
+/// against serde_json 1.0.154 with `preserve_order` (see the porting report).
+namespace engine.api.toolcall
+
+fn j(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+fn str_val(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+/// `argument_value` with a declared schema; `argument_value` itself reads the schema, so the
+/// `Option` is built here from a borrow.
+fn arg_value_of(text: str, schema: std.json.Value) -> std.json.Value {
+    argument_value(text, .Some(schema.clone()))
+}
+
+fn types_of(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in parts {
+        out.push(part.clone())
+    }
+    out
+}
+
+const UNTYPED_SAMPLES: [str; 10] = [
+    "3",
+    "1.25",
+    "true",
+    "True",
+    "FALSE",
+    "None",
+    "null",
+    "hello",
+    "\"q\"",
+    "[1, 2]",
+]
+
+test "argument_value_prefers_valid_json_without_a_declared_type" {
+    let untyped = j("{}")
+    assert arg_value_of("3", untyped) == j("3")
+    assert arg_value_of("1.25", untyped) == j("1.25")
+    assert arg_value_of("true", untyped) == j("true")
+    assert arg_value_of("null", untyped) == std.json.Value.Null
+    assert argument_value("\"q\"", .Some(untyped.clone())) == str_val("q")
+    assert arg_value_of("[1, 2]", untyped) == j("[1, 2]")
+    assert argument_value("{\"a\": 1}", .Some(untyped.clone())) == j("{\"a\": 1}")
+    assert arg_value_of("True", untyped) == str_val("True")
+    assert arg_value_of("FALSE", untyped) == str_val("FALSE")
+    assert arg_value_of("None", untyped) == str_val("None")
+    assert arg_value_of("hello", untyped) == str_val("hello")
+    assert argument_value("None", .None) == str_val("None")
+    assert argument_value("{\"a\": 1}", .None) == j("{\"a\": 1}")
+}
+
+test "argument_value_keeps_string_parameters_verbatim" {
+    let schema = j("{\"type\": \"string\"}")
+    for text in UNTYPED_SAMPLES {
+        assert arg_value_of(text, schema) == str_val(text)
+    }
+    assert argument_value("{\"a\": 1}", .Some(schema.clone())) == str_val("{\"a\": 1}")
+    assert arg_value_of("100000000000000000000", schema) == str_val("100000000000000000000")
+}
+
+test "argument_value_string_or_number_decodes_only_matching_non_strings" {
+    let schema = j("{\"type\": [\"string\", \"number\"]}")
+    assert arg_value_of("3", schema) == j("3")
+    assert arg_value_of("1.25", schema) == j("1.25")
+    assert arg_value_of("1e-5", schema) == j("1e-5")
+    assert arg_value_of("true", schema) == str_val("true")
+    assert arg_value_of("null", schema) == str_val("null")
+    assert arg_value_of("hello", schema) == str_val("hello")
+    assert argument_value("\"q\"", .Some(schema.clone())) == str_val("\"q\"")
+    assert arg_value_of("[1, 2]", schema) == str_val("[1, 2]")
+    assert arg_value_of("100000000000000000000", schema) == j("100000000000000000000")
+}
+
+test "argument_value_types_integers_and_booleans_by_schema" {
+    let int_schema = j("{\"type\": \"integer\"}")
+    assert arg_value_of("3", int_schema) == j("3")
+    assert arg_value_of("1.25", int_schema) == str_val("1.25")
+    assert arg_value_of("true", int_schema) == str_val("true")
+    assert arg_value_of("True", int_schema) == str_val("True")
+    assert arg_value_of("100000000000000000000", int_schema) == str_val("100000000000000000000")
+
+    let bool_schema = j("{\"type\": \"boolean\"}")
+    assert arg_value_of("true", bool_schema) == j("true")
+    assert arg_value_of("True", bool_schema) == j("true")
+    assert arg_value_of("FALSE", bool_schema) == j("false")
+    assert arg_value_of("3", bool_schema) == str_val("3")
+    assert arg_value_of("None", bool_schema) == str_val("None")
+
+    let null_schema = j("{\"type\": \"null\"}")
+    assert arg_value_of("None", null_schema) == std.json.Value.Null
+    assert arg_value_of("null", null_schema) == std.json.Value.Null
+    assert arg_value_of("3", null_schema) == str_val("3")
+}
+
+test "argument_value_honours_enum_const_and_unions" {
+    let enum_schema = j("{\"enum\": [\"1\", \"2\"]}")
+    for text in UNTYPED_SAMPLES {
+        assert arg_value_of(text, enum_schema) == str_val(text)
+    }
+
+    let const_schema = j("{\"const\": 7}")
+    assert arg_value_of("3", const_schema) == j("3")
+    assert arg_value_of("1.25", const_schema) == str_val("1.25")
+    assert arg_value_of("null", const_schema) == str_val("null")
+
+    let any_of = j("{\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}]}")
+    assert arg_value_of("null", any_of) == std.json.Value.Null
+    assert arg_value_of("None", any_of) == str_val("None")
+    assert arg_value_of("3", any_of) == str_val("3")
+
+    let one_of = j("{\"oneOf\": [{\"type\": \"integer\"}]}")
+    assert arg_value_of("3", one_of) == j("3")
+    assert arg_value_of("1.25", one_of) == str_val("1.25")
+
+    let all_of = j("{\"allOf\": [{\"type\": \"number\"}]}")
+    assert arg_value_of("3", all_of) == j("3")
+    assert arg_value_of("1.25", all_of) == j("1.25")
+    assert arg_value_of("100000000000000000000", all_of) == j("100000000000000000000")
+
+    let props = j("{\"properties\": {\"a\": {\"type\": \"string\"}}}")
+    assert argument_value("{\"a\": 1}", .Some(props.clone())) == j("{\"a\": 1}")
+    assert arg_value_of("3", props) == str_val("3")
+
+    let items = j("{\"items\": {\"type\": \"integer\"}}")
+    assert arg_value_of("[1, 2]", items) == j("[1, 2]")
+    assert arg_value_of("3", items) == str_val("3")
+}
+
+test "decode_python_literal_accepts_python_cased_boolean_and_none" {
+    let booleans = types_of(["boolean"])
+    let padded = types_of(["boolean"])
+    let true_literal = decode_python_literal("True", booleans)
+    assert true_literal == .Some(j("true"))
+    let padded_true = decode_python_literal(" True ", padded)
+    assert padded_true == .Some(j("true"))
+    let false_literal = decode_python_literal("false", booleans)
+    assert false_literal == .Some(j("false"))
+    let python_false = decode_python_literal("False", padded)
+    assert python_false == .Some(j("false"))
+    assert decode_python_literal("1", booleans) == .None
+
+    let nulls = types_of(["null"])
+    let none_literal = decode_python_literal("None", nulls)
+    assert none_literal == .Some(std.json.Value.Null)
+    assert decode_python_literal("null", nulls) == .None
+    assert decode_python_literal("None", booleans) == .None
+    let strings = types_of(["string"])
+    assert decode_python_literal("None", strings) == .None
+}
+
+test "declared_types_collects_every_admitted_type" {
+    let single: Vec<str> = Vec.new()
+    declared_types(j("{\"type\": \"string\"}"), mut single)
+    assert single == ["string"]
+
+    let several: Vec<str> = Vec.new()
+    declared_types(j("{\"type\": [\"number\", \"null\"]}"), mut several)
+    assert several == ["number", "null"]
+
+    let enumerated: Vec<str> = Vec.new()
+    declared_types(j("{\"enum\": [\"a\", 1, true, null]}"), mut enumerated)
+    assert enumerated == ["string", "integer", "boolean", "null"]
+
+    let untyped: Vec<str> = Vec.new()
+    declared_types(j("{\"properties\": {}, \"items\": {}, \"anyOf\": [{\"type\": \"string\"}]}"), mut untyped)
+    assert untyped == ["object", "array", "string"]
+
+    let constant: Vec<str> = Vec.new()
+    declared_types(j("{\"const\": 1.5}"), mut constant)
+    assert constant == ["number"]
+
+    let empty: Vec<str> = Vec.new()
+    declared_types(j("{\"description\": \"no type\"}"), mut empty)
+    assert empty.is_empty()
+}
+
+test "type_name_classifies_json_values" {
+    assert type_name(std.json.Value.Null) == "null"
+    assert type_name(j("true")) == "boolean"
+    assert type_name(j("1")) == "integer"
+    assert type_name(j("-1")) == "integer"
+    assert type_name(j("1.5")) == "number"
+    assert type_name(j("1e-5")) == "number"
+    assert type_name(j("\"s\"")) == "string"
+    assert type_name(j("[]")) == "array"
+    assert type_name(j("{}")) == "object"
+    // Wider than i64/u64: serde_json parses it as f64, so it reports as a number.
+    assert type_name(j("100000000000000000000")) == "number"
+    assert type_name(j("18446744073709551615")) == "integer"
+}
+
+test "value_matches_types_accepts_integers_where_a_number_is_declared" {
+    let numbers = types_of(["number"])
+    let integers = types_of(["integer"])
+    assert value_matches_types(j("1"), numbers)
+    assert value_matches_types(j("1.5"), numbers)
+    assert value_matches_types(j("1"), integers)
+    assert !value_matches_types(j("1.5"), integers)
+    assert !value_matches_types(j("100000000000000000000"), integers)
+    assert value_matches_types(j("100000000000000000000"), numbers)
+}
+
+test "value_matches_schema_checks_const_enum_and_unions" {
+    assert !value_matches_schema(j("1"), j("false"))
+    assert value_matches_schema(j("1"), j("true"))
+    assert value_matches_schema(j("1"), j("{\"description\": \"untyped\"}"))
+
+    assert value_matches_schema(j("7"), j("{\"const\": 7}"))
+    assert !value_matches_schema(j("8"), j("{\"const\": 7}"))
+    assert value_matches_schema(std.json.Value.Null, j("{\"const\": null}"))
+
+    assert value_matches_schema(j("\"1\""), j("{\"enum\": [\"1\", \"2\"]}"))
+    assert !value_matches_schema(j("\"3\""), j("{\"enum\": [\"1\", \"2\"]}"))
+
+    let all_of = j("{\"allOf\": [{\"type\": \"number\"}, {\"type\": \"integer\"}]}")
+    assert value_matches_schema(j("2"), all_of)
+    assert !value_matches_schema(j("2.5"), all_of)
+
+    assert value_matches_schema(j("2"), j("{\"anyOf\": []}"))
+    let one_of = j("{\"oneOf\": [{\"type\": \"string\"}, {\"type\": \"null\"}]}")
+    assert value_matches_schema(std.json.Value.Null, one_of)
+    assert !value_matches_schema(j("1"), one_of)
+}
+
+test "collect_required_keys_reads_required_and_all_of_branches" {
+    let required = std.Set.new<str>()
+    collect_required_keys(
+        j("{\"required\": [\"x\", 1, \"y\"], \"allOf\": [{\"required\": [\"z\"]}, {\"properties\": {}}]}"),
+        mut required,
+    )
+    assert required.len() == 3
+    assert required.contains("x")
+    assert required.contains("y")
+    assert required.contains("z")
+}
+
+test "tool_schemas_reads_wrapped_and_bare_tool_definitions" {
+    let tools = j(r#"[
+        {"type": "function", "function": {"name": "write_file", "parameters": {
+            "type": "object", "required": ["path", "content"],
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}},
+        {"name": "bare", "parameters": {"type": "object", "additionalProperties": {"type": "integer"}}},
+        {"type": "function", "function": {"name": "no_params"}},
+        {"type": "function", "function": {"name": "collect", "parameters": {
+            "allOf": [{"required": ["a"]}], "properties": {"a": {"type": "string"}}, "required": ["b"]}}},
+        "junk",
+        {"type": "function", "function": {"parameters": {}}}
+    ]"#)
+    let schemas = ToolSchemas.new(.Some(tools))
+    assert !schemas.is_empty()
+    assert schemas.tool("write_file").is_some()
+    assert schemas.tool("bare").is_some()
+    assert schemas.tool("no_params").is_some()
+    assert schemas.tool("collect").is_some()
+    assert schemas.tool("junk").is_none()
+    assert ToolSchemas.new(.None).is_empty()
+    assert ToolSchemas.new(.Some(j("[]"))).is_empty()
+
+    let write_file = schemas.tool("write_file") ?? ToolSchemas.new(.None).tool("missing") ?? ToolSchema.from_parameters(.None)
+    assert write_file.is_declared("path")
+    assert !write_file.is_declared("nope")
+    assert write_file.is_required("path")
+    assert write_file.is_required("content")
+    assert !write_file.is_required("nope")
+    assert write_file.parameter_schema("nope").is_none()
+
+    let bare = schemas.tool("bare") ?? ToolSchema.from_parameters(.None)
+    assert bare.parameter_schema("undeclared").is_some()
+    assert bare.parameter_schema("undeclared") == .Some(j("{\"type\": \"integer\"}"))
+
+    let no_params = schemas.tool("no_params") ?? ToolSchema.from_parameters(.None)
+    assert !no_params.is_declared("x")
+    assert !no_params.is_required("x")
+    assert no_params.parameter_schema("x").is_none()
+
+    let collect = schemas.tool("collect") ?? ToolSchema.from_parameters(.None)
+    assert collect.is_required("a")
+    assert collect.is_required("b")
+}
+
+test "tool_schema_accepts_arguments_gates_on_required_keys_and_types" {
+    let tools = j(r#"[
+        {"type": "function", "function": {"name": "write_file", "parameters": {
+            "type": "object", "required": ["path", "content"],
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}},
+        {"name": "bare", "parameters": {"type": "object", "additionalProperties": {"type": "integer"}}}
+    ]"#)
+    let schemas = ToolSchemas.new(.Some(tools))
+    let write_file = schemas.tool("write_file") ?? ToolSchema.from_parameters(.None)
+
+    let ok = std.Map.new<str, std.json.Value>()
+    ok.insert("path", str_val("docs.md"))
+    ok.insert("content", str_val("hi"))
+    assert write_file.accepts_arguments(ok)
+
+    let missing = std.Map.new<str, std.json.Value>()
+    missing.insert("path", str_val("docs.md"))
+    assert !write_file.accepts_arguments(missing)
+
+    let wrong_type = std.Map.new<str, std.json.Value>()
+    wrong_type.insert("path", j("1"))
+    wrong_type.insert("content", str_val("hi"))
+    assert !write_file.accepts_arguments(wrong_type)
+
+    let extra = std.Map.new<str, std.json.Value>()
+    extra.insert("path", str_val("p"))
+    extra.insert("content", str_val("c"))
+    extra.insert("extra", j("[1]"))
+    assert write_file.accepts_arguments(extra)
+
+    let bare = schemas.tool("bare") ?? ToolSchema.from_parameters(.None)
+    let integer_extra = std.Map.new<str, std.json.Value>()
+    integer_extra.insert("n", j("3"))
+    assert bare.accepts_arguments(integer_extra)
+    let string_extra = std.Map.new<str, std.json.Value>()
+    string_extra.insert("n", str_val("three"))
+    assert !bare.accepts_arguments(string_extra)
+}
+
+fn tool_call(id: str, name: str, arguments: std.json.Value) -> ToolCall {
+    ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() }
+}
+
+fn sample_calls() -> Vec<ToolCall> {
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(tool_call(
+        "call_0",
+        "write_file",
+        j(r#"{"path": "docs.md", "content": "line1\n\"q\"", "n": 1, "f": 1.25, "items": [1, 2], "ok": true, "none": null}"#),
+    ))
+    calls.push(tool_call("call_1", "empty", j("{}")))
+    calls
+}
+
+test "tool_calls_to_openai_reencodes_arguments_as_json_text" {
+    let encoded = std.json.Value.encode(tool_calls_to_openai(sample_calls()))
+    let expected = "[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"docs.md\\\",\\\"content\\\":\\\"line1\\\\n\\\\\\\"q\\\\\\\"\\\",\\\"n\\\":1,\\\"f\\\":1.25,\\\"items\\\":[1,2],\\\"ok\\\":true,\\\"none\\\":null}\"}},{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"empty\",\"arguments\":\"{}\"}}]"
+    assert encoded == expected
+    assert std.json.Value.encode(tool_calls_to_openai([])) == "[]"
+}
+
+test "tool_calls_to_anthropic_keeps_arguments_as_structured_input" {
+    let items = std.buf.new<std.json.Value>()
+    for value in tool_calls_to_anthropic(sample_calls()) {
+        items.push(value.clone())
+    }
+    let encoded = std.json.Value.encode(std.json.Value.List { items })
+    let expected = "[{\"type\":\"tool_use\",\"id\":\"call_0\",\"name\":\"write_file\",\"input\":{\"path\":\"docs.md\",\"content\":\"line1\\n\\\"q\\\"\",\"n\":1,\"f\":1.25,\"items\":[1,2],\"ok\":true,\"none\":null}},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"empty\",\"input\":{}}]"
+    assert encoded == expected
+    assert tool_calls_to_anthropic([]).is_empty()
+}

@@ -1,0 +1,668 @@
+/// Port of 1337-engine's `src/api/parser/qwen_xml.rs`: grammar and parameter parsing for the
+/// Qwen reasoning and line-delimited <tool_call> XML output format.
+namespace qwen_xml
+
+const THINK_CLOSE: str = "</think>"
+const TOOL_CALL_OPEN: str = "<tool_call>"
+const TOOL_CALL_CLOSE: str = "</tool_call>"
+const FUNCTION_OPEN: str = "<function="
+const FUNCTION_CLOSE: str = "</function>"
+const PARAMETER_OPEN: str = "<parameter="
+const PARAMETER_CLOSE: str = "</parameter>"
+const PARAMETER_CLOSE_PREFIX: str = "</parameter"
+// Longest closing sequence in text fallback: `</function>\r\n</tool_call>`.
+const CALL_END_MAX_LEN: u64 = 25
+
+@derive(Copy, std.Eq)
+pub enum Thinking {
+    Enabled
+    Disabled
+}
+
+@derive(std.Eq)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: std.json.Value
+}
+
+@derive(std.Eq)
+pub struct ResponseDelta {
+    pub reasoning: str
+    pub content: str
+    pub calls: Vec<ToolCall>
+}
+
+pub fn ResponseDelta.empty() -> ResponseDelta {
+    ResponseDelta { reasoning: "", content: "", calls: Vec.new() }
+}
+
+pub fn ResponseDelta.extend(mut d: ResponseDelta, other: ResponseDelta) {
+    std.text.push(mut d.reasoning, other.reasoning)
+    std.text.push(mut d.content, other.content)
+    std.Vec.append_cloned(mut d.calls, other.calls)
+}
+
+@derive(Copy, std.Eq)
+pub enum TokenKind {
+    Normal
+    Special
+    SilentControl
+}
+
+struct AddedToken {
+    text: str
+    kind: TokenKind
+}
+
+/// Stands in for the tokenizer's added-token table: ids 256+ in the order added.
+pub struct Vocab {
+    added: Vec<AddedToken>
+}
+
+pub fn Vocab.new() -> Vocab {
+    Vocab { added: Vec.new() }
+}
+
+pub fn Vocab.add(mut v: Vocab, text: str, kind: TokenKind) {
+    v.added.push(move AddedToken { text: text.clone(), kind })
+}
+
+pub fn Vocab.special_id(v: Vocab, lit: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < v.added.len() {
+        if v.added[i].text == lit {
+            return Option.Some(256 + i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn Vocab.token_kind(v: Vocab, id: u64) -> TokenKind {
+    if id < 256 {
+        return TokenKind.Normal
+    }
+    let idx = id - 256
+    if idx < v.added.len() {
+        return v.added[idx].kind
+    }
+    TokenKind.Normal
+}
+
+@derive(Copy)
+struct Tokens {
+    think_close: Option<u64>
+    tool_open: Option<u64>
+    tool_close: Option<u64>
+}
+
+fn special_of(tok: Vocab, lit: str) -> Option<u64> {
+    match tok.special_id(lit) {
+        .Some(id) => {
+            if tok.token_kind(id) == TokenKind.Special { Option.Some(id) } else { Option.None }
+        }
+        .None => { Option.None }
+    }
+}
+
+fn Tokens.from_vocab(tok: Vocab) -> Tokens {
+    Tokens {
+        think_close: special_of(tok, THINK_CLOSE)
+        tool_open: special_of(tok, TOOL_CALL_OPEN)
+        tool_close: special_of(tok, TOOL_CALL_CLOSE)
+    }
+}
+
+fn Tokens.empty() -> Tokens {
+    Tokens { think_close: Option.None, tool_open: Option.None, tool_close: Option.None }
+}
+
+fn Tokens.has_tool_tokens(t: Tokens) -> bool {
+    match t.tool_open {
+        .Some(open_id) => {
+            match t.tool_close {
+                .Some(close_id) => { open_id != close_id }
+                .None => { false }
+            }
+        }
+        .None => { false }
+    }
+}
+
+fn strip_pre(s: str, prefix: str) -> Option<str> {
+    match try std.text.strip_prefix(s, prefix) {
+        .Ok(rest) => { Option.Some(rest) }
+        .Err(_) => { Option.None }
+    }
+}
+
+fn strip_suf(s: str, suffix: str) -> Option<str> {
+    match try std.text.strip_suffix(s, suffix) {
+        .Ok(rest) => { Option.Some(rest) }
+        .Err(_) => { Option.None }
+    }
+}
+
+@derive(Copy, std.Eq)
+enum HeaderMatch {
+    Matched { len: u64 }
+    NeedMore
+    NotHeader
+}
+
+fn match_function_header(after_open: str) -> HeaderMatch {
+    if std.text.starts_with(after_open, "\n<function=") {
+        return HeaderMatch.Matched { len: 11 }
+    }
+    if std.text.starts_with(after_open, "\r\n<function=") {
+        return HeaderMatch.Matched { len: 12 }
+    }
+    if std.text.starts_with("\n<function=", after_open) || std.text.starts_with("\r\n<function=", after_open) {
+        return HeaderMatch.NeedMore
+    }
+    HeaderMatch.NotHeader
+}
+
+/// Length of the trailing suffix of `text` that could be the start of <tool_call>.
+fn partial_open_len(text: str) -> u64 {
+    match try std.text.rfind(text, "<") {
+        .Ok(at) => {
+            let tail = text[at..].clone()
+            if std.text.starts_with(TOOL_CALL_OPEN, tail) {
+                return tail.len()
+            }
+            0
+        }
+        .Err(_) => { 0 }
+    }
+}
+
+/// Extract NAME from the remainder of a <function=NAME> line (before the newline).
+fn parse_function_name(line: str) -> Option<str> {
+    let no_cr = match strip_suf(line, "\r") {
+        .Some(v) => { v }
+        .None => { line.clone() }
+    }
+    match strip_suf(no_cr, ">") {
+        .Some(body) => {
+            let name = std.text.trim(body)
+            if name.is_empty() {
+                return Option.None
+            }
+            if std.text.contains(name, "<") || std.text.contains(name, ">") {
+                return Option.None
+            }
+            Option.Some(name)
+        }
+        .None => { Option.None }
+    }
+}
+
+fn parse_function_line(line: str) -> Option<str> {
+    match strip_pre(line, FUNCTION_OPEN) {
+        .Some(rest) => { parse_function_name(rest) }
+        .None => { Option.None }
+    }
+}
+
+fn parse_parameter_line(line: str) -> Option<str> {
+    match strip_pre(line, PARAMETER_OPEN) {
+        .Some(rest) => {
+            match strip_suf(rest, ">") {
+                .Some(inner) => {
+                    let key = std.text.trim(inner)
+                    if key.is_empty() {
+                        return Option.None
+                    }
+                    if std.text.contains(key, "<") || std.text.contains(key, ">") {
+                        return Option.None
+                    }
+                    Option.Some(key)
+                }
+                .None => { Option.None }
+            }
+        }
+        .None => { Option.None }
+    }
+}
+
+@derive(Copy)
+struct CallEnd {
+    start: u64
+    end: u64
+}
+
+/// Find the first </function>\r?\n</tool_call> closing sequence in `body` at or after
+/// `search_from`, requiring </function> to begin on its own line.
+fn find_call_end(body: str, search_from: u64) -> Option<CallEnd> {
+    let pos = search_from
+    let result: Option<CallEnd> = Option.None
+    let searching = true
+    let body_len = body.len()
+    while searching {
+        if pos >= body_len {
+            searching = false
+        } else {
+            match try std.text.find_from(body, FUNCTION_CLOSE, pos) {
+                .Ok(at) => {
+                    let at_line_start = at == 0 || std.text.byte(body, at - 1) == 10
+                    let after_fn = at + FUNCTION_CLOSE.len()
+                    let nl_len: u64 = 0
+                    let after_nl: Option<str> = Option.None
+                    if at_line_start {
+                        let rest = body[after_fn..].clone()
+                        match strip_pre(rest, "\r\n") {
+                            .Some(v) => {
+                                nl_len = 2
+                                after_nl = Option.Some(v)
+                            }
+                            .None => {
+                                match strip_pre(rest, "\n") {
+                                    .Some(v) => {
+                                        nl_len = 1
+                                        after_nl = Option.Some(v)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                    let hit = false
+                    if after_nl is .Some(rest2) {
+                        if std.text.starts_with(rest2, TOOL_CALL_CLOSE) {
+                            hit = true
+                            result = Option.Some(CallEnd {
+                                start: at
+                                end: after_fn + nl_len + TOOL_CALL_CLOSE.len()
+                            })
+                        }
+                    }
+                    if hit {
+                        searching = false
+                    } else {
+                        pos = after_fn
+                    }
+                }
+                .Err(_) => { searching = false }
+            }
+        }
+    }
+    result
+}
+
+@derive(Copy, std.Eq)
+enum ParseMode {
+    Strict
+    Repair
+    RepairSplit
+}
+
+struct Param {
+    key: str
+    raw: str
+}
+
+struct ParsedParams {
+    values: Vec<Param>
+    embedded: std.Set<str>
+}
+
+fn ends_parameter(lines: [str], index: u64) -> bool {
+    let i = index
+    while i < lines.len() && std.text.trim(lines[i]).is_empty() {
+        i += 1
+    }
+    i == lines.len() || parse_parameter_line(lines[i]).is_some()
+}
+
+fn close_unterminated(key: str, value_lines: Vec<str>, mode: ParseMode, mut values: Vec<Param>) -> bool {
+    if mode == ParseMode.Strict {
+        return false
+    }
+    if value_lines.is_empty() {
+        return false
+    }
+    let last = value_lines[value_lines.len() - 1]
+    if std.text.starts_with(last, "</") || std.Vec.contains(value_lines, TOOL_CALL_OPEN) {
+        return false
+    }
+    values.push(move Param { key: key.clone(), raw: std.text.join(value_lines, "\n") })
+    true
+}
+
+/// Parse parameter lines from a single function body.
+fn parse_parameter_lines(lines: [str], mode: ParseMode, is_split_candidate: str -> bool) -> Option<ParsedParams> {
+    let values: Vec<Param> = Vec.new()
+    let seen = std.Set.new<str>()
+    let embedded = std.Set.new<str>()
+    let active: Option<str> = Option.None
+    let value_lines: Vec<str> = Vec.new()
+    let index: u64 = 0
+    while index < lines.len() {
+        let line = lines[index]
+        match active.clone() {
+            .None => {
+                match parse_parameter_line(line) {
+                    .Some(next_key) => {
+                        active = Option.Some(next_key)
+                        value_lines.clear()
+                    }
+                    .None => {
+                        if !std.text.trim(line).is_empty() {
+                            return Option.None
+                        }
+                    }
+                }
+            }
+            .Some(key) => {
+                if line == PARAMETER_CLOSE && (mode != ParseMode.Strict || ends_parameter(lines, index + 1)) {
+                    values.push(move Param { key: key.clone(), raw: std.text.join(value_lines, "\n") })
+                    seen.insert(key.clone())
+                    active = Option.None
+                    value_lines.clear()
+                } else if mode != ParseMode.Strict && std.text.starts_with(line, PARAMETER_CLOSE_PREFIX) && ends_parameter(lines, index + 1) {
+                    if value_lines.is_empty() {
+                        return Option.None
+                    }
+                    values.push(move Param { key: key.clone(), raw: std.text.join(value_lines, "\n") })
+                    seen.insert(key.clone())
+                    active = Option.None
+                    value_lines.clear()
+                } else {
+                    let next_opt = parse_parameter_line(line)
+                    let split = false
+                    if next_opt is .Some(next_key) {
+                        if next_key != key && is_split_candidate(next_key.clone()) && !seen.contains(next_key.clone()) {
+                            if mode == ParseMode.RepairSplit {
+                                if !close_unterminated(key, value_lines, mode, mut values) {
+                                    return Option.None
+                                }
+                                seen.insert(key.clone())
+                                active = Option.Some(next_key)
+                                value_lines.clear()
+                                split = true
+                            } else {
+                                embedded.insert(next_key)
+                            }
+                        }
+                    }
+                    if !split {
+                        value_lines.push(line.clone())
+                    }
+                }
+            }
+        }
+        index += 1
+    }
+    match active {
+        .Some(key) => {
+            if !close_unterminated(key, value_lines, mode, mut values) {
+                return Option.None
+            }
+            seen.insert(key)
+        }
+        .None => {}
+    }
+    let remaining = std.Set.new<str>()
+    for k in embedded.items_view() {
+        if !seen.contains(k.clone()) {
+            remaining.insert(k.clone())
+        }
+    }
+    Option.Some(ParsedParams { values, embedded: remaining })
+}
+
+fn object_of(arguments: std.Map<str, std.json.Value>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let ks = std.Map.keys_view(arguments)
+    let vs = std.Map.values_view(arguments)
+    let i: u64 = 0
+    while i < ks.len() {
+        keys.push(ks[i].clone())
+        values.push(vs[i].clone())
+        i += 1
+    }
+    std.json.Value.Object { keys, values }
+}
+
+fn empty_object() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+fn decode_arguments(params: Vec<Param>, schema: Option<ToolSchema>) -> std.Map<str, std.json.Value> {
+    let arguments = std.Map.with_capacity<str, std.json.Value>(params.len())
+    for p in params {
+        let param_schema: Option<std.json.Value> = Option.None
+        if schema is .Some(tool_schema) {
+            param_schema = tool_schema.parameter_schema(p.key)
+        }
+        arguments.insert(p.key.clone(), argument_value(p.raw, param_schema))
+    }
+    arguments
+}
+
+fn split_body_lines(normalized: str) -> Vec<str> {
+    let lines = normalized.split("\n")
+    let n = lines.len()
+    if n > 0 {
+        if lines[n - 1].is_empty() {
+            lines.truncate(n - 1)
+        }
+    }
+    lines
+}
+
+fn schema_declares(schema: Option<ToolSchema>, key: str) -> bool {
+    if schema is .Some(s) {
+        return s.is_declared(key)
+    }
+    false
+}
+
+fn schema_requires(schema: Option<ToolSchema>, key: str) -> bool {
+    if schema is .Some(s) {
+        return s.is_required(key)
+    }
+    false
+}
+
+fn finalize_parsed(lines: [str], parsed: ParsedParams, schema: Option<ToolSchema>) -> std.json.Value {
+    if schema is .Some(tool_schema) {
+        let unopened = std.Set.new<str>()
+        for k in parsed.embedded.items_view() {
+            if schema_requires(schema, k) {
+                unopened.insert(k.clone())
+            }
+        }
+        if !unopened.is_empty() {
+            let split = parse_parameter_lines(lines, ParseMode.RepairSplit) { k => unopened.contains(k.clone()) }
+            if split is .Some(s) {
+                let candidate = decode_arguments(s.values, Option.Some(tool_schema.clone()))
+                if tool_schema.accepts_arguments(candidate) {
+                    return object_of(candidate)
+                }
+            }
+        }
+    }
+    object_of(decode_arguments(parsed.values, schema))
+}
+
+fn parse_function_arguments_strict(body: str, schema: Option<ToolSchema>) -> Option<std.json.Value> {
+    if std.text.trim(body).is_empty() {
+        return Option.Some(empty_object())
+    }
+    let normalized = std.text.replace(body, "\r\n", "\n")
+    let lines = split_body_lines(normalized)
+    let parsed = parse_parameter_lines(lines.view_of(), ParseMode.Strict) { k => schema_declares(schema, k) }
+    match parsed {
+        .Some(p) => { Option.Some(finalize_parsed(lines.view_of(), p, schema)) }
+        .None => { Option.None }
+    }
+}
+
+fn parse_function_arguments_repair(body: str, schema: Option<ToolSchema>) -> Option<std.json.Value> {
+    if std.text.trim(body).is_empty() {
+        return Option.Some(empty_object())
+    }
+    let normalized = std.text.replace(body, "\r\n", "\n")
+    let lines = split_body_lines(normalized)
+    let repaired = parse_parameter_lines(lines.view_of(), ParseMode.Repair) { k => schema_declares(schema, k) }
+    if repaired is .Some(p) {
+        return Option.Some(finalize_parsed(lines.view_of(), p, schema))
+    }
+    let split = parse_parameter_lines(lines.view_of(), ParseMode.RepairSplit) { k => schema_declares(schema, k) }
+    match split {
+        .Some(s) => { Option.Some(object_of(decode_arguments(s.values, schema))) }
+        .None => { Option.None }
+    }
+}
+
+fn parse_function_arguments(body: str, schema: Option<ToolSchema>) -> Option<std.json.Value> {
+    match parse_function_arguments_strict(body, schema) {
+        .Some(v) => { Option.Some(v) }
+        .None => { parse_function_arguments_repair(body, schema) }
+    }
+}
+
+@derive(std.Eq)
+pub struct CallArgs {
+    pub name: str
+    pub arguments: std.json.Value
+}
+
+struct Section {
+    name: str
+    lines: Vec<str>
+}
+
+/// Fallback for a <tool_call> block holding several <function=...> sections separated by
+/// standalone </function> + <function=NAME> lines outside parameters.
+fn parse_multi_function_block(first_name: str, body: str, schemas: ToolSchemas) -> Option<Vec<CallArgs>> {
+    let normalized = std.text.replace(body, "\r\n", "\n")
+    let lines = split_body_lines(normalized)
+    let sections: Vec<Section> = Vec.new()
+    let current_name = first_name.clone()
+    let current_lines: Vec<str> = Vec.new()
+    let in_param = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if in_param {
+            if line == PARAMETER_CLOSE {
+                in_param = false
+            }
+            current_lines.push(line.clone())
+            i += 1
+        } else if line == FUNCTION_CLOSE {
+            let next = i + 1
+            while next < lines.len() && std.text.trim(lines[next]).is_empty() {
+                next += 1
+            }
+            if next >= lines.len() {
+                return Option.None
+            }
+            match parse_function_line(lines[next]) {
+                .Some(next_name) => {
+                    let prev = current_name
+                    current_name = next_name
+                    sections.push(move Section { name: prev, lines: std.mem.take(mut current_lines) })
+                    i = next + 1
+                }
+                .None => { return Option.None }
+            }
+        } else {
+            if parse_parameter_line(line).is_some() {
+                in_param = true
+            }
+            current_lines.push(line.clone())
+            i += 1
+        }
+    }
+    sections.push(move Section { name: current_name, lines: std.mem.take(mut current_lines) })
+    if sections.len() < 2 {
+        return Option.None
+    }
+    let calls: Vec<CallArgs> = Vec.new()
+    for sec in sections {
+        let fn_body = std.text.join(sec.lines, "\n")
+        let schema = schemas.tool(sec.name)
+        match parse_function_arguments(fn_body, schema) {
+            .Some(args) => {
+                calls.push(move CallArgs { name: sec.name.clone(), arguments: args })
+            }
+            .None => { return Option.None }
+        }
+    }
+    Option.Some(calls)
+}
+
+/// Read the calls of a <tool_call> block in checkpoint-first order: strict single-function
+/// grammar, then multi-function block, then repair.
+fn parse_block_calls(first_name: str, body: str, schemas: ToolSchemas) -> Option<Vec<CallArgs>> {
+    let own = schemas.tool(first_name)
+    match parse_function_arguments_strict(body, own) {
+        .Some(args) => {
+            let calls: Vec<CallArgs> = Vec.new()
+            calls.push(move CallArgs { name: first_name.clone(), arguments: args })
+            return Option.Some(calls)
+        }
+        .None => {}
+    }
+    match parse_multi_function_block(first_name, body, schemas) {
+        .Some(multi) => { return Option.Some(multi) }
+        .None => {}
+    }
+    let own2 = schemas.tool(first_name)
+    match parse_function_arguments_repair(body, own2) {
+        .Some(args) => {
+            let calls: Vec<CallArgs> = Vec.new()
+            calls.push(move CallArgs { name: first_name.clone(), arguments: args })
+            Option.Some(calls)
+        }
+        .None => { Option.None }
+    }
+}
+
+fn parse_token_block(inner: str, schemas: ToolSchemas) -> Option<Vec<CallArgs>> {
+    let after_open = match strip_pre(inner, "\r\n") {
+        .Some(v) => { v }
+        .None => {
+            match strip_pre(inner, "\n") {
+                .Some(v) => { v }
+                .None => { return Option.None }
+            }
+        }
+    }
+    let after_fn = match strip_pre(after_open, FUNCTION_OPEN) {
+        .Some(v) => { v }
+        .None => { return Option.None }
+    }
+    let nl = match try std.text.find(after_fn, "\n") {
+        .Ok(pos) => { pos }
+        .Err(_) => { return Option.None }
+    }
+    let name = match parse_function_name(after_fn[0..nl].clone()) {
+        .Some(v) => { v }
+        .None => { return Option.None }
+    }
+    let rest = after_fn[nl + 1..].clone()
+    let without_nl = match strip_suf(rest, "\r\n") {
+        .Some(v) => { v }
+        .None => {
+            match strip_suf(rest, "\n") {
+                .Some(v) => { v }
+                .None => { return Option.None }
+            }
+        }
+    }
+    let before_close = match strip_suf(without_nl, FUNCTION_CLOSE) {
+        .Some(v) => { v }
+        .None => { return Option.None }
+    }
+    if !before_close.is_empty() && !std.text.ends_with(before_close, "\n") {
+        return Option.None
+    }
+    parse_block_calls(name, before_close, schemas)
+}

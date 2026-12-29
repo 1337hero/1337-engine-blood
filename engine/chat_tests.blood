@@ -1,0 +1,142 @@
+namespace engine.chat
+
+fn j(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+fn empty_kwargs() -> std.json.Value {
+    j("{}")
+}
+
+fn render(tmpl: ChatTemplate, messages: std.json.Value, kwargs: std.json.Value) -> str {
+    match try tmpl.render(messages, .None, kwargs) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "qwen4 renders thinking and off modes" {
+    let tmpl = ChatTemplate.qwen4()
+    let msgs = j("[{\"role\":\"user\",\"content\":\"Hi\"}]")
+    let high = render(tmpl, msgs, empty_kwargs())
+    assert high == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+
+    let off = render(tmpl, msgs, j("{\"enable_thinking\":false}"))
+    assert off == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}
+
+test "qwen38 renders thinking and effort modes" {
+    let tmpl = ChatTemplate.qwen38()
+    let msgs = j("[{\"role\":\"user\",\"content\":\"Hi\"}]")
+    let high = render(tmpl, msgs, empty_kwargs())
+    assert high == "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+    let low = render(tmpl, msgs, j("{\"reasoning_effort\":\"low\"}"))
+    assert low == "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+    let medium = render(tmpl, msgs, j("{\"reasoning_effort\":\"medium\"}"))
+    assert medium == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+    let off = render(tmpl, msgs, j("{\"enable_thinking\":false}"))
+    assert off == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+    let bogus = try tmpl.render(j("[{\"role\":\"user\",\"content\":\"Hi\"}]"), .None, j("{\"reasoning_effort\":\"huge\"}"))
+    assert bogus is .Err(_)
+}
+
+test "qwen38 renders system and multi-turn thinking" {
+    let tmpl = ChatTemplate.qwen38()
+    let msgs = j("[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"First question\"},{\"role\":\"assistant\",\"content\":\"First answer\",\"reasoning_content\":\"I should answer shortly\"},{\"role\":\"user\",\"content\":\"Second question\"}]")
+    let keep = render(tmpl, msgs, empty_kwargs())
+    assert keep.contains("<|im_start|>system\nReasoning effort is set to xhigh")
+    assert keep.contains("\n\nBe brief.<|im_end|>")
+    assert keep.contains("<|im_start|>assistant\n<think>\nI should answer shortly\n</think>\n\nFirst answer<|im_end|>")
+
+    let stripped = render(tmpl, msgs, j("{\"preserve_thinking\":false}"))
+    assert !stripped.contains("I should answer shortly")
+    assert stripped.contains("<|im_start|>assistant\nFirst answer<|im_end|>")
+
+    let system_not_first = j("[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"system\",\"content\":\"Nope\"}]")
+    assert (try tmpl.render(system_not_first, .None, empty_kwargs())) is .Err(_)
+}
+
+test "qwen38 renders tool calls and tool responses" {
+    let tmpl = ChatTemplate.qwen38()
+    let tools = j("[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]")
+    let msgs = j("[{\"role\":\"user\",\"content\":\"Weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"Sunny, 22C\"}]")
+    let rendered = match try tmpl.render(msgs, .Some(tools), empty_kwargs()) {
+        .Ok(text) => text
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert rendered.contains("# Tools\n\nYou have access to the following functions:\n\n<tools>")
+    assert rendered.contains("{\"type\": \"function\", \"function\": {\"name\": \"get_weather\"")
+    assert rendered.contains("</IMPORTANT><|im_end|>\n")
+    assert rendered.contains("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>")
+    assert rendered.contains("<|im_start|>user\n<tool_response>\nSunny, 22C\n</tool_response><|im_end|>\n")
+    assert rendered.ends_with("<|im_start|>assistant\n<think>\n")
+}
+
+test "qwen38 trims whitespace-only content and validates thinking" {
+    let tmpl = ChatTemplate.qwen38()
+    let msgs = j("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"  \"},{\"type\":\"text\",\"text\":\"\\n  hello  \\n\"},{\"type\":\"text\",\"text\":\" \\t \"}]}]")
+    let rendered = render(tmpl, msgs, empty_kwargs())
+    assert rendered.contains("<|im_start|>user\nhello<|im_end|>\n")
+
+    let ws_sys = j("[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\" \"},{\"type\":\"text\",\"text\":\"\\n\"},{\"type\":\"text\",\"text\":\"\\t\"}]},{\"role\":\"user\",\"content\":\"Hi\"}]")
+    let off = render(tmpl, ws_sys, j("{\"enable_thinking\":false}"))
+    assert off.starts_with("<|im_start|>user\nHi<|im_end|>\n")
+
+    let bad_string = try tmpl.render(msgs, .None, j("{\"enable_thinking\":\"false\"}"))
+    assert bad_string is .Err(_)
+    let bad_number = try tmpl.render(msgs, .None, j("{\"enable_thinking\":0}"))
+    assert bad_number is .Err(_)
+}
+
+test "chat template routing reads model config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("chat-routing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let config_path = tmp.join("config.json")?
+        let cfg_path = tmp.join("tokenizer_config.json")?
+
+        std.sys.Fs.write(config_path, std.bytes.of_str("{\"model_type\":\"qwen4_moe\"}"))?
+        assert ChatTemplate.from_model_dir(tmp.path())?.protocol() is .Qwen4
+
+        std.sys.Fs.write(config_path, std.bytes.of_str("{\"model_type\":\"qwen3_5\"}"))?
+        std.sys.Fs.write(
+            cfg_path,
+            std.bytes.of_str("{\"chat_template\":\"Reasoning effort is set to xhigh\"}")
+        )?
+        assert ChatTemplate.from_model_dir(tmp.path())?.protocol() is .Qwen38
+
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("{\"chat_template\":\"stock\"}"))?
+        assert (try ChatTemplate.from_model_dir(tmp.path())) is .Err(_)
+
+        std.sys.Fs.write(config_path, std.bytes.of_str("{\"model_type\":\"llama\"}"))?
+        assert (try ChatTemplate.from_model_dir(tmp.path())) is .Err(_)
+    }
+}
+test "python-style JSON formatting matches the Rust oracle" {
+    assert py_json_dumps(j("{\"a\":[1,true,\"x\"]}")) == "{\"a\": [1, true, \"x\"]}"
+    assert py_json_dumps(j("1e2")) == "100.0"
+    assert py_json_dumps(j("1.00")) == "1.0"
+    assert py_json_dumps(j("-0")) == "-0.0"
+    assert py_json_dumps(j("0.000001")) == "1e-6"
+    assert py_json_dumps(j("1e-5")) == "0.00001"
+    assert py_json_dumps(j("1.2e-5")) == "0.000012"
+    assert py_json_dumps(j("1e20")) == "1e+20"
+    assert py_json_dumps(j("12345678901234567890")) == "12345678901234567890"
+    assert compact_json(j("[1,{\"x\":1e-5}]")) == "[1,{\"x\":0.00001}]"
+}

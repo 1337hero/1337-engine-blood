@@ -1,0 +1,486 @@
+/// The streaming half of the qwen_xml port: reasoning phase, token-ID and text-fallback tool
+/// call scanning, and the `Parser` state machine.
+namespace qwen_xml
+
+enum ThinkPhase {
+    TokenId { close_id: u64, pending_ws: str }
+    TextScan { buf: str }
+    Done { skip_blank: bool }
+}
+
+enum ToolScanState {
+    Outside
+    InTokenBlock { raw: str, open_len: u64 }
+    ReadingName { raw: str, name_start: u64 }
+    InBody { raw: str, name_range_start: u64, name_range_end: u64, body_start: u64, scanned_to: u64 }
+}
+
+/// Unified reasoning + tool-call parser for Qwen3.5/3.6/3.8/4.
+pub struct Parser {
+    tokens: Tokens
+    think: ThinkPhase
+    schemas: ToolSchemas
+    tool_state: ToolScanState
+    buf: str
+    after_call: bool
+    held_space: str
+    next_id: u64
+}
+
+pub fn Parser.new(tok: Vocab, thinking: Thinking, move schemas: ToolSchemas) -> Parser {
+    Parser.with_tokens(Tokens.from_vocab(tok), thinking, move schemas)
+}
+
+pub fn Parser.text_only(thinking: Thinking, move schemas: ToolSchemas) -> Parser {
+    Parser.with_tokens(Tokens.empty(), thinking, move schemas)
+}
+
+fn Parser.with_tokens(tokens: Tokens, thinking: Thinking, move schemas: ToolSchemas) -> Parser {
+    let think = match thinking {
+        .Disabled => { ThinkPhase.Done { skip_blank: false } }
+        .Enabled => {
+            match tokens.think_close {
+                .Some(close_id) => { ThinkPhase.TokenId { close_id, pending_ws: "" } }
+                .None => { ThinkPhase.TextScan { buf: "" } }
+            }
+        }
+    }
+    Parser {
+        tokens
+        think
+        schemas
+        tool_state: ToolScanState.Outside
+        buf: ""
+        after_call: false
+        held_space: ""
+        next_id: 0
+    }
+}
+
+pub fn Parser.push_text(mut p: Parser, chunk: str) -> ResponseDelta {
+    let out = ResponseDelta.empty()
+    if chunk.is_empty() {
+        return out
+    }
+    let answer: Option<str> = Option.None
+    let phase = std.mem.replace(mut p.think, move ThinkPhase.Done { skip_blank: false })
+    match phase {
+        .TokenId { close_id, pending_ws } => {
+            let pw = pending_ws
+            push_reasoning_with_ws_hold(mut pw, chunk, mut out)
+            p.think = ThinkPhase.TokenId { close_id, pending_ws: pw }
+        }
+        .TextScan { buf } => {
+            let joined = std.text.concat(buf, chunk)
+            match try std.text.find(joined, THINK_CLOSE) {
+                .Ok(pos) => {
+                    let head = std.text.trim_end(joined[0..pos].clone())
+                    std.text.push(mut out.reasoning, head)
+                    let tail_start = pos + THINK_CLOSE.len()
+                    let tail = std.text.trim_start(joined[tail_start..].clone())
+                    let skip_blank = tail.is_empty()
+                    p.think = ThinkPhase.Done { skip_blank }
+                    if !tail.is_empty() {
+                        answer = Option.Some(tail)
+                    }
+                }
+                .Err(_) => {
+                    let back = THINK_CLOSE.len() - 1
+                    let limit = joined.len()
+                    let raw_end = if limit > back { limit - back } else { 0 }
+                    let safe_end = std.text.floor_char_boundary(joined, raw_end)
+                    let emit_end = std.text.len(std.text.trim_end(joined[0..safe_end].clone()))
+                    if emit_end > 0 {
+                        std.text.push(mut out.reasoning, joined[0..emit_end].clone())
+                        p.think = ThinkPhase.TextScan { buf: joined[emit_end..].clone() }
+                    } else {
+                        p.think = ThinkPhase.TextScan { buf: joined }
+                    }
+                }
+            }
+        }
+        .Done { skip_blank } => {
+            let trimmed = if skip_blank { std.text.trim_start(chunk) } else { chunk.clone() }
+            p.think = ThinkPhase.Done { skip_blank: skip_blank && trimmed.is_empty() }
+            if !trimmed.is_empty() {
+                p.feed_tool_text(trimmed, mut out)
+            }
+        }
+    }
+    match answer {
+        .Some(a) => { p.feed_tool_text(a, mut out) }
+        .None => {}
+    }
+    out
+}
+
+pub fn Parser.push_special(mut p: Parser, id: u64, text: str) -> ResponseDelta {
+    let out = ResponseDelta.empty()
+    let phase = std.mem.replace(mut p.think, move ThinkPhase.Done { skip_blank: false })
+    match phase {
+        .TokenId { close_id, pending_ws } => {
+            if id == close_id {
+                p.think = ThinkPhase.Done { skip_blank: true }
+                return out
+            }
+            let pw = pending_ws
+            if !text.is_empty() {
+                push_reasoning_with_ws_hold(mut pw, text, mut out)
+            }
+            p.think = ThinkPhase.TokenId { close_id, pending_ws: pw }
+            return out
+        }
+        .TextScan { buf } => {
+            p.think = ThinkPhase.TextScan { buf }
+            return p.push_text(text)
+        }
+        .Done { skip_blank } => {
+            p.think = ThinkPhase.Done { skip_blank: skip_blank && text.is_empty() }
+        }
+    }
+    if p.schemas.is_empty() {
+        std.text.push(mut out.content, text)
+        return out
+    }
+    if !p.tokens.has_tool_tokens() {
+        p.feed_tool_text(text, mut out)
+        return out
+    }
+    p.feed_tool_special(id, text, mut out)
+    out
+}
+
+pub fn Parser.finish(mut p: Parser) -> ResponseDelta {
+    let out = ResponseDelta.empty()
+    let phase = std.mem.replace(mut p.think, move ThinkPhase.Done { skip_blank: false })
+    match phase {
+        .TokenId { pending_ws, .. } => {
+            std.text.push(mut out.reasoning, pending_ws)
+        }
+        .TextScan { buf } => {
+            std.text.push(mut out.reasoning, buf)
+        }
+        .Done { .. } => {}
+    }
+    if p.schemas.is_empty() {
+        return out
+    }
+    if !p.tokens.has_tool_tokens() {
+        p.drain_text_tools(mut out)
+    }
+    let state = std.mem.replace(mut p.tool_state, move ToolScanState.Outside)
+    match state {
+        .Outside => {
+            let rem = p.buf.clone()
+            p.buf = ""
+            if !rem.is_empty() {
+                p.emit_content(rem, mut out)
+            }
+        }
+        .InTokenBlock { raw, .. } => {
+            p.emit_content(raw, mut out)
+        }
+        .ReadingName { raw, .. } => {
+            let joined = std.text.concat(raw, p.buf)
+            p.buf = ""
+            p.emit_content(joined, mut out)
+        }
+        .InBody { raw, .. } => {
+            let joined = std.text.concat(raw, p.buf)
+            p.buf = ""
+            p.emit_content(joined, mut out)
+        }
+    }
+    std.text.clear(mut p.held_space)
+    p.after_call = false
+    out
+}
+
+fn Parser.emit_content(mut p: Parser, text: str, mut out: ResponseDelta) {
+    if text.is_empty() {
+        return
+    }
+    if p.after_call {
+        if std.text.trim(text).is_empty() {
+            std.text.push(mut p.held_space, text)
+            return
+        }
+        let held = p.held_space.clone()
+        std.text.push(mut out.content, held)
+        std.text.clear(mut p.held_space)
+        p.after_call = false
+    }
+    std.text.push(mut out.content, text)
+}
+
+fn Parser.feed_tool_text(mut p: Parser, text: str, mut out: ResponseDelta) {
+    if p.schemas.is_empty() {
+        std.text.push(mut out.content, text)
+        return
+    }
+    if p.tokens.has_tool_tokens() {
+        let state = std.mem.replace(mut p.tool_state, move ToolScanState.Outside)
+        match state {
+            .Outside => {
+                p.emit_content(text, mut out)
+            }
+            .InTokenBlock { raw, open_len } => {
+                let joined = std.text.concat(raw, text)
+                p.tool_state = ToolScanState.InTokenBlock { raw: joined, open_len }
+            }
+            .ReadingName { .. } => { assert false }
+            .InBody { .. } => { assert false }
+        }
+        return
+    }
+    std.text.push(mut p.buf, text)
+    p.drain_text_tools(mut out)
+}
+
+fn Parser.feed_tool_special(mut p: Parser, id: u64, text: str, mut out: ResponseDelta) {
+    let is_open = match p.tokens.tool_open {
+        .Some(open_id) => { open_id == id }
+        .None => { false }
+    }
+    let is_close = match p.tokens.tool_close {
+        .Some(close_id) => { close_id == id }
+        .None => { false }
+    }
+    let state = std.mem.replace(mut p.tool_state, move ToolScanState.Outside)
+    match state {
+        .Outside => {
+            if is_open {
+                p.tool_state = ToolScanState.InTokenBlock { raw: text.clone(), open_len: text.len() }
+            } else {
+                p.emit_content(text, mut out)
+            }
+        }
+        .InTokenBlock { raw, open_len } => {
+            if is_close {
+                let body_end = raw.len()
+                let full = std.text.concat(raw, text)
+                p.tool_state = ToolScanState.Outside
+                let inner = full[open_len..body_end].clone()
+                match parse_token_block(inner, p.schemas) {
+                    .Some(parsed) => {
+                        p.after_call = true
+                        std.text.clear(mut p.held_space)
+                        for call in parsed {
+                            let tc = p.next_call(call.name, call.arguments)
+                            out.calls.push(move tc)
+                        }
+                    }
+                    .None => {
+                        p.emit_content(full, mut out)
+                    }
+                }
+            } else if is_open {
+                p.emit_content(raw, mut out)
+                p.tool_state = ToolScanState.InTokenBlock { raw: text.clone(), open_len: text.len() }
+            } else {
+                let joined = std.text.concat(raw, text)
+                p.tool_state = ToolScanState.InTokenBlock { raw: joined, open_len }
+            }
+        }
+        .ReadingName { .. } => { assert false }
+        .InBody { .. } => { assert false }
+    }
+}
+
+fn Parser.drain_text_tools(mut p: Parser, mut out: ResponseDelta) {
+    let looping = true
+    while looping {
+        let state = std.mem.replace(mut p.tool_state, move ToolScanState.Outside)
+        match state {
+            .Outside => {
+                let open_len = TOOL_CALL_OPEN.len()
+                match try std.text.find(p.buf, TOOL_CALL_OPEN) {
+                    .Err(_) => {
+                        let held = partial_open_len(p.buf)
+                        let emit_len = p.buf.len() - held
+                        if emit_len > 0 {
+                            let safe = p.buf[0..emit_len].clone()
+                            let rest = p.buf[emit_len..].clone()
+                            p.buf = rest
+                            p.emit_content(safe, mut out)
+                        }
+                        looping = false
+                    }
+                    .Ok(open_pos) => {
+                        if open_pos > 0 {
+                            let prefix = p.buf[0..open_pos].clone()
+                            let rest = p.buf[open_pos..].clone()
+                            p.buf = rest
+                            p.emit_content(prefix, mut out)
+                        }
+                        let after = p.buf[open_len..].clone()
+                        match match_function_header(after) {
+                            .Matched { len: header_len } => {
+                                let name_start = open_len + header_len
+                                let raw = p.buf[0..name_start].clone()
+                                let rest = p.buf[name_start..].clone()
+                                p.buf = rest
+                                p.tool_state = ToolScanState.ReadingName { raw, name_start }
+                            }
+                            .NeedMore => {
+                                looping = false
+                            }
+                            .NotHeader => {
+                                let rest = p.buf[open_len..].clone()
+                                p.buf = rest
+                                p.emit_content(TOOL_CALL_OPEN, mut out)
+                            }
+                        }
+                    }
+                }
+            }
+            .ReadingName { raw, name_start } => {
+                match try std.text.find(p.buf, "\n") {
+                    .Ok(nl_pos) => {
+                        let piece = p.buf[0..nl_pos + 1].clone()
+                        let rest = p.buf[nl_pos + 1..].clone()
+                        p.buf = rest
+                        let joined = std.text.concat(raw, piece)
+                        let name_end = joined.len() - 1
+                        let name_part = joined[name_start..name_end].clone()
+                        match parse_function_name(name_part) {
+                            .Some(_) => {
+                                let body_start = joined.len()
+                                p.tool_state = ToolScanState.InBody {
+                                    raw: joined
+                                    name_range_start: name_start
+                                    name_range_end: name_end
+                                    body_start
+                                    scanned_to: body_start
+                                }
+                            }
+                            .None => {
+                                let tail = joined[TOOL_CALL_OPEN.len()..].clone()
+                                let merged = std.text.concat(tail, p.buf)
+                                p.buf = merged
+                                p.tool_state = ToolScanState.Outside
+                                p.emit_content(TOOL_CALL_OPEN, mut out)
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let joined = std.text.concat(raw, p.buf)
+                        p.buf = ""
+                        p.tool_state = ToolScanState.ReadingName { raw: joined, name_start }
+                        looping = false
+                    }
+                }
+            }
+            .InBody { raw, name_range_start, name_range_end, body_start, scanned_to } => {
+                let prev_scanned = scanned_to
+                let joined = std.text.concat(raw, p.buf)
+                p.buf = ""
+                let body = joined[body_start..].clone()
+                let prev_body_len = prev_scanned - body_start
+                let back = CALL_END_MAX_LEN - 1
+                let rough = if prev_body_len > back { prev_body_len - back } else { 0 }
+                let search_from = std.text.floor_char_boundary(body, rough)
+                match find_call_end(body, search_from) {
+                    .None => {
+                        let scanned = joined.len()
+                        p.tool_state = ToolScanState.InBody {
+                            raw: joined
+                            name_range_start
+                            name_range_end
+                            body_start
+                            scanned_to: scanned
+                        }
+                        looping = false
+                    }
+                    .Some(close) => {
+                        let block_end = body_start + close.end
+                        let block_raw = joined[0..block_end].clone()
+                        let rest = joined[block_end..].clone()
+                        p.buf = rest
+                        p.tool_state = ToolScanState.Outside
+                        let name = parse_function_name(block_raw[name_range_start..name_range_end].clone()) ?? "?"
+                        let block_body = block_raw[body_start..body_start + close.start].clone()
+                        match parse_block_calls(name, block_body, p.schemas.clone()) {
+                            .Some(parsed) => {
+                                p.after_call = true
+                                std.text.clear(mut p.held_space)
+                                for call in parsed {
+                                    let tc = p.next_call(call.name, call.arguments)
+                                    out.calls.push(move tc)
+                                }
+                            }
+                            .None => {
+                                let open_len = TOOL_CALL_OPEN.len()
+                                match try std.text.find_from(block_raw, TOOL_CALL_OPEN, open_len) {
+                                    .Ok(split) => {
+                                        let prefix = block_raw[0..split].clone()
+                                        let tail = block_raw[split..].clone()
+                                        p.buf = std.text.concat(tail, p.buf)
+                                        p.emit_content(prefix, mut out)
+                                    }
+                                    .Err(_) => {
+                                        p.emit_content(block_raw, mut out)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .InTokenBlock { .. } => { assert false }
+        }
+    }
+}
+
+fn Parser.next_call(mut p: Parser, name: str, arguments: std.json.Value) -> ToolCall {
+    let id: str = "call_${p.next_id}"
+    p.next_id += 1
+    ToolCall { id, name: name.clone(), arguments: arguments.clone() }
+}
+
+/// Stream reasoning `chunk` into `out`, holding back trailing whitespace in `pending_ws` so a
+/// later close-think token drops it cleanly regardless of chunk boundaries.
+fn push_reasoning_with_ws_hold(mut pending_ws: str, chunk: str, mut out: ResponseDelta) {
+    let trimmed = std.text.trim_end(chunk)
+    if trimmed.is_empty() {
+        std.text.push(mut pending_ws, chunk)
+        return
+    }
+    if !pending_ws.is_empty() {
+        let held = pending_ws.clone()
+        std.text.push(mut out.reasoning, held)
+        std.text.clear(mut pending_ws)
+    }
+    std.text.push(mut out.reasoning, trimmed)
+    let tail = chunk[trimmed.len()..].clone()
+    std.text.push(mut pending_ws, tail)
+}
+
+pub fn main() -> u8 {
+    let tools = try std.json.Value.parse(r#"[{"name": "f"}]"#)
+    let schemas = match tools {
+        .Ok(v) => ToolSchemas.new(Option.Some(v))
+        .Err(_) => return 2
+    }
+    let input = "plan\n</think>\n\n<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"
+
+    let p_text = Parser.text_only(Thinking.Enabled, move schemas.clone())
+    let d_text = p_text.push_text(input)
+    d_text.extend(p_text.finish())
+
+    let v = Vocab.new()
+    v.add(THINK_CLOSE, TokenKind.Special)
+    v.add(TOOL_CALL_OPEN, TokenKind.Special)
+    v.add(TOOL_CALL_CLOSE, TokenKind.Special)
+    let p_tok = Parser.new(v, Thinking.Enabled, move schemas)
+    let d_tok = ResponseDelta.empty()
+    d_tok.extend(p_tok.push_text("plan\n"))
+    d_tok.extend(p_tok.push_special(v.special_id(THINK_CLOSE) ?? 0, THINK_CLOSE))
+    d_tok.extend(p_tok.push_text("\n\n"))
+    d_tok.extend(p_tok.push_special(v.special_id(TOOL_CALL_OPEN) ?? 0, TOOL_CALL_OPEN))
+    d_tok.extend(p_tok.push_text("\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n"))
+    d_tok.extend(p_tok.push_special(v.special_id(TOOL_CALL_CLOSE) ?? 0, TOOL_CALL_CLOSE))
+    d_tok.extend(p_tok.finish())
+
+    if d_text == d_tok && d_text.reasoning == "plan" && d_text.calls.len() == 1 { 0 } else { 1 }
+}

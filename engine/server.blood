@@ -1,0 +1,1173 @@
+/// Port of 1337-engine's `src/server.rs`: the multi-protocol HTTP front end (OpenAI Chat,
+/// Completions, Responses, Anthropic Messages, llama-native) over the scheduler.
+///
+/// Structural divergences from the Rust source (all forced by Blood having no threads or
+/// sockets in the protocol core, and by `Driver.run` being a synchronous state machine):
+///
+/// 1. One connection at a time. Rust spawns a thread per connection over `Arc<Shared>`;
+///    here `serve` accepts a connection, reads one request, answers it, closes, and only
+///    then accepts the next. A client whose request generates blocks every later client
+///    for as long as it takes.
+/// 2. The protocol core is pure. `handle_request` takes the request's bytes and returns the
+///    response frames (one per Rust `write!`/`write_all`, header first) instead of writing
+///    to a `TcpStream`; `serve`, `serve_connection`, `read_request`, `refuse` and `hung_up`
+///    are the only socket code, and the core never sees a descriptor.
+/// 3. SSE frames are emitted after generation completes. Rust's `submit` queues a job and
+///    returns an iterator that the adapter pulls from while the driver thread streams;
+///    here `submit` queues the job, runs `Driver.run` to completion and hands the adapter
+///    the finished `JobResult.events`.
+/// 4. Client-hangup cancellation is observed by `serve` instead of a second thread. Rust's
+///    `JobEvents` polls `hung_up` every `HANGUP_CHECK_INTERVAL` while the job runs and
+///    cancels it (the driver aborts the sequence) when the client leaves; here generation
+///    cannot be interrupted from the request path, so the job always runs to completion and
+///    `serve` stops writing response frames once `hung_up` reports the client gone, probing
+///    no more often than `HANGUP_CHECK_INTERVAL` after the request was read.
+/// 5. `Server` owns what Rust splits between `Arc<Shared>` and the main thread: `Shared`
+///    keeps Rust's fields, including `jobs`, and `Server` adds the driver, the step lines
+///    and the stopped flag. `Driver.run` consumes and returns the queue, so every job is
+///    sent through a fresh `job_queue` of `Shared.jobs`'s capacity and `Shared.jobs` only
+///    carries that capacity from one request to the next.
+/// 6. The driver thread never exits, so a device fault is remembered instead: a job result
+///    that ends in `Event.Error(Device)` is the only way `Driver.run` stops (`fail_stop`),
+///    and later submissions then fail `SchedError.Stopped`, exactly as Rust's send on the
+///    disconnected job channel does.
+/// 7. `[step]` lines. Rust's driver prints one per finished job to stderr when
+///    `LEET_STEP_STATS` is set; `Driver.run` returns them in `RunOutcome.step_stats`,
+///    `Server.step_stats` accumulates them and `serve` prints them, which keeps
+///    `handle_request` free of host effects.
+/// 8. `invalid JSON: ...` messages come from `std.json.Bad.format_in` rather than
+///    serde_json's `Display`; the `invalid JSON: ` prefix, the status code and the error
+///    body shape around it are identical.
+/// 9. `RequestError::Io(std::io::Error)` becomes `RequestError.Io(RequestFailure)`, naming
+///    the two IO cases the parser can hit (`BadEncoding`, `UnexpectedEof`); as in Rust no
+///    response is written for either.
+/// 10. `serve` takes a `std.os.Fd` listener instead of a `TcpListener` and does its own
+///     blocking I/O (`std.os.accept`, `std.os.Fd.read`, `std.os.send_all`, which suppresses
+///     `SIGPIPE` as Rust's `TcpStream` writes do). `refuse`'s one-second drain waits with
+///     `std.os.term_poll` because the port has no read timeout to set on a socket.
+/// 11. A `logprobs` request clones the tokenizer into the owned `Option<Tokenizer>` the
+///     adapters take where Rust passes `Option<&Tokenizer>`'s reference.
+namespace engine.server
+
+// --- constants ---
+
+/// Room for a full context of text plus JSON escaping and tool schemas.
+pub const MAX_BODY_BYTES: u64 = 67108864
+/// Request line and headers together.
+pub const MAX_HEAD_BYTES: u64 = 65536
+/// Nanoseconds between two client-hangup probes (Rust: `Duration::from_millis(250)`).
+pub const HANGUP_CHECK_INTERVAL: u64 = 250000000
+/// The `Unsupported` message every image-bearing request is refused with.
+const IMAGE_UNSUPPORTED: str = "image input is not supported; this model is text-only"
+/// `\n` (10); headers end at the first one.
+const LF: u8 = 10
+
+// --- server state ---
+
+/// What every handler reads, Rust's `Shared` (cloned into each connection thread there).
+pub struct Shared {
+    pub model: str
+    pub tok: engine.tokenizer.Tokenizer
+    pub template: engine.chat.ChatTemplate
+    /// Template variables applied unless the request overrides them (e.g. enable_thinking).
+    pub default_kwargs: std.json.Value
+    pub defaults: engine.sampler.SampleParams
+    /// The job queue. `Driver.run` returns the queue it was given, stopped, so between
+    /// requests this only carries the queue's capacity.
+    pub jobs: engine.sched.JobSender
+    /// Number of slots (for /props, /slots).
+    pub n_slots: u64
+    /// Context size (for /props).
+    pub ctx_size: u64
+}
+
+/// The whole server: `Shared` plus the driver thread's `Driver` and job receiver.
+///
+/// The caller supplies a `Driver` over its `ServeBackend` and a `JobSender` of the wanted
+/// queue capacity (`Shared.jobs`). Keeping the driver here lets its slots and snapshots
+/// span requests, as they do in Rust; `main`'s serve command builds both once and hands
+/// the listener to `serve`.
+pub struct Server {
+    pub shared: Shared
+    /// `[step]` lines of every finished job, in order.
+    pub step_stats: Vec<str>
+    driver: Option<engine.sched.Driver>
+    /// Set once the driver ended on a device fault: later submissions fail `Stopped`, like
+    /// Rust's send on a disconnected job channel.
+    stopped: bool
+}
+
+pub fn Server.new(move shared: Shared, move driver: engine.sched.Driver) -> Server {
+    Server {
+        shared
+        step_stats: Vec.new()
+        driver: Option.Some(driver)
+        stopped: false
+    }
+}
+
+// --- requests ---
+
+/// One parsed HTTP request. Every response closes the connection, so nothing after the
+/// body is kept.
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub body: Vec<u8>
+}
+
+/// Why a connection gave no answer.
+@derive(Copy, Eq, Show)
+pub enum RequestFailure {
+    /// A head line is not UTF-8 (`BufRead::read_line` failing on invalid data).
+    BadEncoding
+    /// The body ended before Content-Length bytes arrived.
+    UnexpectedEof
+}
+
+pub fn RequestFailure.format(f: RequestFailure) -> str {
+    match f {
+        .BadEncoding => "stream did not contain valid UTF-8"
+        .UnexpectedEof => "failed to fill whole buffer"
+    }
+}
+
+/// Rust's `RequestError`: the connection failed (nobody to answer) or the request is
+/// refused with an error response.
+pub enum RequestError {
+    Io(RequestFailure)
+    Refused(engine.sched.SchedError)
+}
+
+pub fn RequestError.format(e: RequestError) -> str {
+    match e {
+        .Io(f) => RequestFailure.format(f)
+        .Refused(err) => engine.sched.SchedError.format(err.clone())
+    }
+}
+
+/// What one pass over a connection's bytes concludes.
+priv enum Scan {
+    /// The bytes hold a complete request.
+    Complete(Request)
+    /// The request is refused.
+    Refused(engine.sched.SchedError)
+    /// More bytes may still change the outcome; with `eof` set, the body is short of
+    /// Content-Length and Rust reports `UnexpectedEof`.
+    Short
+    /// A head line is not UTF-8.
+    BadEncoding
+}
+
+/// How far one line of the head runs.
+@derive(Copy)
+priv enum LineSpan {
+    /// A `\n` ends the line at `end`; the next line starts at `next`.
+    Line { end: u64, next: u64 }
+    /// No `\n` before the head budget ran out: Rust's `Take` hands back the partial line and
+    /// reads nothing more.
+    Cut { end: u64, next: u64 }
+    /// The bytes end before a `\n` while the budget still has room.
+    Short
+}
+
+priv fn head_line(bytes: [u8], at: u64, budget: u64) -> LineSpan {
+    let i = at
+    while i < budget {
+        if bytes[i] == LF {
+            return LineSpan.Line { end: i, next: i + 1 }
+        }
+        i += 1
+    }
+    if budget >= MAX_HEAD_BYTES {
+        LineSpan.Cut { end: budget, next: budget }
+    } else {
+        LineSpan.Short
+    }
+}
+
+/// One head line as Rust's `read_line` on `BufReader::new(conn).take(MAX_HEAD_BYTES)` sees
+/// it.
+priv enum LineOut {
+    /// The line's text and where the next line starts.
+    Text { text: str, next: u64 }
+    /// There are no more head lines.
+    None
+    /// A socket reader must read more: no `\n` yet and the input is not at EOF.
+    Short
+    /// The line is not UTF-8.
+    Bad
+}
+
+priv fn read_head_line(bytes: [u8], at: u64, budget: u64, eof: bool) -> LineOut {
+    if at >= budget {
+        // Rust's `read_line` waits for the rest of an unterminated line: only the head budget
+        // or EOF ends it without a newline.
+        if !eof && budget < MAX_HEAD_BYTES {
+            return LineOut.Short
+        }
+        return LineOut.None
+    }
+    match head_line(bytes, at, budget) {
+        .Line { end, next } => match try std.text.from_utf8_slice(bytes[at..end]) {
+            .Ok(text) => LineOut.Text { text, next }
+            .Err(_) => LineOut.Bad
+        }
+        .Cut { end, next } => match try std.text.from_utf8_slice(bytes[at..end]) {
+            .Ok(text) => LineOut.Text { text, next }
+            .Err(_) => LineOut.Bad
+        }
+        .Short => {
+            if !eof {
+                return LineOut.Short
+            }
+            match try std.text.from_utf8_slice(bytes[at..budget]) {
+                .Ok(text) => LineOut.Text { text, next: budget }
+                .Err(_) => LineOut.Bad
+            }
+        }
+    }
+}
+
+/// One code point is Unicode White_Space, as Rust's `char::is_whitespace` decides it.
+priv fn is_space(c: u32) -> bool {
+    if c == 32 || (c >= 9 && c <= 13) {
+        return true
+    }
+    c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233
+        || c == 8239 || c == 8287 || c == 12288
+}
+
+/// Rust's `str::split_whitespace`.
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let start: u64 = 0
+    let in_word = false
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_space(d.c) {
+            if in_word {
+                out.push(s[start..i].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = i
+            in_word = true
+        }
+        i += d.len
+    }
+    if in_word {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+/// Rust's `full_path.split('?').next()`.
+priv fn strip_query(full_path: str) -> str {
+    match try std.text.find(full_path, "?") {
+        .Ok(at) => full_path[0..at].clone()
+        .Err(_) => full_path.clone()
+    }
+}
+
+/// Rust's `str::parse::<u64>`: an optional leading `+`, then digits, overflow an error.
+priv fn parse_content_length(text: str) -> Option<u64> {
+    let digits = text.clone()
+    if digits.starts_with("+") {
+        digits = digits[1..].clone()
+    }
+    if digits.is_empty() {
+        return Option.None
+    }
+    let bad = false
+    let value = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } => {
+            bad = true
+            0
+        }
+        std.Overflow { .. } => {
+            bad = true
+            0
+        }
+    }
+    if bad {
+        return Option.None
+    }
+    Option.Some(value)
+}
+
+/// `serde_json::from_slice::<Value>(&body)`, whose failure the server answers as an
+/// `Error::Invalid` carrying `invalid JSON: ...`.
+priv fn parse_json_body(body: [u8]) -> Result<std.json.Value, engine.sched.SchedError> {
+    match try std.json.Value.parse_bytes(body) {
+        .Ok(value) => .Ok(value)
+        .Err(bad) => .Err(engine.sched.SchedError.Invalid {
+            param: Option.None
+            message: "invalid JSON: ${std.json.Bad.format_in(bad, body)}"
+        })
+    }
+}
+
+/// One pass over a connection's bytes: `eof` means no more bytes will arrive.
+priv fn scan(bytes: [u8], eof: bool) -> Scan {
+    let budget = std.num.min(bytes.len(), MAX_HEAD_BYTES)
+    let method = ""
+    let path = ""
+    let at: u64 = 0
+
+    // Request line: `METHOD SP TARGET SP VERSION`.
+    match read_head_line(bytes, at, budget, eof) {
+        .Short => return Scan.Short
+        .Bad => return Scan.BadEncoding
+        .None => {}
+        .Text { text, next } => {
+            at = next
+            let parts = split_whitespace(text)
+            if parts.len() > 0 {
+                method = parts[0].clone()
+            }
+            if parts.len() > 1 {
+                path = strip_query(parts[1])
+            }
+        }
+    }
+
+    // Headers, until a blank line, the input, or the head budget ends.
+    let len: u64 = 0
+    loop {
+        match read_head_line(bytes, at, budget, eof) {
+            .Short => return Scan.Short
+            .Bad => return Scan.BadEncoding
+            .None => break
+            .Text { text, next } => {
+                at = next
+                if std.text.trim(text).is_empty() {
+                    break
+                }
+                // Accept and ignore Authorization, anthropic-version, x-api-key headers.
+                match try std.text.find(text, ":") {
+                    .Ok(colon) => {
+                        let key = text[0..colon].clone()
+                        let value = std.text.trim(text[colon + 1..text.len()].clone())
+                        if std.text.eq_ignore_ascii_case(key, "content-length") {
+                            match parse_content_length(value) {
+                                .Some(parsed) => len = parsed
+                                .None => return Scan.Refused(engine.sched.SchedError.Invalid {
+                                    param: Option.None
+                                    message: "invalid Content-Length: $value"
+                                })
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+
+    // Rust checks `reader.limit() == 0`, which is exactly "the head used every byte".
+    if at >= MAX_HEAD_BYTES {
+        return Scan.Refused(engine.sched.SchedError.Invalid {
+            param: Option.None
+            message: "request headers are longer than ${MAX_HEAD_BYTES} bytes"
+        })
+    }
+    if len > MAX_BODY_BYTES {
+        return Scan.Refused(engine.sched.SchedError.BodyTooLarge { got: len, max: MAX_BODY_BYTES })
+    }
+    if bytes.len() - at < len {
+        return Scan.Short
+    }
+
+    let body: Vec<u8> = Vec.new()
+    std.Vec.resize_u8(mut body, len, 0u8)
+    std.Vec.copy_from_slice(mut body, 0, bytes, at, len)
+    Scan.Complete(Request { method, path, body })
+}
+
+/// Rust `parse_request`: read one request out of the bytes a connection gave.
+pub fn parse_request(bytes: [u8]) -> Result<Request, RequestError> {
+    match scan(bytes, true) {
+        .Complete(req) => .Ok(req)
+        .Refused(err) => .Err(RequestError.Refused(err))
+        .Short => .Err(RequestError.Io(RequestFailure.UnexpectedEof))
+        .BadEncoding => .Err(RequestError.Io(RequestFailure.BadEncoding))
+    }
+}
+
+/// What a reader that refills from a socket needs to know.
+@derive(Copy, Eq, Show)
+pub enum RequestProgress {
+    /// The bytes already decide the request: nothing more can change the answer.
+    Decided
+    /// The head or the body is incomplete: read more and ask again.
+    Incomplete
+}
+
+/// Whether `bytes` read from a socket already decide a request.
+pub fn request_progress(bytes: [u8]) -> RequestProgress {
+    match scan(bytes, false) {
+        .Short => RequestProgress.Incomplete
+        _ => RequestProgress.Decided
+    }
+}
+
+// --- responses ---
+
+/// What one request answers.
+pub struct Response {
+    /// Response frames in write order: one per Rust `write!`/`write_all`, header first. An
+    /// empty list means the connection failed and there is nobody to answer.
+    pub frames: Vec<str>
+    /// Rust's `refuse`: the body was not read, so the socket needs a half-close and a
+    /// drain before closing.
+    pub refuse: bool
+}
+
+/// One frame: what Rust writes in a single `write!` to answer a request.
+priv fn one_frame(move frame: str) -> Response {
+    Response { frames: [frame], refuse: false }
+}
+
+/// `src/server.rs::reason`: the phrase for each status this server can send.
+pub fn reason(code: u16) -> str {
+    match code {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        413 => "Content Too Large"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+/// The bytes of one CORS JSON response.
+pub fn respond_cors(status: u16, body: std.json.Value) -> str {
+    let out = "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n"
+    out.push(std.json.Value.encode(body))
+    out
+}
+
+/// The bytes of the CORS preflight answer.
+pub fn respond_options() -> str {
+    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS, DELETE\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Max-Age: 86400\r\nConnection: close\r\n\r\n"
+}
+
+pub fn respond_error(err: engine.sched.SchedError) -> str {
+    respond_cors(
+        engine.sched.SchedError.status(err),
+        engine.api.internal.openai_error_body(err)
+    )
+}
+
+pub fn respond_anthropic_error(err: engine.sched.SchedError) -> str {
+    respond_cors(
+        engine.sched.SchedError.status(err),
+        engine.api.internal.anthropic_error_body(err)
+    )
+}
+
+/// `/v1/models`: the one model this server serves.
+priv fn models_body(model: str) -> std.json.Value {
+    let entry = engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(model)),
+        ("object", engine.api.internal.json_string("model")),
+        ("owned_by", engine.api.internal.json_string("local")),
+    ])
+    let data: Vec<std.json.Value> = Vec.with_capacity(1)
+    data.push(entry)
+    engine.api.internal.json_object([
+        ("object", engine.api.internal.json_string("list")),
+        ("data", engine.api.internal.json_array(data)),
+    ])
+}
+
+/// `/v1/images*`: this model generates no images.
+priv fn image_unsupported_body() -> std.json.Value {
+    engine.api.internal.json_object([
+        (
+            "error",
+            engine.api.internal.json_object([
+                ("message", engine.api.internal.json_string("Image generation is not supported by this model")),
+                ("type", engine.api.internal.json_string("invalid_request_error")),
+                ("code", engine.api.internal.json_string("model_not_supported")),
+            ])
+        ),
+    ])
+}
+
+/// The answer to every route the table does not name.
+priv fn not_found() -> Response {
+    one_frame(respond_cors(
+        404,
+        engine.api.internal.openai_error_body(engine.sched.SchedError.Invalid {
+            param: Option.None
+            message: "not found"
+        })
+    ))
+}
+
+// --- the route table ---
+
+/// The whole protocol over bytes: parse one request and answer it.
+pub fn handle_request(mut server: Server, bytes: [u8]) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    match parse_request(bytes) {
+        .Ok(req) => handle(mut server, move req)
+        .Err(.Refused(err)) => Response { frames: [respond_error(err)], refuse: true }
+        .Err(.Io(_)) => Response { frames: Vec.new(), refuse: false }
+    }
+}
+
+/// Rust's `handle` route table.
+priv fn handle(mut server: Server, move req: Request) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let Request { method, path, body } = req
+    if method == "OPTIONS" {
+        return one_frame(respond_options())
+    }
+    if method == "GET" {
+        if path == "/health" || path == "/v1/health" {
+            return one_frame(respond_cors(200, engine.api.llama_native.health()))
+        }
+        if path == "/v1/models" || path == "/models" {
+            return one_frame(respond_cors(200, models_body(server.shared.model)))
+        }
+        if path == "/props" {
+            return one_frame(respond_cors(
+                200,
+                engine.api.llama_native.props(
+                    server.shared.model,
+                    server.shared.defaults,
+                    server.shared.n_slots,
+                    server.shared.ctx_size
+                )
+            ))
+        }
+        if path == "/slots" {
+            return one_frame(respond_cors(200, engine.api.llama_native.slots(server.shared.n_slots)))
+        }
+        return not_found()
+    }
+    if method == "POST" {
+        if path == "/v1/chat/completions" || path == "/chat/completions" {
+            return handle_chat_completions(mut server, body)
+        }
+        if path == "/v1/completions" || path == "/completions" {
+            return handle_completions(mut server, body)
+        }
+        if path == "/v1/responses" {
+            return handle_responses(mut server, body)
+        }
+        if path == "/v1/messages" {
+            return handle_anthropic_messages(mut server, body)
+        }
+        if path == "/v1/messages/count_tokens" {
+            return handle_anthropic_count_tokens(mut server, body)
+        }
+        if path == "/completion" {
+            return handle_llama_completion(mut server, body)
+        }
+        if path == "/tokenize" {
+            match parse_json_body(body) {
+                .Ok(parsed) => return one_frame(respond_cors(200, engine.api.llama_native.tokenize(parsed, server.shared.tok)))
+                .Err(err) => return one_frame(respond_error(err))
+            }
+        }
+        if path == "/detokenize" {
+            match parse_json_body(body) {
+                .Ok(parsed) => return one_frame(respond_cors(200, engine.api.llama_native.detokenize(parsed, server.shared.tok)))
+                .Err(err) => return one_frame(respond_error(err))
+            }
+        }
+        if path == "/apply-template" {
+            match parse_json_body(body) {
+                .Ok(parsed) => {
+                    match engine.api.llama_native.apply_template(
+                        parsed,
+                        server.shared.template,
+                        server.shared.default_kwargs
+                    ) {
+                        .Ok(value) => return one_frame(respond_cors(200, value))
+                        .Err(message) => {
+                            return one_frame(respond_error(engine.sched.SchedError.Invalid {
+                                param: Option.None
+                                message
+                            }))
+                        }
+                    }
+                }
+                .Err(err) => return one_frame(respond_error(err))
+            }
+        }
+        if path.starts_with("/v1/images") {
+            return one_frame(respond_cors(501, image_unsupported_body()))
+        }
+        return not_found()
+    }
+    not_found()
+}
+
+// --- generation, one protocol at a time ---
+
+/// Rust's `gen_req.logprobs.map(|_| &sh.tok)`.
+priv fn logprobs_tok(
+    tok: engine.tokenizer.Tokenizer,
+    logprobs: Option<u64>,
+) -> Option<engine.tokenizer.Tokenizer> {
+    match logprobs {
+        .Some(_) => Option.Some(tok.clone())
+        .None => Option.None
+    }
+}
+
+/// The events of job `id` in a finished run.
+priv fn events_of(results: [engine.sched.JobResult], id: u64) -> Vec<engine.sched.Event> {
+    for result in results {
+        if result.id == id {
+            return result.events.clone()
+        }
+    }
+    Vec.new()
+}
+
+/// Whether a run ended the driver: `fail_stop` is the only source of `Event::Error` with a
+/// `Device` fault, and `Driver.run` returns right after it.
+priv fn ends_in_device_fault(events: [engine.sched.Event]) -> bool {
+    let fault = false
+    for ev in events {
+        match ev {
+            .Error(e) => {
+                match e {
+                    .Device(_) => fault = true
+                    _ => fault = false
+                }
+            }
+            _ => fault = false
+        }
+    }
+    fault
+}
+
+/// Queue a parsed request for generation and return the events of its job.
+///
+/// Rust's `submit` only enqueues the job and returns the channel iterator the driver thread
+/// feeds (and cancels on drop). Here the driver is synchronous, so `submit` sends the job,
+/// runs the driver to completion, and returns the events the job produced.
+priv fn submit(
+    mut server: Server,
+    gen_req: engine.api.internal.GenRequest,
+) -> Result<Vec<engine.sched.Event>, engine.sched.SchedError> needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let prompt = engine.api.internal.Prompt.to_ids(gen_req.prompt, server.shared.tok)
+    match server.shared.tok.validate_ids(prompt.view_of()) {
+        .Ok(_) => {}
+        .Err(message) => return .Err(engine.sched.SchedError.Invalid {
+            param: Option.None
+            message
+        })
+    }
+    if server.stopped {
+        return .Err(engine.sched.SchedError.Stopped)
+    }
+    let driver = match std.mem.take(mut server.driver) {
+        .Some(d) => d
+        .None => return .Err(engine.sched.SchedError.Stopped)
+    }
+    let queue = engine.sched.job_queue(engine.sched.JobSender.capacity(server.shared.jobs))
+    let job = engine.sched.Job {
+        prompt
+        max_tokens: gen_req.max_tokens
+        sampling: gen_req.sampling
+        stop: gen_req.stop.clone()
+        logprobs: gen_req.logprobs
+    }
+    let flag = match engine.sched.JobSender.send(mut queue, move job) {
+        .Ok(flag) => flag
+        .Err(e) => {
+            server.driver = Option.Some(driver)
+            return .Err(e)
+        }
+    }
+    let outcome = engine.sched.Driver.run(mut driver, move queue)
+    server.driver = Option.Some(driver)
+    server.shared.jobs = outcome.queue
+    for line in outcome.step_stats {
+        server.step_stats.push(line.clone())
+    }
+    let events = events_of(outcome.results.view_of(), flag.id)
+    if ends_in_device_fault(events.view_of()) {
+        server.stopped = true
+    }
+    .Ok(events)
+}
+
+priv fn handle_chat_completions(mut server: Server, body: [u8]) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let req = match parse_json_body(body) {
+        .Ok(value) => value
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    if has_image_part(req, "messages", "image_url") {
+        return one_frame(respond_error(engine.sched.SchedError.Unsupported {
+            param: "messages"
+            message: IMAGE_UNSUPPORTED
+        }))
+    }
+    let gen_req = match try engine.api.openai_chat.parse_request(
+        req,
+        server.shared.template,
+        server.shared.tok,
+        server.shared.default_kwargs,
+        server.shared.defaults
+    ) {
+        .Ok(r) => r
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let events = match submit(mut server, gen_req) {
+        .Ok(events) => events
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let parser = engine.api.parser.ResponseParser.new(
+        server.shared.template.protocol(),
+        server.shared.tok,
+        gen_req.thinking,
+        gen_req.tools.clone()
+    )
+    if gen_req.stream {
+        let frames = engine.api.openai_chat.handle_stream(
+            events.view_of(),
+            server.shared.model,
+            mut parser,
+            gen_req.stream_include_usage,
+            logprobs_tok(server.shared.tok, gen_req.logprobs)
+        )
+        return Response { frames, refuse: false }
+    }
+    match try engine.api.openai_chat.handle_sync(
+        events.view_of(),
+        server.shared.model,
+        mut parser,
+        logprobs_tok(server.shared.tok, gen_req.logprobs)
+    ) {
+        .Ok(resp) => one_frame(respond_cors(200, resp))
+        .Err(err) => one_frame(respond_error(err))
+    }
+}
+
+priv fn handle_completions(mut server: Server, body: [u8]) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let req = match parse_json_body(body) {
+        .Ok(value) => value
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let gen_req = match try engine.api.openai_completions.parse_request(
+        req,
+        server.shared.tok,
+        server.shared.defaults
+    ) {
+        .Ok(r) => r
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let echo_prefix = if gen_req.echo {
+        engine.api.internal.Prompt.to_text(gen_req.prompt, server.shared.tok)
+    } else {
+        ""
+    }
+    let events = match submit(mut server, gen_req) {
+        .Ok(events) => events
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let logprobs = logprobs_tok(server.shared.tok, gen_req.logprobs)
+    if gen_req.stream {
+        let frames = engine.api.openai_completions.handle_stream(
+            events.view_of(),
+            server.shared.model,
+            echo_prefix,
+            logprobs
+        )
+        return Response { frames, refuse: false }
+    }
+    match try engine.api.openai_completions.handle_sync(
+        events.view_of(),
+        server.shared.model,
+        echo_prefix,
+        logprobs
+    ) {
+        .Ok(resp) => one_frame(respond_cors(200, resp))
+        .Err(err) => one_frame(respond_error(err))
+    }
+}
+
+priv fn handle_responses(mut server: Server, body: [u8]) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let req = match parse_json_body(body) {
+        .Ok(value) => value
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    if has_image_in_responses_input(req) {
+        return one_frame(respond_error(engine.sched.SchedError.Unsupported {
+            param: "input"
+            message: IMAGE_UNSUPPORTED
+        }))
+    }
+    let gen_req = match try engine.api.openai_responses.parse_request(
+        req,
+        server.shared.template,
+        server.shared.tok,
+        server.shared.default_kwargs,
+        server.shared.defaults
+    ) {
+        .Ok(r) => r
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let events = match submit(mut server, gen_req) {
+        .Ok(events) => events
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let parser = engine.api.parser.ResponseParser.new(
+        server.shared.template.protocol(),
+        server.shared.tok,
+        gen_req.thinking,
+        gen_req.tools.clone()
+    )
+    if gen_req.stream {
+        let frames = engine.api.openai_responses.handle_stream(
+            events.view_of(),
+            server.shared.model,
+            mut parser
+        )
+        return Response { frames, refuse: false }
+    }
+    match try engine.api.openai_responses.handle_sync(events.view_of(), server.shared.model, mut parser) {
+        .Ok(resp) => one_frame(respond_cors(200, resp))
+        .Err(err) => one_frame(respond_error(err))
+    }
+}
+
+priv fn handle_anthropic_messages(mut server: Server, body: [u8]) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let req = match parse_json_body(body) {
+        .Ok(value) => value
+        .Err(err) => return one_frame(respond_anthropic_error(err))
+    }
+    if has_image_part(req, "messages", "image") {
+        return one_frame(respond_anthropic_error(engine.sched.SchedError.Unsupported {
+            param: "messages"
+            message: IMAGE_UNSUPPORTED
+        }))
+    }
+    let gen_req = match try engine.api.anthropic.parse_request(
+        req,
+        server.shared.template,
+        server.shared.tok,
+        server.shared.default_kwargs,
+        server.shared.defaults
+    ) {
+        .Ok(r) => r
+        .Err(err) => return one_frame(respond_anthropic_error(err))
+    }
+    let events = match submit(mut server, gen_req) {
+        .Ok(events) => events
+        .Err(err) => return one_frame(respond_anthropic_error(err))
+    }
+    let parser = engine.api.parser.ResponseParser.new(
+        server.shared.template.protocol(),
+        server.shared.tok,
+        gen_req.thinking,
+        gen_req.tools.clone()
+    )
+    if gen_req.stream {
+        let frames = engine.api.anthropic.handle_stream(events.view_of(), server.shared.model, mut parser)
+        return Response { frames, refuse: false }
+    }
+    match try engine.api.anthropic.handle_sync(events.view_of(), server.shared.model, mut parser) {
+        .Ok(resp) => one_frame(respond_cors(200, resp))
+        .Err(err) => one_frame(respond_anthropic_error(err))
+    }
+}
+
+priv fn handle_anthropic_count_tokens(mut server: Server, body: [u8]) -> Response {
+    let req = match parse_json_body(body) {
+        .Ok(value) => value
+        .Err(err) => return one_frame(respond_anthropic_error(err))
+    }
+    match try engine.api.anthropic.count_tokens(
+        req,
+        server.shared.template,
+        server.shared.tok,
+        server.shared.default_kwargs
+    ) {
+        .Ok(value) => one_frame(respond_cors(200, value))
+        .Err(err) => one_frame(respond_anthropic_error(err))
+    }
+}
+
+priv fn handle_llama_completion(mut server: Server, body: [u8]) -> Response needs { engine.sched.ServeBackend, std.sys.Clock } {
+    let req = match parse_json_body(body) {
+        .Ok(value) => value
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let gen_req = match try engine.api.llama_native.parse_completion_request(
+        req,
+        server.shared.tok,
+        server.shared.defaults
+    ) {
+        .Ok(r) => r
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let events = match submit(mut server, gen_req) {
+        .Ok(events) => events
+        .Err(err) => return one_frame(respond_error(err))
+    }
+    let flags = engine.api.llama_native.CompletionFlags {
+        return_tokens: gen_req.return_tokens
+        n_probs: gen_req.logprobs.is_some()
+    }
+    if gen_req.stream {
+        let frames = engine.api.llama_native.handle_completion_stream(
+            events.view_of(),
+            server.shared.model,
+            flags,
+            server.shared.tok
+        )
+        return Response { frames, refuse: false }
+    }
+    match try engine.api.llama_native.handle_completion_sync(
+        events.view_of(),
+        server.shared.model,
+        flags,
+        server.shared.tok
+    ) {
+        .Ok(resp) => one_frame(respond_cors(200, resp))
+        .Err(err) => one_frame(respond_error(err))
+    }
+}
+
+// --- image-input guards ---
+
+/// Whether `list` holds a content part of type `kind`.
+priv fn has_part_of_type(list: std.json.Value, kind: str) -> bool {
+    match list {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                match engine.api.internal.json_str_at(items[i].clone(), "type") {
+                    .Some(found) => if found == kind { return true }
+                    .None => {}
+                }
+                i += 1
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether any message under `key` carries a content part of type `kind`.
+priv fn has_image_part(req: std.json.Value, key: str, kind: str) -> bool {
+    match engine.api.internal.json_get(req, key) {
+        .Some(value) => match value {
+            .List { items } => {
+                let i: u64 = 0
+                while i < items.len() {
+                    match engine.api.internal.json_get(items[i].clone(), "content") {
+                        .Some(content) => if has_part_of_type(content, kind) { return true }
+                        .None => {}
+                    }
+                    i += 1
+                }
+                false
+            }
+            _ => false
+        }
+        .None => false
+    }
+}
+
+/// Responses items may put the image part at the item itself or inside its `content`.
+priv fn has_image_in_responses_input(req: std.json.Value) -> bool {
+    match engine.api.internal.json_get(req, "input") {
+        .Some(value) => match value {
+            .List { items } => {
+                let i: u64 = 0
+                while i < items.len() {
+                    match engine.api.internal.json_str_at(items[i].clone(), "type") {
+                        .Some(found) => if found == "input_image" { return true }
+                        .None => {}
+                    }
+                    match engine.api.internal.json_get(items[i].clone(), "content") {
+                        .Some(content) => if has_part_of_type(content, "input_image") { return true }
+                        .None => {}
+                    }
+                    i += 1
+                }
+                false
+            }
+            _ => false
+        }
+        .None => false
+    }
+}
+
+// --- socket plumbing ---
+
+priv fn raw_fd(fd: std.os.Fd) -> i32 {
+    std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+}
+
+/// Rust `hung_up`: whether the client closed its side.
+///
+/// Bytes past the request body are discarded: every response closes the connection, so
+/// nothing after the first request is served.
+pub fn hung_up(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    match try std.os.set_nonblocking(fd) {
+        .Ok(_) => {}
+        .Err(_) => return true
+    }
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let closed = match try std.os.Fd.read(fd, mut buf.items.slice_mut(0, 512)) {
+        .Ok(n) => n == 0
+        .Err(err) => !would_block_or_interrupted(err)
+    }
+    // Response writes share this socket and expect it to block.
+    match try std.os.fcntl_nonblocking(raw_fd(fd), false) {
+        .Ok(_) => closed
+        .Err(_) => true
+    }
+}
+
+priv fn would_block_or_interrupted(err: std.os.Errno) -> bool {
+    err == std.os.Errno { code: std.os.EAGAIN } || err == std.os.Errno { code: std.os.EINTR }
+}
+
+/// Write response frames, stopping when the client is gone.
+///
+/// `since` is when the request was read: Rust's `JobEvents` probes the client at most once
+/// per `HANGUP_CHECK_INTERVAL`, counting from the submission, and so does this.
+priv fn write_frames(fd: std.os.Fd, frames: [str], since: u64) needs { std.os.Libc, std.sys.Clock } {
+    let next_check = since + HANGUP_CHECK_INTERVAL
+    for frame in frames {
+        if std.sys.Clock.now() >= next_check {
+            if hung_up(fd) {
+                return
+            }
+            next_check = std.sys.Clock.now() + HANGUP_CHECK_INTERVAL
+        }
+        match try std.os.send_all(fd, std.bytes.of_str(frame)) {
+            .Ok(_) => {}
+            .Err(_) => return
+        }
+    }
+}
+
+/// Rust `refuse`: answer a request whose body was not read. Closing with unread bytes resets
+/// the connection and can lose the answer, so the client gets a moment to finish sending
+/// first.
+pub fn refuse(fd: std.os.Fd, err: engine.sched.SchedError) needs { std.os.Libc } {
+    match try std.os.send_all(fd, std.bytes.of_str(respond_error(err))) {
+        .Ok(_) => {}
+        .Err(_) => return
+    }
+    match try std.os.shutdown_write(fd) {
+        .Ok(_) => {}
+        .Err(_) => return
+    }
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let drained: u64 = 0
+    while drained < MAX_BODY_BYTES {
+        // Rust sets a one-second read timeout; polling for readiness gives the same "give up
+        // after a quiet second".
+        if std.os.term_poll(raw_fd(fd), std.os.POLLIN, 1000) <= 0 {
+            return
+        }
+        match try std.os.Fd.read(fd, mut buf.items.slice_mut(0, 65536)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return
+                }
+                drained += n
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+/// Read one request's bytes from a connection: until the bytes decide the request, or the
+/// client stops sending.
+priv fn read_request(fd: std.os.Fd) -> std.bytes.Bytes needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(65536, 0u8)
+    loop {
+        match request_progress(buf.view_of()) {
+            .Decided => break
+            .Incomplete => {}
+        }
+        match try std.os.Fd.read(fd, mut chunk.items.slice_mut(0, 65536)) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                buf.push_bytes(chunk.view_range(0, n))
+            }
+            .Err(_) => break
+        }
+    }
+    buf
+}
+
+/// Rust's driver prints each `[step]` line to stderr when `LEET_STEP_STATS` is set; `serve`
+/// does that here, since `Driver.run` only returns them.
+priv fn report_step_stats(mut server: Server) needs { std.sys.Host } {
+    let lines = std.mem.take(mut server.step_stats)
+    match std.sys.Env.var("LEET_STEP_STATS") {
+        .Some(_) => {
+            for line in lines {
+                std.sys.Stdio.eprintln("$line\n")
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Rust `serve`: accept connections for ever, one at a time.
+pub fn serve(listener: std.os.Fd, mut server: Server) needs { std.os.Libc, std.sys.Host, engine.sched.ServeBackend, std.sys.Clock } {
+    let accepting = true
+    while accepting {
+        match try std.os.accept(listener) {
+            .Ok(conn) => serve_connection(move conn, mut server)
+            // Rust's `listener.incoming().flatten()` skips a failed accept.
+            .Err(_) => {}
+        }
+    }
+}
+
+/// One connection: read a request, answer it, close.
+pub fn serve_connection(move conn: std.os.Fd, mut server: Server) needs { std.os.Libc, std.sys.Host, engine.sched.ServeBackend, std.sys.Clock } {
+    match try std.os.Libc.setsockopt(
+        raw_fd(conn),
+        std.os.IPPROTO_TCP,
+        std.os.TCP_NODELAY,
+        std.os.SockOpt { value: 1 },
+        4
+    ) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let bytes = read_request(conn)
+    let since = std.sys.Clock.now()
+    match parse_request(bytes.view_of()) {
+        .Ok(req) => {
+            let resp = handle(mut server, move req)
+            write_frames(conn, resp.frames.view_of(), since)
+        }
+        .Err(.Refused(err)) => refuse(conn, err)
+        // The connection failed: there is nobody to answer.
+        .Err(.Io(_)) => {}
+    }
+    report_step_stats(mut server)
+    match try std.os.close(move conn) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}

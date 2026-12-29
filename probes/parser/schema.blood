@@ -1,0 +1,477 @@
+/// JSON Schema typing for tool-call arguments: the slice of `src/api/toolcall.rs` that
+/// `qwen_xml.rs` uses (declared types, schema matching, and schema-typed argument decoding).
+namespace qwen_xml
+
+pub struct ToolSchema {
+    properties: std.Map<str, std.json.Value>
+    required: std.Set<str>
+    additional_properties: Option<std.json.Value>
+}
+
+pub struct ToolSchemas {
+    tools: std.Map<str, ToolSchema>
+}
+
+fn value_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try std.json.Value.get(v, key)
+    match r {
+        .Ok(found) => Option.Some(found)
+        .Err(_) => Option.None
+    }
+}
+
+fn value_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try std.json.Value.at(v, i)
+    match r {
+        .Ok(found) => Option.Some(found)
+        .Err(_) => Option.None
+    }
+}
+
+fn parse_json(text: str) -> Option<std.json.Value> {
+    let r = try std.json.Value.parse(text)
+    match r {
+        .Ok(v) => Option.Some(v)
+        .Err(_) => Option.None
+    }
+}
+
+fn number_is_float(n: std.json.Number) -> bool {
+    std.text.contains(n.text, ".") || std.text.contains(n.text, "e") || std.text.contains(n.text, "E")
+}
+
+fn type_name(value: std.json.Value) -> str {
+    if value.is_null() {
+        return "null"
+    }
+    if value.is_bool() {
+        return "boolean"
+    }
+    if value.is_number() {
+        match value {
+            .Number { value: num } => {
+                if number_is_float(num) {
+                    return "number"
+                }
+                return "integer"
+            }
+            _ => return "integer"
+        }
+    }
+    if value.is_str() {
+        return "string"
+    }
+    if value.is_array() {
+        return "array"
+    }
+    if value.is_object() {
+        return "object"
+    }
+    "unknown"
+}
+
+fn array_contains(arr: std.json.Value, x: std.json.Value) -> bool {
+    let i: u64 = 0
+    while i < std.json.Value.len(arr) {
+        match value_at(arr, i) {
+            .Some(e) => {
+                if e == x {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// Collect every JSON type a parameter schema admits.
+fn declared_types(schema: std.json.Value, mut out: Vec<str>) {
+    let ty = value_get(schema, "type")
+    if ty is .Some(t) {
+        match value_at_type(t, mut out) {
+            .Handled => {}
+            .Untyped => declared_types_untyped(schema, mut out)
+        }
+    } else {
+        declared_types_untyped(schema, mut out)
+    }
+    let unions: [str; 3] = ["anyOf", "oneOf", "allOf"]
+    for union in unions {
+        match value_get(schema, union) {
+            .Some(members) => {
+                if std.json.Value.is_array(members) {
+                    let i: u64 = 0
+                    while i < std.json.Value.len(members) {
+                        match value_at(members, i) {
+                            .Some(e) => declared_types(e, mut out),
+                            .None => {}
+                        }
+                        i += 1
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+@derive(Copy)
+enum TypeHandled {
+    Handled
+    Untyped
+}
+
+fn value_at_type(t: std.json.Value, mut out: Vec<str>) -> TypeHandled {
+    if std.json.Value.is_str(t) {
+        match std.json.Value.as_str(t) {
+            .Some(name) => {
+                out.push(name)
+                return TypeHandled.Handled
+            }
+            .None => return TypeHandled.Untyped
+        }
+    }
+    if std.json.Value.is_array(t) {
+        let i: u64 = 0
+        while i < std.json.Value.len(t) {
+            match value_at(t, i) {
+                .Some(e) => {
+                    match std.json.Value.as_str(e) {
+                        .Some(name) => out.push(name),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        return TypeHandled.Handled
+    }
+    TypeHandled.Untyped
+}
+
+fn declared_types_untyped(schema: std.json.Value, mut out: Vec<str>) {
+    match value_get(schema, "const") {
+        .Some(c) => out.push(type_name(c)),
+        .None => {}
+    }
+    match value_get(schema, "enum") {
+        .Some(values) => {
+            if std.json.Value.is_array(values) {
+                let i: u64 = 0
+                while i < std.json.Value.len(values) {
+                    match value_at(values, i) {
+                        .Some(v) => out.push(type_name(v)),
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+        }
+        .None => {}
+    }
+    if value_get(schema, "properties").is_some() {
+        out.push("object")
+    }
+    if value_get(schema, "items").is_some() {
+        out.push("array")
+    }
+}
+
+fn value_matches_types(value: std.json.Value, types: Vec<str>) -> bool {
+    let name = type_name(value)
+    if std.Vec.contains(types, name) {
+        return true
+    }
+    name == "integer" && std.Vec.contains(types, "number")
+}
+
+fn value_matches_schema(value: std.json.Value, schema: std.json.Value) -> bool {
+    if schema == (std.json.Value.Bool { value: false }) {
+        return false
+    }
+    if !schema.is_object() {
+        return true
+    }
+    match value_get(schema, "const") {
+        .Some(constant) => {
+            if value != constant {
+                return false
+            }
+        }
+        .None => {}
+    }
+    match value_get(schema, "enum") {
+        .Some(allowed) => {
+            if std.json.Value.is_array(allowed) {
+                if !array_contains(allowed, value) {
+                    return false
+                }
+            }
+        }
+        .None => {}
+    }
+    match value_get(schema, "allOf") {
+        .Some(branches) => {
+            if std.json.Value.is_array(branches) {
+                let i: u64 = 0
+                while i < std.json.Value.len(branches) {
+                    match value_at(branches, i) {
+                        .Some(branch) => {
+                            if !value_matches_schema(value, branch) {
+                                return false
+                            }
+                        }
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+        }
+        .None => {}
+    }
+    let unions: [str; 2] = ["anyOf", "oneOf"]
+    for union in unions {
+        match value_get(schema, union) {
+            .Some(branches) => {
+                if std.json.Value.is_array(branches) && std.json.Value.len(branches) > 0 {
+                    let any_match: bool = false
+                    let i: u64 = 0
+                    while i < std.json.Value.len(branches) {
+                        match value_at(branches, i) {
+                            .Some(branch) => {
+                                if value_matches_schema(value, branch) {
+                                    any_match = true
+                                }
+                            }
+                            .None => {}
+                        }
+                        i += 1
+                    }
+                    if !any_match {
+                        return false
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let types: Vec<str> = Vec.new()
+    declared_types(schema, mut types)
+    types.is_empty() || value_matches_types(value, types)
+}
+
+/// Fallback for Python-cased boolean/None literals (`True`, `False`, `None`) on non-string
+/// typed parameters when JSON parsing fails.
+fn decode_python_literal(raw: str, types: Vec<str>) -> Option<std.json.Value> {
+    let trimmed = std.text.trim(raw)
+    if std.Vec.contains(types, "boolean") {
+        if std.text.eq_ignore_ascii_case(trimmed, "true") {
+            return Option.Some(std.json.Value.Bool { value: true })
+        }
+        if std.text.eq_ignore_ascii_case(trimmed, "false") {
+            return Option.Some(std.json.Value.Bool { value: false })
+        }
+    }
+    if std.Vec.contains(types, "null") && trimmed == "None" {
+        return Option.Some(std.json.Value.Null)
+    }
+    Option.None
+}
+
+/// Type a parameter's raw value text by its schema. Text for a string-only parameter stays
+/// verbatim, even when it is valid JSON; without a declared type, valid JSON wins.
+pub fn argument_value(text: str, schema: Option<std.json.Value>) -> std.json.Value {
+    let types: Vec<str> = Vec.new()
+    if schema is .Some(s) {
+        declared_types(s, mut types)
+    }
+    if types.is_empty() {
+        match parse_json(text) {
+            .Some(v) => return v,
+            .None => return std.json.Value.Str { value: text.clone() }
+        }
+    }
+    if std.Vec.contains(types, "string") {
+        let only_string: bool = true
+        for t in types {
+            if t != "string" {
+                only_string = false
+            }
+        }
+        if only_string {
+            return std.json.Value.Str { value: text.clone() }
+        }
+        match parse_json(text) {
+            .Some(v) => {
+                if !v.is_str() && value_matches_types(v, types) {
+                    return v
+                }
+            }
+            .None => {}
+        }
+        return std.json.Value.Str { value: text.clone() }
+    }
+    match parse_json(text) {
+        .Some(v) => {
+            if value_matches_types(v, types) {
+                return v
+            }
+        }
+        .None => {}
+    }
+    match decode_python_literal(text, types) {
+        .Some(v) => v,
+        .None => std.json.Value.Str { value: text.clone() }
+    }
+}
+
+fn collect_required_keys(schema: std.json.Value, mut out: std.Set<str>) {
+    match value_get(schema, "required") {
+        .Some(required) => {
+            if std.json.Value.is_array(required) {
+                let i: u64 = 0
+                while i < std.json.Value.len(required) {
+                    match value_at(required, i) {
+                        .Some(elem) => {
+                            match std.json.Value.as_str(elem) {
+                                .Some(key) => out.insert(key),
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+        }
+        .None => {}
+    }
+    match value_get(schema, "allOf") {
+        .Some(branches) => {
+            if std.json.Value.is_array(branches) {
+                let i: u64 = 0
+                while i < std.json.Value.len(branches) {
+                    match value_at(branches, i) {
+                        .Some(branch) => collect_required_keys(branch, mut out),
+                        .None => {}
+                    }
+                    i += 1
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn ToolSchema.from_parameters(parameters: Option<std.json.Value>) -> ToolSchema {
+    let properties = std.Map.new<str, std.json.Value>()
+    let required = std.Set.new<str>()
+    let additional: Option<std.json.Value> = Option.None
+    if parameters is .Some(params) {
+        match value_get(params, "properties") {
+            .Some(props) => {
+                match props {
+                    .Object { keys, values } => {
+                        let i: u64 = 0
+                        while i < keys.len() {
+                            properties.insert(keys.get(i).clone(), values.get(i).clone())
+                            i += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        collect_required_keys(params, mut required)
+        additional = value_get(params, "additionalProperties")
+    }
+    ToolSchema { properties, required, additional_properties: additional }
+}
+
+pub fn ToolSchema.parameter_schema(schema: ToolSchema, name: str) -> Option<std.json.Value> {
+    match std.Map.get_cloned_str(schema.properties, name) {
+        .Some(v) => Option.Some(v),
+        .None => schema.additional_properties.clone(),
+    }
+}
+
+pub fn ToolSchema.is_declared(schema: ToolSchema, name: str) -> bool {
+    std.Map.contains_str(schema.properties, name)
+}
+
+pub fn ToolSchema.is_required(schema: ToolSchema, name: str) -> bool {
+    std.Set.contains(schema.required, name)
+}
+
+/// Lightweight check that all required keys are present and decoded arguments match their
+/// declared schemas. Used to gate splitting an unclosed parameter at an embedded tag.
+pub fn ToolSchema.accepts_arguments(schema: ToolSchema, arguments: std.Map<str, std.json.Value>) -> bool {
+    for key in schema.required.items_view() {
+        if !std.Map.contains_str(arguments, key) {
+            return false
+        }
+    }
+    let keys = std.Map.keys_view(arguments)
+    let values = std.Map.values_view(arguments)
+    let i: u64 = 0
+    while i < keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        match schema.parameter_schema(key) {
+            .Some(param_schema) => {
+                if !value_matches_schema(value, param_schema) {
+                    return false
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn ToolSchemas.new(tools: Option<std.json.Value>) -> ToolSchemas {
+    let map = std.Map.new<str, ToolSchema>()
+    if tools is .Some(arr) {
+        if std.json.Value.is_array(arr) {
+            let i: u64 = 0
+            while i < std.json.Value.len(arr) {
+                match value_at(arr, i) {
+                    .Some(tool) => {
+                        let function = match value_get(tool, "function") {
+                            .Some(f) => f,
+                            .None => tool.clone(),
+                        }
+                        let name_opt: Option<str> = match value_get(function, "name") {
+                            .Some(nm) => std.json.Value.as_str(nm),
+                            .None => Option.None,
+                        }
+                        match name_opt {
+                            .Some(name) => {
+                                let schema =
+                                    ToolSchema.from_parameters(value_get(function, "parameters"))
+                                map.insert(name, schema)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+    }
+    ToolSchemas { tools: map }
+}
+
+pub fn ToolSchemas.is_empty(schemas: ToolSchemas) -> bool {
+    std.Map.is_empty(schemas.tools)
+}
+
+pub fn ToolSchemas.tool(schemas: ToolSchemas, name: str) -> Option<ToolSchema> {
+    std.Map.get_cloned_str(schemas.tools, name)
+}

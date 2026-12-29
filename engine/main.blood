@@ -1,0 +1,2369 @@
+namespace engine
+
+fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: engine inspect <model-dir|model.fitq>\n       engine encode <model-dir|model.fitq> [text|-]\n       engine render <model-dir|model.fitq> <text> [--no-think] [--effort LEVEL]\n       engine parity <model-dir|model.fitq> <out-dir>\n       engine dump-oracle <model-dir|model.fitq> <out-dir> [--tp N] [--ple-host]\n       engine gen <model-dir|model.fitq> <prompt> [--n N] [--ctx N] [--raw] [--no-think] [--draft DIR] [--no-draft] [--tp N] [--ple-host]\n       engine score <model-dir|model.fitq> <text|-> [--tp N] [--ple-host]\n       engine bench <model-dir|model.fitq> [--prefill N] [--greedy [--n N] [--runs N] [--ctx N] [--think|--no-think] [--prompt TEXT]] [--draft DIR|--no-draft] [--tp N] [--ple-host]\n       engine profile <model-dir|model.fitq> [--batch N] [--steps N] [--ctx N] [--tp N] [--ple-host]\n       engine serve <model-dir|model.fitq> [--host H] [--port P] [--ctx N] [--alias NAME] [--slots N] [--queue N] [--draft DIR] [--draft-n K] [--no-draft] [--no-think] [--tp N] [--ple-host]\n       engine qsa-oracle <model-dir|model.fitq> [full|parity] [N] [--out DIR] [--perturb R]\n       engine kbench [flags]\n")
+}
+
+fn resolve_model_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let model_exists = std.sys.Fs.exists(std.path.join(path, "model.fitq")) ?? false
+    if model_exists {
+        return .Some(path.clone())
+    }
+    if path.ends_with(".fitq") {
+        match try std.path.parent(path) {
+            .Ok(parent) => return .Some(parent)
+            .Err(_) => return .None
+        }
+    }
+    .None
+}
+
+fn stdin_text() -> str needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn inspect_command(dir: str) -> u8 needs { std.sys.Host } {
+    try {
+        let out = engine.fitq.inspect(dir)?
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("open: ${e.format()}\n")
+            1
+        }
+    }
+}
+
+fn encode_command(dir: str, text: str) -> u8 needs { std.sys.Host } {
+    try {
+        let tok = engine.tokenizer.Tokenizer.from_model_dir(dir)?
+        let ids = tok.encode_segment(text, false)
+        let ids_text = ""
+        let i: u64 = 0
+        while i < ids.len() {
+            if i > 0 {
+                ids_text.push(",")
+            }
+            std.text.push_u64(mut ids_text, ids[i].to_u64())
+            i += 1
+        }
+        let decoded = tok.decode(ids)
+        let summary = "# vocab ${tok.vocab_size()} decoded ${engine.tokenizer.rust_debug_string(decoded)}"
+        std.sys.Stdio.write_out(ids_text)?
+        std.sys.Stdio.write_out("\n")?
+        std.sys.Stdio.write_out(summary)?
+        std.sys.Stdio.write_out("\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            1
+        }
+    }
+}
+
+fn render_command(dir: str, text: str, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    try {
+        let tok = engine.tokenizer.Tokenizer.from_model_dir(dir)?
+        let tmpl = engine.chat.ChatTemplate.from_model_dir(dir)?
+        let no_think = false
+        let effort: Option<str> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--no-think" {
+                no_think = true
+            } else if args[i] == "--effort" && i + 1 < args.len() {
+                effort = .Some(args[i + 1].clone())
+                i += 1
+            }
+            i += 1
+        }
+        let kwargs = if no_think {
+            match effort {
+                .Some(level) => engine.chat.object_value([
+                    ("enable_thinking", std.json.Value.Bool { value: false }),
+                    ("reasoning_effort", std.json.Value.Str { value: level }),
+                ])
+                .None => engine.chat.object_value([
+                    ("enable_thinking", std.json.Value.Bool { value: false }),
+                ])
+            }
+        } else {
+            match effort {
+                .Some(level) => engine.chat.object_value([
+                    ("reasoning_effort", std.json.Value.Str { value: level }),
+                ])
+                .None => engine.chat.empty_object()
+            }
+        }
+        let msgs = engine.chat.json_array_for_main(engine.chat.user_message(text))
+        let rendered = tmpl.render(msgs, .None, kwargs)?
+        let ids = tmpl.encode(tok, msgs, .None, kwargs)?
+        let ids_text = ""
+        let j: u64 = 0
+        while j < ids.len() {
+            if j > 0 {
+                ids_text.push(",")
+            }
+            std.text.push_u64(mut ids_text, ids[j].to_u64())
+            j += 1
+        }
+        std.sys.Stdio.write_out(rendered)?
+        std.sys.Stdio.write_out("\n")?
+        std.sys.Stdio.write_out("ids ")?
+        std.sys.Stdio.write_out(ids_text)?
+        std.sys.Stdio.write_out("\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("${e.format()}")
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The CLI of `src/main.rs`: the argument parsers (which every command and the tests
+// below share) first, then the commands themselves further down.
+
+priv const BENCH_CTX: u64 = 4096
+priv const BENCH_PREFILL_RUNS: u64 = 3
+priv const BENCH_PREFILL_DEFAULT: u64 = 2048
+priv const BENCH_GREEDY_MAX_NEW: u64 = 128
+priv const BENCH_GREEDY_RUNS: u64 = 3
+priv const BENCH_GREEDY_MAX_RUNS: u64 = 32
+priv const BENCH_GREEDY_CTX_MIN: u64 = 256
+priv const BENCH_GREEDY_CTX_MAX: u64 = 131072
+priv const BENCH_GREEDY_PROMPT: str = "Explain how a ring buffer works in systems programming, then write a concise lock-free single-producer single-consumer ring buffer in Rust with acquire/release atomics."
+
+/// Rust's `i32::MAX`, the `n_tokens` bound `parse_qsa_options` reports.
+priv const QSA_MAX_TOKENS: u64 = 2147483647
+
+/// The CLI half of `src/main.rs`: the Rust code returns `Err(String)` for every parse
+/// failure and prints it, so each variant formats to that exact message.
+pub enum CliError {
+    InvalidTp { raw: str }
+    TpOutOfRange { tp: u64 }
+    InvalidBounded {
+        flag: str
+        raw: str
+        min: u64
+        max: u64
+    }
+    MissingValue { flag: str }
+    ThinkConflict
+    EmptyPrompt
+    UnknownBenchArgument { arg: str }
+    UnknownProfileArgument { arg: str }
+    Engine { message: str }
+    PrefillWithGreedy
+    RequiresGreedy { name: str }
+    EmptyOut
+    BadPerturb {
+        raw: str
+        message: str
+    }
+    PerturbNotFiniteNonNegative { raw: str }
+    UnknownQsaFlag { flag: str }
+    UnexpectedArgument { arg: str }
+    BadTokenCount {
+        raw: str
+        message: str
+    }
+    TokenCountOutOfRange {
+        n_tokens: u64
+        min_tokens: u64
+        mode: str
+    }
+    Oracle { error: engine.oracle.OracleError }
+    CreateOutDir {
+        out_dir: str
+        message: str
+    }
+    WriteCheckpoint {
+        out_dir: str
+        name: str
+        message: str
+    }
+    Load {
+        message: str
+    }
+}
+
+pub fn CliError.format(move e: CliError) -> str {
+    match e {
+        .InvalidTp { raw } =>
+            "invalid --tp value ${engine.tokenizer.rust_debug_string(raw)} (expected 1, 2, or 3)"
+        .TpOutOfRange { tp } => "--tp ${tp} out of range (expected 1, 2, or 3)"
+        .InvalidBounded { flag, raw, min, max } =>
+            "invalid ${flag} value ${engine.tokenizer.rust_debug_string(raw)} (expected ${min}..=${max})"
+        .MissingValue { flag } => "missing value for ${flag}"
+        .ThinkConflict => "cannot combine --think and --no-think"
+        .EmptyPrompt => "--prompt must not be empty"
+        .UnknownBenchArgument { arg } =>
+            "unknown bench argument ${engine.tokenizer.rust_debug_string(arg)}"
+        .UnknownProfileArgument { arg } =>
+            "unknown profile argument ${engine.tokenizer.rust_debug_string(arg)}"
+        .Engine { message } => message
+        .PrefillWithGreedy => "--prefill cannot be used with --greedy"
+        .RequiresGreedy { name } => "${name} requires --greedy"
+        .EmptyOut => "--out path must not be empty"
+        .BadPerturb { raw, message } =>
+            "--perturb ${engine.tokenizer.rust_debug_string(raw)}: ${message}"
+        .PerturbNotFiniteNonNegative { raw } =>
+            "--perturb must be a finite non-negative float, got ${engine.tokenizer.rust_debug_string(raw)}"
+        .UnknownQsaFlag { flag } =>
+            "unknown qsa-oracle flag ${engine.tokenizer.rust_debug_string(flag)}"
+        .UnexpectedArgument { arg } =>
+            "unexpected argument ${engine.tokenizer.rust_debug_string(arg)} (usage: qsa-oracle [full|parity] [N] [--out DIR] [--perturb R])"
+        .BadTokenCount { raw, message } =>
+            "token count ${engine.tokenizer.rust_debug_string(raw)}: ${message}"
+        .TokenCountOutOfRange { n_tokens, min_tokens, mode } =>
+            "token count ${n_tokens} out of range (${min_tokens}..=${QSA_MAX_TOKENS}) for mode ${mode}"
+        .Oracle { error } => error.format()
+        .CreateOutDir { out_dir, message } => "${out_dir}: ${message}"
+        .WriteCheckpoint { out_dir, name, message } => "${out_dir}/${name}.f32: ${message}"
+        .Load { message } => message
+    }
+}
+
+/// Rust's `opt`: the value following the first `key` at which a two-element window starts.
+priv fn opt(args: [str], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == key {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Rust's `ParseIntError` Display text for a `usize` parse of `raw`.
+priv fn rust_int_parse_message(raw: str) -> str {
+    if raw.is_empty() {
+        "cannot parse integer from empty string"
+    } else {
+        "invalid digit found in string"
+    }
+}
+
+/// Rust's `ParseFloatError` Display text for an `f32` parse of `raw`.
+priv fn rust_float_parse_message(raw: str) -> str {
+    if raw.is_empty() {
+        "cannot parse float from empty string"
+    } else {
+        "invalid float literal"
+    }
+}
+
+/// Rust's `raw.parse::<usize>()`, keeping its error text as data.
+priv fn parse_usize_rust(raw: str) -> Result<u64, str> {
+    let failed = false
+    let message = ""
+    let value = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            failed = true
+            message = rust_int_parse_message(raw)
+            0
+        }
+        std.Overflow { .. } => {
+            failed = true
+            message = "number too large to fit in target type"
+            0
+        }
+    }
+    if failed {
+        return .Err(message)
+    }
+    .Ok(value)
+}
+
+/// Rust's `raw.parse::<f32>()`, keeping its error text as data.
+priv fn parse_f32_rust(raw: str) -> Result<f32, str> {
+    match try std.num.parse_f32(raw) {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err(rust_float_parse_message(raw))
+    }
+}
+
+/// Rust's `parse_tp`: `--tp N`, else the `HIP_VISIBLE_DEVICES` device count, else 2.
+priv fn parse_tp(args: [str]) -> u64 needs { std.sys.Env } fails { CliError } {
+    match opt(args, "--tp") {
+        .Some(raw) => {
+            let tp = match parse_usize_rust(raw) {
+                .Ok(value) => value
+                .Err(_) => fail CliError.InvalidTp { raw: raw.clone() }
+            }
+            if tp < 1 || tp > 3 {
+                fail CliError.TpOutOfRange { tp }
+            }
+            tp
+        }
+        .None => {
+            match std.sys.Env.var("HIP_VISIBLE_DEVICES") {
+                .Some(vis) => {
+                    let devices = vis.split(",")
+                    let count: u64 = 0
+                    for device in devices {
+                        if !device.trim().is_empty() {
+                            count += 1
+                        }
+                    }
+                    if count > 0 {
+                        return std.num.min(count, 3)
+                    }
+                }
+                .None => {}
+            }
+            2
+        }
+    }
+}
+
+/// Rust's `ple_placement_from`.
+priv fn ple_placement_from(args: [str]) -> engine.qwen.geom.PlePlacement {
+    for arg in args {
+        if arg == "--ple-host" {
+            return engine.qwen.geom.PlePlacement.HostMapped
+        }
+    }
+    engine.qwen.geom.PlePlacement.Vram
+}
+
+/// Rust's `parse_usize_bounded`: parse failure and an out-of-range value share one message.
+priv fn parse_usize_bounded(
+    flag: str,
+    raw: str,
+    min: u64,
+    max: u64,
+) -> u64 fails { CliError } {
+    match parse_usize_rust(raw) {
+        .Ok(value) => {
+            if value >= min && value <= max {
+                value
+            } else {
+                fail CliError.InvalidBounded {
+                    flag: flag.clone()
+                    raw: raw.clone()
+                    min
+                    max
+                }
+            }
+        }
+        .Err(_) => fail CliError.InvalidBounded {
+            flag: flag.clone()
+            raw: raw.clone()
+            min
+            max
+        }
+    }
+}
+
+@derive(Eq)
+priv struct GreedyBenchOptions {
+    priv max_new: u64
+    priv runs: u64
+    priv ctx: u64
+    priv enable_thinking: bool
+    priv prompt: str
+}
+
+@derive(Eq)
+priv enum BenchMode {
+    Kernel { prefill_tokens: u64 }
+    Greedy(GreedyBenchOptions)
+}
+
+/// Rust's `parse_bench_mode`: `--prefill` selects the kernel bench, `--greedy` the decode arm.
+priv fn parse_bench_mode(args: [str]) -> BenchMode fails { CliError } {
+    let greedy = false
+    for arg in args {
+        if arg == "--greedy" {
+            greedy = true
+        }
+    }
+    let prefill_tokens: Option<u64> = .None
+    let max_new: Option<u64> = .None
+    let runs: Option<u64> = .None
+    let ctx: Option<u64> = .None
+    let think: Option<bool> = .None
+    let prompt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--greedy" | "--ple-host" | "--no-draft" => {
+                i += 1
+            }
+            "--tp" | "--draft" => {
+                if i + 1 >= args.len() {
+                    fail CliError.MissingValue { flag: arg.clone() }
+                }
+                i += 2
+            }
+            "--prefill" => {
+                if i + 1 >= args.len() {
+                    fail CliError.MissingValue { flag: "--prefill" }
+                }
+                prefill_tokens = .Some(parse_usize_bounded("--prefill", args[i + 1], 1, BENCH_CTX)?)
+                i += 2
+            }
+            "--n" => {
+                if i + 1 >= args.len() {
+                    fail CliError.MissingValue { flag: "--n" }
+                }
+                max_new = .Some(parse_usize_bounded("--n", args[i + 1], 1, BENCH_CTX)?)
+                i += 2
+            }
+            "--runs" => {
+                if i + 1 >= args.len() {
+                    fail CliError.MissingValue { flag: "--runs" }
+                }
+                runs = .Some(parse_usize_bounded("--runs", args[i + 1], 1, BENCH_GREEDY_MAX_RUNS)?)
+                i += 2
+            }
+            "--ctx" => {
+                if i + 1 >= args.len() {
+                    fail CliError.MissingValue { flag: "--ctx" }
+                }
+                ctx = .Some(
+                    parse_usize_bounded(
+                        "--ctx",
+                        args[i + 1],
+                        BENCH_GREEDY_CTX_MIN,
+                        BENCH_GREEDY_CTX_MAX,
+                    )?,
+                )
+                i += 2
+            }
+            "--think" => {
+                match think {
+                    .Some(false) => fail CliError.ThinkConflict
+                    _ => {}
+                }
+                think = .Some(true)
+                i += 1
+            }
+            "--no-think" => {
+                match think {
+                    .Some(true) => fail CliError.ThinkConflict
+                    _ => {}
+                }
+                think = .Some(false)
+                i += 1
+            }
+            "--prompt" => {
+                if i + 1 >= args.len() {
+                    fail CliError.MissingValue { flag: "--prompt" }
+                }
+                let text = args[i + 1]
+                if text.is_empty() {
+                    fail CliError.EmptyPrompt
+                }
+                prompt = .Some(text.clone())
+                i += 2
+            }
+            other => fail CliError.UnknownBenchArgument { arg: other.clone() }
+        }
+    }
+
+    if greedy {
+        match prefill_tokens {
+            .Some(_) => fail CliError.PrefillWithGreedy
+            .None => {}
+        }
+        let thinking = match think {
+            .Some(value) => value
+            .None => false
+        }
+        let text = match prompt {
+            .Some(value) => value
+            .None => BENCH_GREEDY_PROMPT.clone()
+        }
+        .Greedy(GreedyBenchOptions {
+            max_new: max_new ?? BENCH_GREEDY_MAX_NEW,
+            runs: runs ?? BENCH_GREEDY_RUNS,
+            ctx: ctx ?? BENCH_CTX,
+            enable_thinking: thinking,
+            prompt: text,
+        })
+    } else {
+        if max_new.is_some() {
+            fail CliError.RequiresGreedy { name: "--n" }
+        }
+        if runs.is_some() {
+            fail CliError.RequiresGreedy { name: "--runs" }
+        }
+        if ctx.is_some() {
+            fail CliError.RequiresGreedy { name: "--ctx" }
+        }
+        if think.is_some() {
+            fail CliError.RequiresGreedy { name: "--think/--no-think" }
+        }
+        if prompt.is_some() {
+            fail CliError.RequiresGreedy { name: "--prompt" }
+        }
+        .Kernel { prefill_tokens: prefill_tokens ?? BENCH_PREFILL_DEFAULT }
+    }
+}
+
+/// Rust's `parse_profile_options`: `--batch`, `--steps`, `--ctx` and the `--inner` child flag.
+/// `--tp` and `--ple-host` are consumed here and read again by the caller's `load_engine`.
+priv fn parse_profile_options(args: [str]) -> (u64, u64, u64, bool) fails { CliError } {
+    let batch: u64 = 1
+    let steps: u64 = 8
+    let ctx: u64 = BENCH_CTX
+    let inner = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--inner" {
+            inner = true
+            i += 1
+        } else if arg == "--ple-host" {
+            i += 1
+        } else if arg == "--tp" {
+            if i + 1 >= args.len() {
+                fail CliError.MissingValue { flag: "--tp" }
+            }
+            i += 2
+        } else if arg == "--batch" {
+            if i + 1 >= args.len() {
+                fail CliError.MissingValue { flag: "--batch" }
+            }
+            batch = parse_usize_bounded("--batch", args[i + 1], 1, engine.qwen.engine.MAX_BATCH)?
+            i += 2
+        } else if arg == "--steps" {
+            if i + 1 >= args.len() {
+                fail CliError.MissingValue { flag: "--steps" }
+            }
+            steps = parse_usize_bounded("--steps", args[i + 1], 1, 64)?
+            i += 2
+        } else if arg == "--ctx" {
+            if i + 1 >= args.len() {
+                fail CliError.MissingValue { flag: "--ctx" }
+            }
+            ctx = parse_usize_bounded(
+                "--ctx",
+                args[i + 1],
+                BENCH_GREEDY_CTX_MIN,
+                BENCH_GREEDY_CTX_MAX
+            )?
+            i += 2
+        } else {
+            fail CliError.UnknownProfileArgument { arg: arg.clone() }
+        }
+    }
+    (batch, steps, ctx, inner)
+}
+
+/// FNV-1a over each token id's little-endian bytes, as `print_greedy_arm` hashes them.
+priv fn fnv1a64_u32(ids: [u32]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for id in ids {
+        let value: u64 = id.to_u64()
+        let shift: u64 = 0
+        while shift < 32 {
+            let byte: u64 = (value >> shift) & 0xFF
+            hash = std.u64.wrapping_mul(hash ^ byte, 0x100000001b3)
+            shift += 8
+        }
+    }
+    hash
+}
+
+/// Rust's `first_token_diff`: the first index where `a` and `b` differ.
+priv fn first_token_diff(
+    a: [u32],
+    b: [u32],
+) -> Option<(u64, Option<u32>, Option<u32>)> {
+    let n = std.num.max(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        let left: Option<u32> = if i < a.len() { .Some(a[i]) } else { .None }
+        let right: Option<u32> = if i < b.len() { .Some(b[i]) } else { .None }
+        if left != right {
+            return .Some((i, left, right))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Rust's `prefill_prompt`: repeat `seed` to exactly `n_tokens` ids.
+priv fn prefill_prompt(seed: [u32], n_tokens: u64) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(n_tokens)
+    let i: u64 = 0
+    while i < n_tokens {
+        ids.push(seed[i % seed.len()])
+        i += 1
+    }
+    ids
+}
+
+/// Rust's `report`: print the failure on stderr and turn it into the exit status.
+pub fn report(result: Result<(), CliError>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(_) => 0
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.clone().format())
+            1
+        }
+    }
+}
+
+/// Rust's `parse_qsa_options`.
+pub fn parse_qsa_options(args: [str]) -> engine.oracle.QsaOptions fails { CliError } {
+    let positional: Vec<str> = Vec.new()
+    let out: Option<str> = .None
+    let perturb: Option<f32> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--out" {
+            if i + 1 >= args.len() {
+                fail CliError.MissingValue { flag: "--out" }
+            }
+            let dir = args[i + 1]
+            if dir.is_empty() {
+                fail CliError.EmptyOut
+            }
+            out = .Some(dir.clone())
+            i += 2
+        } else if arg == "--perturb" {
+            if i + 1 >= args.len() {
+                fail CliError.MissingValue { flag: "--perturb" }
+            }
+            let raw = args[i + 1]
+            let value = match parse_f32_rust(raw) {
+                .Ok(v) => v
+                .Err(message) => fail CliError.BadPerturb {
+                    raw: raw.clone()
+                    message
+                }
+            }
+            if !std.f32.is_finite(value) || value < 0.0 {
+                fail CliError.PerturbNotFiniteNonNegative { raw: raw.clone() }
+            }
+            perturb = .Some(value)
+            i += 2
+        } else if arg.starts_with("-") {
+            fail CliError.UnknownQsaFlag { flag: arg.clone() }
+        } else {
+            positional.push(arg.clone())
+            i += 1
+        }
+    }
+    if positional.len() > 2 {
+        fail CliError.UnexpectedArgument { arg: positional[2].clone() }
+    }
+    let mode_raw = match positional.get_cloned(0) {
+        .Some(value) => value
+        .None => "full"
+    }
+    let mode = match try engine.oracle.QsaMode.from_str(mode_raw) {
+        .Ok(value) => value
+        .Err(error) => fail CliError.Oracle { error }
+    }
+    let n_tokens = match positional.get_cloned(1) {
+        .Some(raw) => match parse_usize_rust(raw) {
+            .Ok(value) => value
+            .Err(message) => fail CliError.BadTokenCount {
+                raw: raw.clone()
+                message
+            }
+        }
+        .None => mode.default_tokens()
+    }
+    let min_tokens = mode.min_tokens()
+    if n_tokens < min_tokens || n_tokens > QSA_MAX_TOKENS {
+        fail CliError.TokenCountOutOfRange {
+            n_tokens: n_tokens
+            min_tokens: min_tokens
+            mode: mode.to_str()
+        }
+    }
+    let out_dir = match out {
+        .Some(value) => value
+        .None => "/tmp/qsa_oracle"
+    }
+    let positive: Option<f32> = .None
+    match perturb {
+        .Some(value) => {
+            if value > 0.0 {
+                positive = .Some(value)
+            }
+        }
+        .None => {}
+    }
+    engine.oracle.QsaOptions {
+        mode: mode
+        n_tokens: n_tokens
+        out: out_dir
+        perturb: positive
+    }
+}
+
+/// Rust's `qsa_oracle_cmd`.
+priv fn qsa_oracle_command(dir: str, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let result: Result<(), CliError> = match try parse_qsa_options(args) {
+        .Ok(options) => {
+            match try engine.oracle.run_qsa(dir, options) {
+                .Ok(_) => .Ok(())
+                .Err(error) => .Err(CliError.Oracle { error })
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+    report(result)
+}
+
+/// Rust's `write` closure in `parity_cmd`: one little-endian `f32` checkpoint blob.
+priv fn write_checkpoint(
+    dir: str,
+    name: str,
+    data: [f32],
+) -> () needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        bytes.push_u32_le(std.f32.to_bits(data[i]))
+        i += 1
+    }
+    let path = std.path.join(dir, "${name}.f32")
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes)) catch {
+        e => fail CliError.WriteCheckpoint {
+            out_dir: dir.clone()
+            name: name.clone()
+            message: std.text.show(e)
+        }
+    }
+}
+
+/// Rust's `parity_cmd`: the fp32 CPU forward pass on the parity probe prompt, dumped in
+/// the same layout `dump-oracle` writes the GPU's checkpoints.
+priv fn parity_command(dir: str, args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: parity <model-dir> <out-dir>")
+        return 1
+    }
+    let out_dir = args[0].clone()
+    let tok = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    let tmpl = match try engine.chat.ChatTemplate.from_model_dir(dir) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("chat: ${e.format()}")
+            return 1
+        }
+    }
+    let kwargs = engine.chat.object_value([
+        ("enable_thinking", std.json.Value.Bool { value: false }),
+    ])
+    let msgs = engine.chat.json_array_for_main(
+        engine.chat.user_message("What is the capital of France? Answer in one word."),
+    )
+    let ids = match try tmpl.encode(tok, msgs, .None, kwargs) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("render: ${e.format()}")
+            return 1
+        }
+    }
+    let out = match try engine.oracle.forward_parity(dir, ids) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("oracle: ${e.format()}")
+            return 1
+        }
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        e => return report(.Err(CliError.CreateOutDir {
+            out_dir: out_dir.clone()
+            message: std.text.show(e)
+        }))
+    }
+    let count = out.checkpoints.len()
+    let top1 = out.top1
+    let keys = out.checkpoints.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        match out.checkpoints.get_cloned(keys[i]) {
+            .Some(data) => write_checkpoint(out_dir, keys[i], data) catch {
+                e => return report(.Err(e))
+            }
+            .None => assert false
+        }
+        i += 1
+    }
+    write_checkpoint(out_dir, "logits_last", out.logits) catch {
+        e => return report(.Err(e))
+    }
+    let decoded = engine.tokenizer.rust_debug_string(tok.decode([top1]))
+    let line = "dumped ${count} oracle checkpoints, top1=${top1} (${decoded})\n"
+    match try std.sys.Stdio.write_out(line) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            return 1
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// GPU command helpers (`load_engine`, `load_serve_engine`, `think_kwargs`,
+// `auto_drafter_path` in `src/main.rs`).
+// ---------------------------------------------------------------------------
+
+/// Rust's `load_engine`: TP from `--tp`/`HIP_VISIBLE_DEVICES`, PLE placement from `--ple-host`.
+priv fn load_engine(
+    dir: str,
+    max_ctx: u64,
+    args: [str],
+) -> engine.qwen.engine.QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Env,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { CliError }
+{
+    let tp = parse_tp(args)?
+    let ple = ple_placement_from(args)
+    match try engine.qwen.engine.QwenEngine.load(dir, max_ctx, tp, ple) {
+        .Ok(e) => e
+        .Err(err) => fail CliError.Load { message: err.format() }
+    }
+}
+
+/// Rust's `load_serve_engine`: the multi-slot engine load.
+priv fn load_serve_engine(
+    dir: str,
+    max_ctx: u64,
+    args: [str],
+    n_slots: u64,
+) -> engine.qwen.engine.QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Env,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { CliError }
+{
+    let tp = parse_tp(args)?
+    let ple = ple_placement_from(args)
+    match try engine.qwen.engine.QwenEngine.load_with_slots(dir, max_ctx, tp, ple, n_slots) {
+        .Ok(e) => e
+        .Err(err) => fail CliError.Load { message: err.format() }
+    }
+}
+
+/// Rust's `think_kwargs`: the reasoning controls from `--no-think` and `--effort LEVEL`.
+priv fn think_kwargs(args: [str]) -> std.json.Value {
+    let no_think = false
+    for arg in args {
+        if arg == "--no-think" {
+            no_think = true
+        }
+    }
+    let effort: Option<str> = opt(args, "--effort")
+    if no_think {
+        match effort {
+            .Some(level) => engine.chat.object_value([
+                ("enable_thinking", std.json.Value.Bool { value: false }),
+                ("reasoning_effort", std.json.Value.Str { value: level }),
+            ])
+            .None => engine.chat.object_value([
+                ("enable_thinking", std.json.Value.Bool { value: false }),
+            ])
+        }
+    } else {
+        match effort {
+            .Some(level) => engine.chat.object_value([
+                ("reasoning_effort", std.json.Value.Str { value: level }),
+            ])
+            .None => engine.chat.empty_object()
+        }
+    }
+}
+
+/// Rust's `auto_drafter_path`: `--no-draft`, then `--draft DIR`, then the sibling
+/// `Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq` next to the model directory.
+priv fn auto_drafter_path(dir: str, args: [str]) -> Option<str>
+    needs { std.sys.Fs } {
+    for arg in args {
+        if arg == "--no-draft" {
+            return .None
+        }
+    }
+    match opt(args, "--draft") {
+        .Some(p) => return .Some(p.clone())
+        .None => {}
+    }
+    match try std.path.parent(dir) {
+        .Ok(parent) => {
+            let cand = std.path.join(parent, "Qwen4-35B-A3B-DFlash2-FITQ-t6")
+            let marker = std.path.join(cand, "drafter.fitq")
+            if (std.sys.Fs.exists(marker) ?? false) {
+                .Some(cand)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Rust's `dump_oracle_cmd`: run the parity prompt and write every dump checkpoint plus
+/// `logits_last.f32` in `dump-oracle`'s layout.
+priv fn dump_oracle_command(dir: str, args: Vec<str>) -> u8
+    needs {
+        std.sys.Host,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: dump-oracle <model-dir> <out-dir>")
+        return 1
+    }
+    let out_dir = args[0].clone()
+    let tok = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    let tmpl = match try engine.chat.ChatTemplate.from_model_dir(dir) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("chat: ${e.format()}")
+            return 1
+        }
+    }
+    let kwargs = engine.chat.object_value([
+        ("enable_thinking", std.json.Value.Bool { value: false }),
+    ])
+    let msgs = engine.chat.json_array_for_main(
+        engine.chat.user_message("What is the capital of France? Answer in one word."),
+    )
+    let ids = match try tmpl.encode(tok, msgs, .None, kwargs) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("encode: ${e.format()}")
+            return 1
+        }
+    }
+    let eng = match try load_engine(dir, 4096, tail_args(args, 1)) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("load: ${e.format()}")
+            return 1
+        }
+    }
+    defer engine.qwen.engine.QwenEngine.close(move eng)
+    let dumps = engine.qwen.engine.Dumps.enabled()
+    let res = match try engine.qwen.forward.forward_chunk(
+        mut eng,
+        ids.view_of(),
+        true,
+        mut dumps,
+    ) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("forward: ${e.format()}")
+            return 1
+        }
+    }
+    let am = res.0
+    let logits = res.1
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        e => {
+            let got = engine.tokenizer.rust_debug_string(out_dir)
+            std.sys.Stdio.eprintln("mkdir ${got}: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    let entries = dumps.entries
+    // BTreeMap order: sort by checklist name.
+    let i: u64 = 0
+    while i < entries.len() {
+        let j = i + 1
+        while j < entries.len() {
+            if entries[j].0 < entries[i].0 {
+                let tmp_name = entries[i].0.clone()
+                entries[i].0 = entries[j].0.clone()
+                entries[j].0 = tmp_name
+                let tmp_data = std.mem.take(mut entries[i].1)
+                let moved = std.mem.replace(mut entries[j].1, move tmp_data)
+                entries[i].1 = moved
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let wi: u64 = 0
+    while wi < entries.len() {
+        write_checkpoint(out_dir, entries[wi].0.clone(), entries[wi].1.view_of()) catch {
+            e => return report(.Err(e))
+        }
+        wi += 1
+    }
+    let vocab = eng.geom().vocab
+    let last_start = (ids.len() - 1) * vocab
+    let last_logits: Vec<f32> = Vec.with_capacity(vocab)
+    let lk: u64 = 0
+    while lk < vocab {
+        last_logits.push(logits[last_start + lk])
+        lk += 1
+    }
+    write_checkpoint(out_dir, "logits_last", last_logits.view_of()) catch {
+        e => return report(.Err(e))
+    }
+    let total_nll: f64 = 0.0
+    let t: u64 = 0
+    while t + 1 < ids.len() {
+        let row_start = t * vocab
+        let max_l: f32 = std.f32.NEG_INFINITY
+        let j: u64 = 0
+        while j < vocab {
+            max_l = std.f32.max(max_l, logits[row_start + j])
+            j += 1
+        }
+        let sum_exp: f64 = 0.0
+        let j2: u64 = 0
+        while j2 < vocab {
+            sum_exp += std.f64.exp((logits[row_start + j2] - max_l).to_f64())
+            j2 += 1
+        }
+        let lp = (logits[row_start + ids[t + 1].to_u64()] - max_l).to_f64()
+            - std.f64.ln(sum_exp)
+        total_nll -= lp
+        t += 1
+    }
+    let nll = total_nll / (ids.len() - 1).to_f64()
+    let last_id = am[am.len() - 1]
+    let decode_text = engine.tokenizer.rust_debug_string(tok.decode([last_id]))
+    let line = "dumped ${entries.len()} tensors, prompt_nll=${std.text.fmt_f64_fixed_ties_even(nll, 6)}, top1=${last_id} (${decode_text})\n"
+    match try std.sys.Stdio.write_out(line) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            return 1
+        }
+    }
+    0
+}
+
+/// Rust's `gen_cmd`: greedy generation, auto-loading the sibling DFlash2 drafter unless
+/// `--no-draft`. Prints the decoded text on stdout and the Rust timing summary on stderr, plus
+/// an `ids <csv>` diagnostic line for token-level parity checks.
+/// The parsed `gen` flags: `--n N` (default 64), `--ctx N` (default 4096), `--raw`. An
+/// unparsable number falls back to the default, exactly as Rust's `opt(...).and_then(parse).ok()
+/// .unwrap_or(...)` does.
+@derive(Copy, Eq)
+pub struct GenOptions {
+    pub max_new: u64
+    pub max_ctx: u64
+    pub raw: bool
+}
+
+pub fn parse_gen_options(args: [str]) -> GenOptions {
+    let max_new: u64 = 64
+    match opt(args, "--n") {
+        .Some(raw) => match parse_usize_rust(raw) {
+            .Ok(v) => max_new = v
+            .Err(_) => {}
+        }
+        .None => {}
+    }
+    let max_ctx: u64 = 4096
+    match opt(args, "--ctx") {
+        .Some(raw) => match parse_usize_rust(raw) {
+            .Ok(v) => max_ctx = v
+            .Err(_) => {}
+        }
+        .None => {}
+    }
+    let raw = false
+    for arg in args {
+        if arg == "--raw" {
+            raw = true
+        }
+    }
+    GenOptions { max_new, max_ctx, raw }
+}
+
+priv fn gen_command(dir: str, prompt: str, args: Vec<str>) -> u8
+    needs {
+        std.sys.Host,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+    let opts = parse_gen_options(args.view_of())
+    let max_new = opts.max_new
+    let max_ctx = opts.max_ctx
+    let raw = opts.raw
+    let draft_path = auto_drafter_path(dir, args)
+    let tok = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    let ids: Vec<u32> = Vec.new()
+    if raw {
+        ids = tok.encode_segment(prompt, true)
+    } else {
+        let tmpl = match try engine.chat.ChatTemplate.from_model_dir(dir) {
+            .Ok(value) => value
+            .Err(e) => {
+                std.sys.Stdio.eprintln("chat: ${e.format()}")
+                return 1
+            }
+        }
+        let msgs = engine.chat.json_array_for_main(engine.chat.user_message(prompt))
+        let kw = think_kwargs(args)
+        ids = match try tmpl.encode(tok, msgs, .None, kw) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("chat: ${e.format()}")
+                return 1
+            }
+        }
+    }
+    let ctx = std.num.max(max_ctx, ids.len() + max_new + 32)
+    let eng = match try load_engine(dir, ctx, args) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("load: ${e.format()}")
+            return 1
+        }
+    }
+    defer engine.qwen.engine.QwenEngine.close(move eng)
+    match draft_path {
+        .Some(dp) => match try engine.qwen.engine.QwenEngine.load_drafter(mut eng, dp) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("drafter: ${e.format()}")
+                return 1
+            }
+        }
+        .None => {}
+    }
+
+    let t_pf = std.sys.Clock.now()
+    let first = match try engine.qwen.engine.QwenEngine.prefill(mut eng, ids.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("prefill: ${e.format()}")
+            return 1
+        }
+    }
+    let pf_s = (std.sys.Clock.now() - t_pf).to_f64() / 1_000_000_000.0
+
+    let gen_ids: Vec<u32> = Vec.with_capacity(max_new)
+    let n_steps: u64 = 0
+    let t_dec = std.sys.Clock.now()
+    if engine.qwen.engine.QwenEngine.has_drafter(eng) {
+        gen_ids.push(first)
+        let next = first
+        while gen_ids.len() < max_new && next != tok.eos && next != tok.bos {
+            n_steps += 1
+            let res = match try engine.qwen.spec.spec_step(mut eng, next) {
+                .Ok(v) => v
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("spec_step: ${e.format()}")
+                    return 1
+                }
+            }
+            let accepted = res.0
+            let nxt = res.1
+            for t in accepted {
+                if gen_ids.len() >= max_new {
+                    break
+                }
+                gen_ids.push(t)
+                if t == tok.eos || t == tok.bos {
+                    next = t
+                    break
+                }
+            }
+            if next != tok.eos && next != tok.bos {
+                next = nxt
+            }
+        }
+    } else {
+        let next = first
+        let step_i: u64 = 0
+        while step_i < max_new {
+            gen_ids.push(next)
+            if next == tok.eos || next == tok.bos {
+                break
+            }
+            n_steps += 1
+            let no_dumps = engine.qwen.engine.Dumps.disabled()
+            let res = match try engine.qwen.forward.forward_chunk(
+                mut eng,
+                [next],
+                false,
+                mut no_dumps,
+            ) {
+                .Ok(v) => v
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("decode: ${e.format()}")
+                    return 1
+                }
+            }
+            next = res.0[0]
+            step_i += 1
+        }
+    }
+    let dec_s = (std.sys.Clock.now() - t_dec).to_f64() / 1_000_000_000.0
+    let decoded = tok.decode(gen_ids.view_of())
+    match try std.sys.Stdio.write_out(decoded) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            return 1
+        }
+    }
+    match try std.sys.Stdio.write_out("\n") {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("write: I/O error\n")
+            return 1
+        }
+    }
+    let n_gen = gen_ids.len()
+    let dec_toks: u64 = if n_gen > 1 { n_gen - 1 } else { 0 }
+    let pf_denom = if pf_s > 1e-9 { pf_s } else { 1e-9 }
+    let dec_denom = if dec_s > 1e-9 { dec_s } else { 1e-9 }
+    let ips = ids.len().to_f64() / pf_denom
+    let dps = dec_toks.to_f64() / dec_denom
+    let tps = if n_steps > 0 { dec_toks.to_f64() / n_steps.to_f64() } else { 0.0 }
+    let summary = "prefill ${ids.len()} tok in ${std.text.fmt_f64_fixed_ties_even(pf_s, 3)}s (${std.text.fmt_f64_fixed_ties_even(ips, 1)} tok/s), decode $n_gen tok in ${std.text.fmt_f64_fixed_ties_even(dec_s, 3)}s (${std.text.fmt_f64_fixed_ties_even(dps, 1)} tok/s, $n_steps steps, ${std.text.fmt_f64_fixed_ties_even(tps, 2)} tok/step)"
+    std.sys.Stdio.eprintln(summary)
+    let id_line = "ids "
+    let gi: u64 = 0
+    while gi < gen_ids.len() {
+        if gi > 0 {
+            id_line.push(",")
+        }
+        std.text.push_u64(mut id_line, gen_ids[gi].to_u64())
+        gi += 1
+    }
+    std.sys.Stdio.eprintln(id_line)
+    0
+}
+
+/// Rust's `score_cmd`: exact prompt NLL and perplexity.
+priv fn score_command(dir: str, args: Vec<str>) -> u8
+    needs {
+        std.sys.Host,
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe
+    } {
+    let tok = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(value) => value
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    if args.len() == 0 {
+        usage()
+        return 2
+    }
+    let text = if args[0] == "-" {
+        stdin_text()
+    } else {
+        args[0].clone()
+    }
+    let ids = tok.encode_segment(text, true)
+    let eng = match try load_engine(dir, std.num.max(ids.len(), 4096), args.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("load: ${e.format()}")
+            return 1
+        }
+    }
+    defer engine.qwen.engine.QwenEngine.close(move eng)
+    match try engine.qwen.engine.QwenEngine.score(mut eng, ids.view_of()) {
+        .Ok(res) => {
+            let nll = res.0
+            let n = res.1
+            let ppl = std.f64.exp(nll)
+            let line = "tokens $n nll ${std.text.fmt_f64_fixed_ties_even(nll, 6)} ppl ${std.text.fmt_f64_fixed_ties_even(ppl, 4)}\n"
+            match try std.sys.Stdio.write_out(line) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("write: I/O error\n")
+                    return 1
+                }
+            }
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("score: ${e.format()}")
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output formatting and the remaining host/GPU commands (`bench_cmd`,
+// `bench_greedy_cmd`, `bench_prefill`, `profile_cmd`, `serve_cmd` in `src/main.rs`).
+// ---------------------------------------------------------------------------
+
+/// Rust's `println!`: one line to stdout. Rust panics if stdout cannot be written;
+/// here the failure is reported and the command keeps going.
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(text) {
+        .Ok(_) => {}
+        .Err(_) => std.sys.Stdio.eprintln("write: I/O error")
+    }
+}
+
+/// Rust's `{:width}`: `text` right-aligned in `width` columns.
+priv fn push_column(mut out: str, text: str, width: u64) {
+    out.push_pad_start(text, width, std.text.Char(32))
+}
+
+/// Rust's `{:.prec}`: fixed-point with `prec` decimals, ties to even.
+priv fn push_fixed(mut out: str, value: f64, prec: u64) {
+    out.push(std.text.fmt_f64_fixed_ties_even(value, prec))
+}
+
+/// Rust's `{:width.prec}`: fixed-point right-aligned in `width` columns.
+priv fn push_fixed_column(mut out: str, value: f64, width: u64, prec: u64) {
+    out.push_pad_start(
+        std.text.fmt_f64_fixed_ties_even(value, prec),
+        width,
+        std.text.Char(32)
+    )
+}
+
+/// Rust's `{value:?}` for an `Option<u32>`.
+priv fn option_u32_debug(value: Option<u32>) -> str {
+    match value {
+        .Some(v) => "Some($v)"
+        .None => "None"
+    }
+}
+
+/// `a / b` rounded up (Rust's `usize::div_ceil`).
+priv fn div_ceil(a: u64, b: u64) -> u64 {
+    if a == 0 {
+        0
+    } else {
+        (a - 1) / b + 1
+    }
+}
+
+/// Rust's `opt(args, key).and_then(|v| v.parse().ok()).unwrap_or(default)`: the value
+/// follows the flag verbatim and any parse failure keeps the default.
+priv fn parse_opt_usize(args: [str], key: str, default: u64) -> u64 {
+    match opt(args, key) {
+        .Some(raw) => match parse_usize_rust(raw) {
+            .Ok(v) => v
+            .Err(_) => default
+        }
+        .None => default
+    }
+}
+
+/// Rust's `GreedyArmResult`: one measured greedy arm's tokens and timings.
+priv struct GreedyArmResult {
+    priv gen_ids: Vec<u32>
+    priv steps: u64
+    priv prefill_best_ms: f64
+    priv prefill_mean_ms: f64
+    priv decode_best_s: f64
+    priv decode_mean_s: f64
+    priv diverged_run: Option<(u64, u64)>
+}
+
+priv fn GreedyArmResult.dec_tokens(r: GreedyArmResult) -> u64 {
+    if r.gen_ids.len() > 1 {
+        r.gen_ids.len() - 1
+    } else {
+        0
+    }
+}
+
+priv fn GreedyArmResult.decode_best_tps(r: GreedyArmResult) -> f64 {
+    r.dec_tokens().to_f64() / std.f64.max(r.decode_best_s, 1e-9)
+}
+
+priv fn GreedyArmResult.decode_mean_tps(r: GreedyArmResult) -> f64 {
+    r.dec_tokens().to_f64() / std.f64.max(r.decode_mean_s, 1e-9)
+}
+
+priv fn GreedyArmResult.mean_accept(r: GreedyArmResult) -> f64 {
+    if r.steps == 0 {
+        0.0
+    } else {
+        r.dec_tokens().to_f64() / r.steps.to_f64()
+    }
+}
+
+/// Rust's `greedy_decode_plain`: one token per `forward_chunk` until `max_new` or a stop id.
+priv fn greedy_decode_plain(
+    mut eng: engine.qwen.engine.QwenEngine,
+    first: u32,
+    max_new: u64,
+    eos: u32,
+    bos: u32,
+) -> (Vec<u32>, u64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { CliError }
+{
+    let gen_ids: Vec<u32> = Vec.with_capacity(max_new)
+    gen_ids.push(first)
+    let next = first
+    let steps: u64 = 0
+    while gen_ids.len() < max_new && next != eos && next != bos {
+        steps += 1
+        let no_dumps = engine.qwen.engine.Dumps.disabled()
+        let res = match try engine.qwen.forward.forward_chunk(mut eng, [next], false, mut no_dumps) {
+            .Ok(v) => v
+            .Err(e) => fail CliError.Engine { message: e.format() }
+        }
+        next = res.0[0]
+        gen_ids.push(next)
+    }
+    (gen_ids, steps)
+}
+
+/// Rust's `greedy_decode_spec`: one `spec_step` per round, taking every accepted token.
+priv fn greedy_decode_spec(
+    mut eng: engine.qwen.engine.QwenEngine,
+    first: u32,
+    max_new: u64,
+    eos: u32,
+    bos: u32,
+) -> (Vec<u32>, u64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { CliError }
+{
+    let gen_ids: Vec<u32> = Vec.with_capacity(max_new)
+    gen_ids.push(first)
+    let next = first
+    let steps: u64 = 0
+    while gen_ids.len() < max_new && next != eos && next != bos {
+        steps += 1
+        let res = match try engine.qwen.spec.spec_step(mut eng, next) {
+            .Ok(v) => v
+            .Err(e) => fail CliError.Engine { message: e.format() }
+        }
+        let accepted = res.0
+        let nxt = res.1
+        for t in accepted {
+            if gen_ids.len() >= max_new {
+                break
+            }
+            gen_ids.push(t)
+            if t == eos || t == bos {
+                next = t
+                break
+            }
+        }
+        if next != eos && next != bos {
+            next = nxt
+        }
+    }
+    (gen_ids, steps)
+}
+
+/// Rust's `run_greedy_arm`: `runs` measured runs plus one warmup, checking that every
+/// run produces the same token ids as the first. `spec` selects the speculative decoder
+/// where the Rust signature takes a `decode` closure.
+priv fn run_greedy_arm(
+    mut eng: engine.qwen.engine.QwenEngine,
+    prompt_ids: [u32],
+    runs: u64,
+    max_new: u64,
+    eos: u32,
+    bos: u32,
+    spec: bool,
+) -> GreedyArmResult
+    needs {
+        engine.hip.HipRt,
+        engine.hip.abi.KernelsAbi,
+        std.Unsafe,
+        std.sys.Env,
+        std.sys.Clock
+    }
+    fails { CliError }
+{
+    let ref_ids: Vec<u32> = Vec.new()
+    let have_ref = false
+    let steps: u64 = 0
+    let prefill_best_ms: f64 = std.f64.INFINITY
+    let prefill_sum_ms: f64 = 0.0
+    let decode_best_s: f64 = std.f64.INFINITY
+    let decode_sum_s: f64 = 0.0
+    let diverged_run: Option<(u64, u64)> = .None
+
+    let run: u64 = 0
+    while run <= runs {
+        engine.qwen.engine.QwenEngine.reset(mut eng)
+        let t_pf = std.sys.Clock.now()
+        let first = match try engine.qwen.engine.QwenEngine.prefill(mut eng, prompt_ids) {
+            .Ok(v) => v
+            .Err(e) => fail CliError.Engine { message: e.format() }
+        }
+        let pf_ms = (std.sys.Clock.now() - t_pf).to_f64() / 1_000_000.0
+
+        let t_dec = std.sys.Clock.now()
+        let decoded = if spec {
+            greedy_decode_spec(mut eng, first, max_new, eos, bos)?
+        } else {
+            greedy_decode_plain(mut eng, first, max_new, eos, bos)?
+        }
+        let gen_ids = decoded.0
+        let run_steps = decoded.1
+        let dec_s = (std.sys.Clock.now() - t_dec).to_f64() / 1_000_000_000.0
+
+        if !have_ref {
+            ref_ids = gen_ids
+            have_ref = true
+            steps = run_steps
+        } else if diverged_run.is_none() {
+            match first_token_diff(ref_ids.view_of(), gen_ids.view_of()) {
+                .Some(diff) => diverged_run = .Some((run, diff.0))
+                .None => {}
+            }
+        }
+
+        if run > 0 {
+            if pf_ms < prefill_best_ms {
+                prefill_best_ms = pf_ms
+            }
+            prefill_sum_ms += pf_ms
+            if dec_s < decode_best_s {
+                decode_best_s = dec_s
+            }
+            decode_sum_s += dec_s
+        }
+        run += 1
+    }
+    GreedyArmResult {
+        gen_ids: ref_ids
+        steps
+        prefill_best_ms
+        prefill_mean_ms: prefill_sum_ms / runs.to_f64()
+        decode_best_s
+        decode_mean_s: decode_sum_s / runs.to_f64()
+        diverged_run
+    }
+}
+
+/// Rust's `print_greedy_arm`: one arm's summary, the determinism warning and, for the
+/// speculative arm, the parity comparison against the plain arm.
+priv fn print_greedy_arm(
+    label: str,
+    prompt_len: u64,
+    res: GreedyArmResult,
+    plain: Option<GreedyArmResult>,
+) needs { std.sys.Stdio } {
+    let dec_toks = res.dec_tokens()
+    let steps_f = res.steps.to_f64()
+    let best_step_ms: f64 = if res.steps > 0 {
+        res.decode_best_s * 1000.0 / steps_f
+    } else {
+        0.0
+    }
+    let mean_step_ms: f64 = if res.steps > 0 {
+        res.decode_mean_s * 1000.0 / steps_f
+    } else {
+        0.0
+    }
+    let out = "\n=== ${label} ===\n"
+    out.push("  prefill : best ")
+    push_fixed_column(mut out, res.prefill_best_ms, 6, 2)
+    out.push(" ms (")
+    push_fixed(mut out, prompt_len.to_f64() * 1000.0 / std.f64.max(res.prefill_best_ms, 1e-9), 0)
+    out.push(" tok/s) | mean ")
+    push_fixed_column(mut out, res.prefill_mean_ms, 6, 2)
+    out.push(" ms (")
+    push_fixed(mut out, prompt_len.to_f64() * 1000.0 / std.f64.max(res.prefill_mean_ms, 1e-9), 0)
+    out.push(" tok/s)\n")
+    out.push("  decode  : best ")
+    push_fixed_column(mut out, res.decode_best_tps(), 6, 1)
+    out.push(" tok/s (")
+    push_fixed(mut out, best_step_ms, 2)
+    out.push(" ms/step) | mean ")
+    push_fixed_column(mut out, res.decode_mean_tps(), 6, 1)
+    out.push(" tok/s (")
+    push_fixed(mut out, mean_step_ms, 2)
+    out.push(" ms/step)\n")
+    out.push("  tokens  : ${res.gen_ids.len()} total (${dec_toks} decoded in ${res.steps} steps, ")
+    push_fixed(mut out, res.mean_accept(), 2)
+    out.push(" tok/step) | hash=0x")
+    out.push(std.text.fmt_hex_u64(fnv1a64_u32(res.gen_ids.view_of()), 16))
+    out.push("\n")
+    match res.diverged_run {
+        .Some(pair) => {
+            out.push("  WARNING : non-deterministic output on run ${pair.0} at token index ${pair.1}\n")
+        }
+        .None => {}
+    }
+    match plain {
+        .Some(p) => {
+            let speedup = res.decode_mean_tps() / std.f64.max(p.decode_mean_tps(), 1e-9)
+            out.push("  vs plain: ")
+            push_fixed(mut out, speedup, 2)
+            out.push("x mean tok/s | parity ")
+            match first_token_diff(p.gen_ids.view_of(), res.gen_ids.view_of()) {
+                .None => out.push("EXACT (${res.gen_ids.len()} / ${p.gen_ids.len()} tok)\n")
+                .Some(diff) => {
+                    out.push("DIFF at idx ${diff.0} (plain=${option_u32_debug(diff.1)}, spec=${option_u32_debug(diff.2)})\n")
+                }
+            }
+        }
+        .None => {}
+    }
+    print_line(out)
+}
+
+/// Rust's `bench_prefill`: one warmup plus `BENCH_PREFILL_RUNS` full prefill passes over a
+/// repeated prompt seed.
+priv fn bench_prefill(
+    mut eng: engine.qwen.engine.QwenEngine,
+    seed: [u32],
+    n_tokens: u64,
+) needs {
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio
+} {
+    let ids = prefill_prompt(seed, n_tokens)
+    let chunks = div_ceil(n_tokens, engine.qwen.engine.MAX_BATCH)
+    let best: f64 = std.f64.INFINITY
+    let sum: f64 = 0.0
+    let run: u64 = 0
+    while run <= BENCH_PREFILL_RUNS {
+        engine.qwen.engine.QwenEngine.reset(mut eng)
+        let t0 = std.sys.Clock.now()
+        match try engine.qwen.engine.QwenEngine.prefill(mut eng, ids.view_of()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("prefill bench failed: ${e.format()}")
+                return
+            }
+        }
+        let ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+        if run > 0 {
+            if ms < best {
+                best = ms
+            }
+            sum += ms
+        }
+        run += 1
+    }
+    let mean = sum / BENCH_PREFILL_RUNS.to_f64()
+    let out = "\n=== Prefill (${n_tokens} tok, ${chunks} chunks of ${engine.qwen.engine.MAX_BATCH}, 1 warmup + ${BENCH_PREFILL_RUNS} runs) ===\n"
+    out.push("  best ")
+    push_fixed(mut out, best, 1)
+    out.push(" ms (")
+    push_fixed(mut out, n_tokens.to_f64() * 1000.0 / best, 0)
+    out.push(" tok/s) | mean ")
+    push_fixed(mut out, mean, 1)
+    out.push(" ms (")
+    push_fixed(mut out, n_tokens.to_f64() * 1000.0 / mean, 0)
+    out.push(" tok/s)\n")
+    print_line(out)
+}
+
+/// Rust's `bench_greedy_cmd`: the greedy bench protocol header, the plain greedy arm and,
+/// when a drafter was found, the speculative arm against it.
+priv fn bench_greedy_command(
+    dir: str,
+    args: [str],
+    opts: GreedyBenchOptions,
+) -> u8 needs {
+    std.sys.Host,
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe
+} {
+    let tok = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    let tmpl = match try engine.chat.ChatTemplate.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("chat: ${e.format()}")
+            return 1
+        }
+    }
+    let kwargs = engine.chat.object_value([
+        ("enable_thinking", std.json.Value.Bool { value: opts.enable_thinking }),
+    ])
+    let msgs = engine.chat.json_array_for_main(engine.chat.user_message(opts.prompt))
+    let prompt_ids = match try tmpl.encode(tok, msgs, .None, kwargs) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("render: ${e.format()}")
+            return 1
+        }
+    }
+    let ctx = std.num.max(opts.ctx, prompt_ids.len() + opts.max_new + 32)
+    let eng = match try load_engine(dir, ctx, args) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("load: ${e.format()}")
+            return 1
+        }
+    }
+    defer engine.qwen.engine.QwenEngine.close(move eng)
+    let draft_path = auto_drafter_path(dir, args)
+    let ple = if ple_placement_from(args) == engine.qwen.geom.PlePlacement.HostMapped {
+        "host"
+    } else {
+        "vram"
+    }
+    let header = "=== Greedy Bench Protocol ===\n"
+    header.push("  model   : ${dir} (")
+    header.push(eng.geom().model_type.clone())
+    header.push(", tp=")
+    header.push_u64(engine.qwen.engine.QwenEngine.tp(eng))
+    header.push(", ple=${ple})\n")
+    header.push("  drafter : ")
+    match draft_path {
+        .Some(path) => header.push(path)
+        .None => header.push("none")
+    }
+    header.push("\n  config  : greedy (temp=0), enable_thinking=")
+    header.push_bool(opts.enable_thinking)
+    header.push(", max_new=${opts.max_new}, warmup=1, runs=${opts.runs}, ctx=${ctx}\n")
+    header.push("  prompt  : ${prompt_ids.len()} tok (hash=0x")
+    header.push(std.text.fmt_hex_u64(fnv1a64_u32(prompt_ids.view_of()), 16))
+    header.push(")\n")
+    print_line(header)
+
+    let plain = match try run_greedy_arm(
+        mut eng,
+        prompt_ids.view_of(),
+        opts.runs,
+        opts.max_new,
+        tok.eos,
+        tok.bos,
+        false
+    ) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("plain greedy bench failed: ${e.format()}")
+            return 1
+        }
+    }
+    print_greedy_arm("Plain Greedy Decode (B=1)", prompt_ids.len(), plain, .None)
+
+    match draft_path {
+        .Some(path) => {
+            match try engine.qwen.engine.QwenEngine.load_drafter(mut eng, path) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("drafter: ${e.format()}")
+                    return 1
+                }
+            }
+            let spec = match try run_greedy_arm(
+                mut eng,
+                prompt_ids.view_of(),
+                opts.runs,
+                opts.max_new,
+                tok.eos,
+                tok.bos,
+                true
+            ) {
+                .Ok(v) => v
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("spec greedy bench failed: ${e.format()}")
+                    return 1
+                }
+            }
+            print_greedy_arm(
+                "Spec-Decode Greedy (DFlash2)",
+                prompt_ids.len(),
+                spec,
+                .Some(plain)
+            )
+        }
+        .None => {}
+    }
+    0
+}
+
+/// Rust's `bench_cmd`: `--greedy` runs the decode protocol, otherwise the kernel bench
+/// (B=1/B=8 steps, the layer-0 microbench table and the prefill throughput).
+priv fn bench_command(dir: str, args: Vec<str>) -> u8 needs {
+    std.sys.Host,
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe
+} {
+    let mode = match try parse_bench_mode(args.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("${e.format()}")
+            return 1
+        }
+    }
+    let prefill_tokens: u64 = match mode {
+        .Greedy(opts) => return bench_greedy_command(dir, args.view_of(), opts)
+        .Kernel { prefill_tokens } => prefill_tokens
+    }
+    let eng = match try load_engine(dir, BENCH_CTX, args.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("load: ${e.format()}")
+            return 1
+        }
+    }
+    defer engine.qwen.engine.QwenEngine.close(move eng)
+    let prompt: [u32; 10] = [248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30]
+    match try engine.qwen.engine.QwenEngine.prefill(mut eng, prompt) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("profile prefill: ${e.format()}")
+            return 1
+        }
+    }
+    let step_tok: [u32; 1] = [57590]
+    let warm: u64 = 0
+    while warm < 5 {
+        let no_dumps = engine.qwen.engine.Dumps.disabled()
+        match try engine.qwen.forward.forward_chunk(mut eng, step_tok, false, mut no_dumps) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("profile forward step: ${e.format()}")
+                return 1
+            }
+        }
+        warm += 1
+    }
+    let t0 = std.sys.Clock.now()
+    let n1: u64 = 30
+    let s1: u64 = 0
+    while s1 < n1 {
+        let no_dumps = engine.qwen.engine.Dumps.disabled()
+        match try engine.qwen.forward.forward_chunk(mut eng, step_tok, false, mut no_dumps) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("profile forward step: ${e.format()}")
+                return 1
+            }
+        }
+        s1 += 1
+    }
+    let b1_ms = std.sys.Clock.now().to_f64() - t0.to_f64()
+    let b1_ms = b1_ms / 1_000_000.0 / n1.to_f64()
+    let line1 = "Unprofiled B=1: "
+    push_fixed(mut line1, b1_ms, 2)
+    line1.push(" ms/step (")
+    push_fixed(mut line1, 1000.0 / b1_ms, 1)
+    line1.push(" tok/s)\n")
+    print_line(line1)
+
+    let batch8: [u32; 8] = [57590, 57590, 57590, 57590, 57590, 57590, 57590, 57590]
+    let b8_warm: u64 = 0
+    while b8_warm < 3 {
+        let no_dumps = engine.qwen.engine.Dumps.disabled()
+        match try engine.qwen.forward.forward_chunk(mut eng, batch8, false, mut no_dumps) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("profile batch forward: ${e.format()}")
+                return 1
+            }
+        }
+        b8_warm += 1
+    }
+    let t1 = std.sys.Clock.now()
+    let n8: u64 = 15
+    let s8: u64 = 0
+    while s8 < n8 {
+        let no_dumps = engine.qwen.engine.Dumps.disabled()
+        match try engine.qwen.forward.forward_chunk(mut eng, batch8, false, mut no_dumps) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("profile batch forward: ${e.format()}")
+                return 1
+            }
+        }
+        s8 += 1
+    }
+    let b8_ms = std.sys.Clock.now().to_f64() - t1.to_f64()
+    let b8_ms = b8_ms / 1_000_000.0 / n8.to_f64()
+    let line8 = "Unprofiled B=8: "
+    push_fixed(mut line8, b8_ms, 2)
+    line8.push(" ms/step (")
+    push_fixed(mut line8, 8000.0 / b8_ms, 1)
+    line8.push(" tok/s if 8 accepted)\n")
+    print_line(line8)
+
+    print_line("\n=== Layer-0 individual kernel microbench (B=1, avg 50x, µs) ===\n")
+    match try engine.qwen.profile.microbench_layer0(eng) {
+        .Ok(rows) => {
+            let table = ""
+            for row in rows {
+                table.push("  ")
+                table.push_pad_end(row.0, 28, std.text.Char(32))
+                table.push(": ")
+                table.push_pad_start(
+                    std.text.fmt_f64_fixed_ties_even(row.1, 2),
+                    6,
+                    std.text.Char(32)
+                )
+                table.push(" µs\n")
+            }
+            print_line(table)
+        }
+        .Err(e) => std.sys.Stdio.eprintln("microbench skipped: ${e.format()}")
+    }
+    bench_prefill(mut eng, prompt, prefill_tokens)
+    print_line("\nPer-kernel hardware trace: 1337-engine profile ${dir} --batch 1|8|256\n")
+    0
+}
+
+/// Rust's `profile_cmd`: `--inner` is the traced child (one warmup step plus `steps`
+/// measured steps on a fixed token), everything else shells out to rocprofv3 around that
+/// child and prints the per-agent kernel table.
+priv fn profile_command(dir: str, args: Vec<str>) -> u8 needs {
+    std.sys.Host,
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe
+} {
+    let parsed = match try parse_profile_options(args.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("${e.format()}")
+            return 1
+        }
+    }
+    let batch = parsed.0
+    let steps = parsed.1
+    let ctx = parsed.2
+    let inner = parsed.3
+    if inner {
+        let need_ctx = std.num.max(ctx, (steps + 2) * batch + 32)
+        let eng = match try load_engine(dir, need_ctx, args.view_of()) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("load: ${e.format()}")
+                return 1
+            }
+        }
+        defer engine.qwen.engine.QwenEngine.close(move eng)
+        let chunk = Vec.filled<u32>(batch, 57590)
+        // 1 warmup step (dropped by the trace parser at the 2nd k_fitq_embed_int8row),
+        // followed by `steps` steady-state measured steps.
+        let no_dumps = engine.qwen.engine.Dumps.disabled()
+        match try engine.qwen.forward.forward_chunk(
+            mut eng,
+            chunk.view_of(),
+            false,
+            mut no_dumps
+        ) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("warmup failed: ${e.format()}")
+                return 1
+            }
+        }
+        let step: u64 = 0
+        while step < steps {
+            let no_dumps2 = engine.qwen.engine.Dumps.disabled()
+            match try engine.qwen.forward.forward_chunk(
+                mut eng,
+                chunk.view_of(),
+                false,
+                mut no_dumps2
+            ) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("profile step failed: ${e.format()}")
+                    return 1
+                }
+            }
+            step += 1
+        }
+        return 0
+    }
+
+    let exe = match try std.sys.Process.self_path() {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("current_exe: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    let child_args: Vec<str> = Vec.new()
+    child_args.push("profile")
+    child_args.push(dir.clone())
+    child_args.push("--inner")
+    for arg in args {
+        child_args.push(arg.clone())
+    }
+    let profiles = match try engine.qwen.profile.run_rocprof_profile(
+        exe,
+        child_args.view_of(),
+        1,
+        steps
+    ) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("rocprofv3 profile failed: ${e.format()}")
+            return 1
+        }
+    }
+    let out = ""
+    for ap in profiles {
+        let busy_pct: f64 = if ap.span_ms_per_step > 0.0 {
+            100.0 * ap.active_ms_per_step / ap.span_ms_per_step
+        } else {
+            0.0
+        }
+        out.push("\n=== rocprofv3 ${ap.agent_id} (B=${batch}, ${steps} steps) ===\n")
+        out.push("  span ")
+        push_fixed_column(mut out, ap.span_ms_per_step, 6, 2)
+        out.push(" ms/step | GPU active ")
+        push_fixed_column(mut out, ap.active_ms_per_step, 6, 2)
+        out.push(" ms/step (")
+        push_fixed_column(mut out, busy_pct, 5, 1)
+        out.push("%) | launch/sync bubble ")
+        push_fixed_column(mut out, ap.bubble_ms_per_step, 6, 2)
+        out.push(" ms/step\n  ")
+        out.push_pad_end("kernel", 38, std.text.Char(32))
+        out.push(" ")
+        push_column(mut out, "calls", 6)
+        out.push(" ")
+        push_column(mut out, "ms/step", 9)
+        out.push(" ")
+        push_column(mut out, "%act", 7)
+        out.push(" ")
+        push_column(mut out, "avg us", 8)
+        out.push(" ")
+        push_column(mut out, "vgpr", 5)
+        out.push(" ")
+        push_column(mut out, "scr", 5)
+        out.push("\n")
+        let shown: u64 = 0
+        for k in ap.kernels {
+            if shown >= 25 {
+                break
+            }
+            out.push("  ")
+            out.push_pad_end(k.name, 38, std.text.Char(32))
+            out.push(" ")
+            push_fixed_column(mut out, k.calls_per_step, 6, 1)
+            out.push(" ")
+            push_fixed_column(mut out, k.total_ms_per_step, 9, 3)
+            out.push(" ")
+            push_fixed_column(mut out, k.pct_active, 6, 1)
+            out.push("% ")
+            push_fixed_column(mut out, k.avg_us, 8, 1)
+            out.push(" ")
+            out.push_u64_pad_start(k.vgpr.to_u64(), 5, std.text.Char(32))
+            out.push(" ")
+            out.push_u64_pad_start(k.scratch.to_u64(), 5, std.text.Char(32))
+            out.push("\n")
+            shown += 1
+        }
+    }
+    print_line(out)
+    0
+}
+
+/// Rust's `serve_cmd`: one engine load with `slots` slots, a second tokenizer for the HTTP
+/// side, the `Shared`/`Server` pair and the blocking accept loop.
+///
+/// Rust runs `server::serve` on its own thread while the main thread drives
+/// `sched::Driver::run`; Blood's `Server` owns the driver and runs it per request, so the
+/// accept loop is the whole command. `--host` must be an IPv4 literal.
+priv fn serve_command(dir: str, args: Vec<str>) -> u8 needs {
+    std.sys.Host,
+    engine.hip.HipRt,
+    engine.hip.abi.KernelsAbi,
+    std.Unsafe,
+    std.os.Libc
+} {
+    let port = parse_opt_usize(args.view_of(), "--port", 8996)
+    let ctx = parse_opt_usize(args.view_of(), "--ctx", 65536)
+    let host = match opt(args.view_of(), "--host") {
+        .Some(value) => value
+        .None => "127.0.0.1"
+    }
+    let slots = parse_opt_usize(args.view_of(), "--slots", 1)
+    let no_draft = false
+    for arg in args {
+        if arg == "--no-draft" {
+            no_draft = true
+        }
+    }
+    let draft_n: u64 = if no_draft {
+        0
+    } else {
+        std.num.min(parse_opt_usize(args.view_of(), "--draft-n", 7), 7)
+    }
+    let draft_path: Option<str> = if draft_n == 0 {
+        .None
+    } else {
+        auto_drafter_path(dir, args.view_of())
+    }
+
+    let tok_driver = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    let tok_http = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tokenizer: ${e.format()}")
+            return 1
+        }
+    }
+    let eng = match try load_serve_engine(dir, ctx, args.view_of(), slots) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("load: ${e.format()}")
+            return 1
+        }
+    }
+    match draft_path {
+        .Some(path) => match try engine.qwen.engine.QwenEngine.load_drafter(mut eng, path) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("drafter: ${e.format()}")
+                return 1
+            }
+        }
+        .None => {}
+    }
+    let effective_draft: u64 = if engine.qwen.engine.QwenEngine.has_drafter(eng) {
+        draft_n
+    } else {
+        0
+    }
+    let defaults = engine.sampler.SampleParams {
+        temperature: 1.0
+        top_k: 20
+        top_p: 0.95
+        min_p: 0.0
+        seed: 0
+    }
+    let queue_capacity = std.num.max(parse_opt_usize(args.view_of(), "--queue", 32), 1)
+    let jobs = engine.sched.job_queue(queue_capacity)
+    let template = match try engine.chat.ChatTemplate.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("chat: ${e.format()}")
+            return 1
+        }
+    }
+    let default_alias = match try std.path.file_name(dir) {
+        .Ok(name) => name
+        .Err(_) => "qwen"
+    }
+    let alias = match opt(args.view_of(), "--alias") {
+        .Some(value) => value
+        .None => default_alias
+    }
+    let model_type = eng.geom().model_type.clone()
+    let tp = engine.qwen.engine.QwenEngine.tp(eng)
+    let shared = engine.server.Shared {
+        model: alias
+        tok: tok_http
+        template
+        default_kwargs: think_kwargs(args.view_of())
+        defaults
+        jobs
+        n_slots: slots
+        ctx_size: ctx
+    }
+    let ip = match try std.sys.Ipv4Addr.parse(host) {
+        .Ok(v) => v
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bind ${host}:${port}: failed to lookup address information")
+            return 1
+        }
+    }
+    let listen_addr = std.sys.SocketAddr.V4 { ip: ip, port: port.to_u16() }
+    let listener = match try std.sys.Net.listen(
+        listen_addr,
+        std.sys.ListenOptions {
+            reuse_addr: true
+            reuse_port: false
+            backlog: 128
+            v6_only: Option.None
+        }
+    ) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bind ${host}:${port}: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("listening on http://${host}:${port} (${model_type} fitq tp=${tp}, ctx ${ctx}, slots ${slots}, draft ${effective_draft})")
+    let driver = engine.sched.Driver.new(
+        tok_driver,
+        slots,
+        engine.sched.Config { draft_n: effective_draft, ctx: ctx, chunk: 512 }
+    )
+    let server = engine.server.Server.new(shared, driver)
+    provide { engine.qwen.spec.EngineLayer(move eng) } {
+        engine.server.serve(listener, mut server)
+    }
+    // `serve` accepts for ever, so this only runs if the accept loop ever ends.
+    match try std.os.close(move listener) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    0
+}
+
+/// The argv after the model directory, as an owned list.
+priv fn tail_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = start
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn print_missing_model_dir(arg: str) needs { std.sys.Stdio } {
+    let got = engine.tokenizer.rust_debug_string(arg)
+    std.sys.Stdio.eprintln("expected a Qwen4 FITQ directory containing model.fitq (or path to model.fitq), got ${got}")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() >= 1 && args[0] == "kbench" {
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+            return engine.kbench.run(args[1..])
+        }
+    }
+    if args.len() < 2 {
+        usage()
+        return 2
+    }
+    let command = args[0]
+    let dir = match resolve_model_dir(args[1]) {
+        .Some(path) => path
+        .None => {
+            print_missing_model_dir(args[1].clone())
+            return 1
+        }
+    }
+    if command == "inspect" {
+        return inspect_command(dir)
+    }
+    if command == "encode" {
+        let text = if args.len() > 2 {
+            if args[2] == "-" { stdin_text() } else { args[2].clone() }
+        } else {
+            ""
+        }
+        return encode_command(dir, text)
+    }
+    if command == "render" {
+        if args.len() < 3 {
+            usage()
+            return 2
+        }
+        return render_command(dir, args[2].clone(), tail_args(args, 3))
+    }
+    if command == "parity" {
+        return parity_command(dir, tail_args(args, 2))
+    }
+    if command == "qsa-oracle" {
+        return qsa_oracle_command(dir, tail_args(args, 2))
+    }
+    if command == "dump-oracle" {
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+            return dump_oracle_command(dir, tail_args(args, 2))
+        }
+    }
+    if command == "gen" {
+        if args.len() < 3 {
+            usage()
+            return 2
+        }
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+            return gen_command(dir, args[2].clone(), tail_args(args, 3))
+        }
+    }
+    if command == "score" {
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+            return score_command(dir, tail_args(args, 2))
+        }
+    }
+    if command == "bench" {
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+            return bench_command(dir, tail_args(args, 2))
+        }
+    }
+    if command == "profile" {
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+            return profile_command(dir, tail_args(args, 2))
+        }
+    }
+    if command == "serve" {
+        provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.os.Libc } {
+            return serve_command(dir, tail_args(args, 2))
+        }
+    }
+    usage()
+    2
+}

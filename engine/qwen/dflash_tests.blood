@@ -1,0 +1,769 @@
+namespace engine.qwen.dflash
+
+// Tests ported from the `#[cfg(test)] mod tests` of `src/qwen/dflash.rs`, plus the real-model
+// device tests: the Qwen4-35B-A3B DFlash2 drafter loads at TP=1 and TP=2 against the Qwen4
+// target geometry, and a target anchor from another checkpoint is refused with the Rust text.
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the ported anchor tests.
+// ---------------------------------------------------------------------------
+
+priv const TARGET_SHA: str = "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+
+// Rust's `target_pair()` meta: `meta(json!({ "model_type": "qwen4_moe", "config_sha256": ... }))`.
+priv const TARGET_META: str = r#"{"drafter":{"target":{"model_type":"qwen4_moe","config_sha256":"14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"}}}"#
+
+priv fn anchor(model_type: str, config_sha256: str) -> engine.qwen.geom.TargetAnchor {
+    engine.qwen.geom.TargetAnchor {
+        model_type: model_type.clone()
+        config_sha256: config_sha256.clone()
+    }
+}
+
+// Rust's `target_pair()`: the `meta` fixture paired with the anchor it declares.
+priv fn target_pair() -> (std.json.Value, engine.qwen.geom.TargetAnchor) fails { std.json.Bad } {
+    let m = std.json.Value.parse(TARGET_META)?
+    (m, anchor("qwen4_moe", TARGET_SHA))
+}
+
+// ---------------------------------------------------------------------------
+// The six ported Rust tests.
+// ---------------------------------------------------------------------------
+
+test "accepts_a_drafter_anchored_to_the_loaded_target" {
+    let pair = target_pair()?
+    let target = pair.1
+    let declared = declared_target_anchor(pair.0, "drafter.fitq")?
+    assert declared.model_type == target.model_type
+    require_matching_anchor(declared, target)?
+}
+
+test "anchor_hex_is_case_insensitive" {
+    let pair = target_pair()?
+    let declared = declared_target_anchor(pair.0, "drafter.fitq")?
+    let upper = std.text.upper(declared.config_sha256)
+    let target = anchor("qwen4_moe", upper)
+    require_matching_anchor(declared, target)?
+}
+
+test "rejects_a_drafter_built_for_another_model_family" {
+    let pair = target_pair()?
+    let declared = declared_target_anchor(pair.0, "drafter.fitq")?
+    let err = match try require_matching_anchor(declared, anchor("qwen4_exp", TARGET_SHA)) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e.format()
+    }
+    assert err.contains("qwen4_moe") && err.contains("qwen4_exp")
+}
+
+test "rejects_a_drafter_built_for_another_checkpoint_of_the_same_family" {
+    let pair = target_pair()?
+    let declared = declared_target_anchor(pair.0, "drafter.fitq")?
+    let zeros: str = ""
+    let i: u64 = 0
+    while i < 64 {
+        zeros.push("0")
+        i += 1
+    }
+    assert zeros.len() == 64
+    let err = match try require_matching_anchor(declared, anchor("qwen4_moe", zeros)) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e.format()
+    }
+    assert err.contains(TARGET_SHA) && err.contains(zeros)
+}
+
+test "rejects_malformed_or_missing_anchors" {
+    let metas: Vec<std.json.Value> = []
+    metas.push(std.json.Value.parse(r#"{}"#)?)
+    metas.push(std.json.Value.parse(r#"{"drafter":{}}"#)?)
+    metas.push(std.json.Value.parse(r#"{"drafter":{"target":{"model_type":"qwen4_moe"}}}"#)?)
+    metas.push(
+        std.json.Value.parse(r#"{"drafter":{"target":{"model_type":7,"config_sha256":"aa"}}}"#)?
+    )
+    let fields: [str; 4] = ["model_type", "model_type", "config_sha256", "model_type"]
+    let i: u64 = 0
+    while i < metas.len() {
+        let field = fields[i]
+        let err = match try declared_target_anchor(metas[i], "/p/drafter.fitq") {
+            .Ok(_) => {
+                assert false
+                ""
+            }
+            .Err(e) => e.format()
+        }
+        assert err.contains(field) && err.contains("/p/drafter.fitq")
+        i += 1
+    }
+}
+
+// Rust marks this `#[ignore = "requires local Qwen4-35B-A3B-FITQ target and DFlash2 drafter on
+// disk"]` and resolves both fixtures with `require_fixture`; the port keeps the same assertions
+// and skips when the fixture variables are unset, the way the other model-file tests here do.
+//
+// Adaptation: Rust recomputes the target anchor with `sha256_hex(&config_bytes)` and
+// `cfg["model_type"]`; the geometry's `target_anchor` is built from the same two values by
+// `QwenGeom.from_config_and_fitq`, so the comparison is the same one.
+test "served_drafter_is_anchored_to_the_served_target" {
+    provide { std.sys.Host } {
+        let target_dir = match engine.testsupport.fixture_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let drafter_dir = match engine.testsupport.fixture_dir("DFLASH_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let geom = target_geom(target_dir)?
+        let target = match geom.target_anchor.clone() {
+            .Some(t) => t
+            .None => {
+                assert false
+                return
+            }
+        }
+        let drafter_path = std.path.join(drafter_dir, "drafter.fitq")
+        let drafter = engine.fitq.Fitq.open(drafter_path)?
+        let declared = declared_target_anchor(fitq_meta(drafter)?, drafter.path)?
+        require_matching_anchor(declared, target)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-model tests.
+// ---------------------------------------------------------------------------
+
+priv fn target_geom(dir: str) -> engine.qwen.geom.QwenGeom
+    needs { std.sys.Fs, std.sys.Random }
+    fails { engine.fitq.FitqError, engine.qwen.geom.GeomError }
+{
+    let fq = engine.fitq.Fitq.open(dir)?
+    let g = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+        dir
+        fq
+        engine.qwen.geom.PlePlacement.Vram
+    )?
+    g
+}
+
+priv fn require_target_anchor(geom: engine.qwen.geom.QwenGeom) -> engine.qwen.geom.TargetAnchor {
+    match geom.target_anchor.clone() {
+        .Some(t) => t
+        .None => {
+            assert false
+            anchor("", "")
+        }
+    }
+}
+
+/// Point the drafter's anchor check at another checkpoint: the Qwen3.8 target anchor over the
+/// Qwen4 geometry the drafter's shape checks accept.
+test "drafter_anchor_rejects_the_qwen38_target_anchor" {
+    provide { std.sys.Host } {
+        let target_dir = match engine.testsupport.fixture_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let qwen38_dir = match engine.testsupport.fixture_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let drafter_dir = match engine.testsupport.fixture_dir("DFLASH_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let geom4 = target_geom(target_dir)?
+        let geom38 = target_geom(qwen38_dir)?
+        let qwen38_anchor = require_target_anchor(geom38)
+        if qwen38_anchor.model_type == "qwen4_moe" {
+            assert false
+        }
+
+        let drafter_path = std.path.join(drafter_dir, "drafter.fitq")
+        let drafter = engine.fitq.Fitq.open(drafter_path)?
+        let declared = declared_target_anchor(fitq_meta(drafter)?, drafter.path)?
+        let err = match try require_matching_anchor(declared, qwen38_anchor) {
+            .Ok(_) => {
+                assert false
+                ""
+            }
+            .Err(e) => e.format()
+        }
+        // The exact text of `require_matching_anchor(role, declared, target)` in geom.rs.
+        assert err == r#"drafter is anchored to model_type "qwen4_moe", target is "qwen3_5": wrong drafter for this checkpoint"#
+        let _ = geom4
+    }
+}
+
+priv fn close_devbufs_u8(move bufs: Vec<engine.hip.DevBuf<u8>>) needs { engine.hip.HipRt } {
+    for b in move bufs {
+        engine.hip.DevBuf.close(move b)
+    }
+}
+
+priv fn close_devbufs_i32(move bufs: Vec<engine.hip.DevBuf<i32>>) needs { engine.hip.HipRt } {
+    for b in move bufs {
+        engine.hip.DevBuf.close(move b)
+    }
+}
+
+priv fn close_devbufs_f32(move bufs: Vec<engine.hip.DevBuf<f32>>) needs { engine.hip.HipRt } {
+    for b in move bufs {
+        engine.hip.DevBuf.close(move b)
+    }
+}
+
+priv fn destroy_streams(move streams: Vec<engine.hip.Stream>) needs { engine.hip.HipRt, std.Unsafe } {
+    for s in move streams {
+        engine.hip.stream_destroy(s)
+    }
+}
+
+/// Load the drafter on `devs` with its own streams, close it, and return `n_slots`.
+priv fn load_drafter_on(
+    devs: [u64],
+    drafter_dir: str,
+    geom: engine.qwen.geom.QwenGeom,
+    n_slots: u64,
+) -> u64
+    needs { std.sys.Fs, std.sys.Random, engine.hip.HipRt, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { DflashError }
+{
+    let streams: Vec<engine.hip.Stream> = []
+    defer destroy_streams(move streams)
+    let devs_and_streams: Vec<(u64, engine.hip.Stream)> = []
+    for i in 0..devs.len() {
+        engine.hip.set_device(devs[i])
+        let s = engine.hip.stream_create()
+        streams.push(s)
+        devs_and_streams.push((devs[i], s))
+    }
+    let dr = DFlash2Drafter.load(drafter_dir, devs_and_streams, geom, n_slots)?
+    defer DFlash2Drafter.close(move dr)
+    dr.n_slots
+}
+
+// The device tests load the ~470 MB drafter onto the shared GPUs. `blood test` runs tests
+// concurrently, so every GPU-using test takes this exclusive file lock to keep one load in
+// flight at a time.
+priv fn acquire_gpu_lock() -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(dir, "engine-qwen-dflash-gpu.lock")
+    std.sys.Fs.lock_path(path)?
+}
+
+priv fn pick_devs(needs: [u64]) -> Option<Vec<u64>> needs { engine.hip.HipRt } {
+    let n = engine.hip.init()
+    let free: Vec<u64> = []
+    let used: Vec<bool> = []
+    let d: u64 = 0
+    while d < n {
+        engine.hip.set_device(d)
+        let (f, _t) = engine.hip.mem_info()
+        free.push(f)
+        used.push(false)
+        d += 1
+    }
+    let out: Vec<u64> = []
+    for i in 0..needs.len() {
+        let need = needs[i]
+        let found: Option<u64> = .None
+        let k: u64 = 0
+        while k < n {
+            if !used[k] && free[k] >= need + 300000000 && found is .None {
+                found = .Some(k)
+            }
+            k += 1
+        }
+        let pick = match found {
+            .Some(x) => {
+                used[x] = true
+                free[x] -= need
+                x
+            }
+            .None => {
+                let any_ok: Option<u64> = .None
+                let j: u64 = 0
+                while j < n {
+                    if free[j] >= need + 300000000 && any_ok is .None {
+                        any_ok = .Some(j)
+                    }
+                    j += 1
+                }
+                match any_ok {
+                    .Some(x) => {
+                        free[x] -= need
+                        x
+                    }
+                    .None => return .None
+                }
+            }
+        }
+        out.push(pick)
+    }
+    .Some(out)
+}
+
+/// Device memory one loaded drafter rank needs: the ~470 MB of weights and the selector
+/// codebooks plus the context/draft scratch buffers.
+priv const DRAFTER_RANK_BYTES: u64 = 900000000
+
+@timeout(ms: 900000)
+test "real_drafter_loads_on_tp1_and_tp2" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let target_dir = match engine.testsupport.fixture_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let drafter_dir = match engine.testsupport.fixture_dir("DFLASH_DIR") {
+            .Some(d) => d
+            .None => {
+                std.sys.Stdio.eprintln("skipping: set DFLASH_DIR to the DFlash2 drafter directory")
+                return
+            }
+        }
+        if engine.hip.init() == 0 {
+            return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        let geom = target_geom(target_dir)?
+
+        // The drafter's own KV-row budget: 2 KV heads split over the TP ranks.
+        assert drafter_kv_rows(1) == 256
+        assert drafter_kv_rows(2) == 128
+        assert drafter_kv_rows(4) == 0
+        assert DF2_LAYERS == 5 && DF2_BLOCK == 8 && DF2_DRAFT_K == 7 && DF2_XS == 256
+        assert DF2_MASK_ID == 248077
+        assert DF2_TAP_LAYERS == [20u64, 24, 28, 32, 36]
+
+        // TP=1, one slot.
+        let one = match pick_devs([DRAFTER_RANK_BYTES]) {
+            .Some(d) => d
+            .None => {
+                std.sys.Stdio.eprintln("skipping: not enough free GPU memory for the drafter")
+                return
+            }
+        }
+        assert load_drafter_on(one.view_of(), drafter_dir, geom, 1)? == 1
+
+        // TP=2, two slots.
+        let two = match pick_devs([DRAFTER_RANK_BYTES, DRAFTER_RANK_BYTES]) {
+            .Some(d) => d
+            .None => {
+                std.sys.Stdio.eprintln("skipping: not enough free GPU memory for TP=2")
+                return
+            }
+        }
+        assert load_drafter_on(two.view_of(), drafter_dir, geom, 2)? == 2
+    }
+}
+
+/// A target anchor naming another checkpoint is refused by `load` before any device work, with
+/// the same text the Rust reference returns.
+@timeout(ms: 900000)
+test "drafter_load_refuses_a_mismatched_target_anchor" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let target_dir = match engine.testsupport.fixture_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let qwen38_dir = match engine.testsupport.fixture_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let drafter_dir = match engine.testsupport.fixture_dir("DFLASH_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let devs = match pick_devs([DRAFTER_RANK_BYTES]) {
+            .Some(d) => d
+            .None => return
+        }
+        let geom = target_geom(target_dir)?
+        let geom38 = target_geom(qwen38_dir)?
+        let qwen38_anchor = require_target_anchor(geom38)
+        let mismatched = geom.clone()
+        mismatched.target_anchor = .Some(qwen38_anchor)
+
+        engine.hip.set_device(devs[0])
+        let s = engine.hip.stream_create()
+        defer engine.hip.stream_destroy(s)
+        let pair: Vec<(u64, engine.hip.Stream)> = []
+        pair.push((devs[0], s))
+        let err = match try DFlash2Drafter.load(drafter_dir, pair, mismatched, 1) {
+            .Ok(_) => {
+                assert false
+                ""
+            }
+            .Err(e) => e.format()
+        }
+        assert err == r#"drafter is anchored to model_type "qwen4_moe", target is "qwen3_5": wrong drafter for this checkpoint"#
+
+        // Same shape, same model family, different checkpoint sha256.
+        let zeros: str = ""
+        let i: u64 = 0
+        while i < 64 {
+            zeros.push("0")
+            i += 1
+        }
+        let other_sha = geom.clone()
+        other_sha.target_anchor = .Some(anchor("qwen4_moe", zeros))
+        let err2 = match try DFlash2Drafter.load(drafter_dir, pair, other_sha, 1) {
+            .Ok(_) => {
+                assert false
+                ""
+            }
+            .Err(e) => e.format()
+        }
+        let expected = "drafter is anchored to target config.json sha256 ${TARGET_SHA}, this checkpoint's config.json is ${zeros}: drafter and target were not built together"
+        assert err2 == expected
+    }
+}
+
+/// Drive the drafter's own forward, selector, ring snapshot and context store without the
+/// engine: the target's quantized embed table is read straight out of `model.fitq`, the
+/// context ring is filled with constant taps, and the top-16 candidates the engine's sharded
+/// `lm_head` would supply are synthetic.
+///
+/// Rust has no standalone drafter harness (its binary only drafts through `Engine::draft_tokens`),
+/// so this is a smoke test of every kernel the drafter launches, not a parity check: it asserts
+/// that the error flag stays clear, that `h_draft` is finite and non-zero, and that the selector
+/// walks the candidate list it was given.
+priv fn smoke_draft_on(
+    dev: u64,
+    drafter_dir: str,
+    target_dir: str,
+    geom: engine.qwen.geom.QwenGeom,
+) -> Vec<i32>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+    fails { DflashError, engine.fitq.FitqError }
+{
+    engine.hip.set_device(dev)
+    let s = engine.hip.stream_create()
+    defer engine.hip.stream_destroy(s)
+
+    // The target's int8-row embedding table (`r.w.embed_u8` / `r.w.embed_scale` in the engine).
+    let fq = engine.fitq.Fitq.open(target_dir)?
+    let rec = engine.fitq.Fitq.get(fq, "model.language_model.embed_tokens.weight")?
+    let kind = rec.kind.clone()
+    let (scale_span, u8_span) = match kind {
+        .Int8Row { scale, u8_part } => (scale, u8_part)
+        _ => {
+            assert false
+            return Vec.new<i32>()
+        }
+    }
+    let raw_scale = engine.fitq.read_span(fq, scale_span)?
+    let raw_u8 = engine.fitq.read_span(fq, u8_span)?
+    let scales = bytes_to_u16(raw_scale.view_of())
+    assert scales.len() == engine.qwen.VOCAB
+    assert raw_u8.len() == engine.qwen.VOCAB * engine.qwen.HIDDEN
+    let embed_scale = engine.hip.DevBuf.from_slice(scales.view_of(), s)
+    defer engine.hip.DevBuf.close(move embed_scale)
+    let embed_u8 = engine.hip.DevBuf.from_slice(raw_u8.view_of(), s)
+    defer engine.hip.DevBuf.close(move embed_u8)
+
+    let devs_and_streams: Vec<(u64, engine.hip.Stream)> = []
+    devs_and_streams.push((dev, s))
+    let dr = DFlash2Drafter.load(drafter_dir, devs_and_streams, geom, 1)?
+    defer DFlash2Drafter.close(move dr)
+
+    // Three accepted tap rows at pos0 = 0, then the draft block for anchor token 100.
+    let taps_host = Vec.filled<f32>(DF2_LAYERS * DF2_XS * engine.qwen.HIDDEN, 1.0)
+    let taps = engine.hip.DevBuf.from_slice(taps_host.view_of(), s)
+    defer engine.hip.DevBuf.close(move taps)
+    dr.store_context_rank(0, std.ffi.Ptr.as_const(taps.ptr()), DF2_XS, 3, 0, 0, false)
+
+    let pool = engine.hip.DevBuf.zeroed<u16>(
+        2 * DF2_LAYERS * 2 * DF2_WINDOW * drafter_kv_rows(1),
+        s
+    )
+    defer engine.hip.DevBuf.close(move pool)
+    dr.save_slot_rings(0, 0, pool, 1, s)
+    dr.restore_slot_rings(0, 0, pool, 1, s)
+    dr.reset_p2p()
+
+    dr.upload_draft_inputs([(0u64, (3u64, 100u32))])
+
+    // Synthetic rank-local top-16 candidates: candidate `k` of level `l` is token 200 + 16*l + k.
+    let cand_host = Vec.filled<i32>(DF2_DRAFT_K * 16, 0)
+    let unary_host = Vec.filled<f32>(DF2_DRAFT_K * 16, 0.0)
+    let l: u64 = 0
+    while l < DF2_DRAFT_K {
+        let k: u64 = 0
+        while k < 16 {
+            cand_host[l * 16 + k] = (200 + l * 16 + k).to_i32()
+            unary_host[l * 16 + k] = k.to_f32() * 0.01
+            k += 1
+        }
+        l += 1
+    }
+    let cand = engine.hip.DevBuf.from_slice(cand_host.view_of(), s)
+    defer engine.hip.DevBuf.close(move cand)
+    let unary = engine.hip.DevBuf.from_slice(unary_host.view_of(), s)
+    defer engine.hip.DevBuf.close(move unary)
+    let err = engine.hip.DevBuf.zeroed<i32>(1, s)
+    defer engine.hip.DevBuf.close(move err)
+
+    dr.launch_rank_hidden(
+        0,
+        std.ffi.Ptr.as_const(embed_u8.ptr()),
+        std.ffi.Ptr.as_const(embed_scale.ptr()),
+        err.ptr(),
+        1
+    )
+    dr.launch_rank_top16_and_select(
+        0,
+        std.ffi.Ptr.as_const(cand.ptr()),
+        std.ffi.Ptr.as_const(unary.ptr()),
+        err.ptr(),
+        1
+    )
+    engine.hip.sync(s)
+
+    let got_err = Vec.filled<i32>(1, -1)
+    engine.hip.download_ptr(mut got_err.view_of_mut(), std.ffi.Ptr.as_const(err.ptr()), s)
+    engine.hip.sync(s)
+    assert got_err[0] == 0
+
+    let h_host = Vec.filled<f32>(DF2_DRAFT_K * engine.qwen.HIDDEN, 0.0)
+    engine.hip.download_ptr(mut h_host.view_of_mut(), dr.h_draft_ptr(0), s)
+    engine.hip.sync(s)
+    let abs_sum: f32 = 0.0
+    for v in h_host {
+        assert v == v
+        abs_sum += if v < 0.0 { -v } else { v }
+    }
+    assert abs_sum > 0.0
+
+    let ids = Vec.filled<i32>(DF2_DRAFT_K, -1)
+    dr.download_draft_ids(0, mut ids.view_of_mut(), s)
+    engine.hip.sync(s)
+    ids
+}
+
+@timeout(ms: 900000)
+test "drafter_forward_selector_and_ring_snapshot_run" {
+    provide { std.sys.Host, engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+        let target_dir = match engine.testsupport.fixture_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let drafter_dir = match engine.testsupport.fixture_dir("DFLASH_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        if engine.hip.init() == 0 {
+            return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        let devs = match pick_devs([DRAFTER_RANK_BYTES]) {
+            .Some(d) => d
+            .None => return
+        }
+        let geom = target_geom(target_dir)?
+        let ids = smoke_draft_on(devs[0], drafter_dir, target_dir, geom)?
+        assert ids.len() == DF2_DRAFT_K
+        for id in ids {
+            // Every draft token is one of the synthetic top-16 candidates the walk was given.
+            assert id >= 200 && id < 200 + (DF2_DRAFT_K * 16).to_i32()
+        }
+    }
+}
+
+/// The TP=2 draft pass: both ranks run the 5-layer forward with their BAR1 all-reduce
+/// convolutions, then rank 1 sends its top-16 to rank 0, which merges, scores and walks.
+/// Same synthetic inputs as `smoke_draft_on`; asserts the P2P error flags stay clear and that
+/// rank 0's drafts come from the candidate lists it was given.
+priv fn smoke_draft_tp2_on(
+    devs: [u64],
+    drafter_dir: str,
+    target_dir: str,
+    geom: engine.qwen.geom.QwenGeom,
+) -> Vec<i32>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe }
+    fails { DflashError, engine.fitq.FitqError, engine.hip.HipError }
+{
+    assert devs.len() == 2
+    engine.hip.enable_peer_mesh(devs)?
+    let streams: Vec<engine.hip.Stream> = []
+    defer destroy_streams(move streams)
+    let devs_and_streams: Vec<(u64, engine.hip.Stream)> = []
+    for i in 0..devs.len() {
+        engine.hip.set_device(devs[i])
+        let s = engine.hip.stream_create()
+        streams.push(s)
+        devs_and_streams.push((devs[i], s))
+    }
+
+    // The target's int8-row embedding table, uploaded to each rank.
+    let fq = engine.fitq.Fitq.open(target_dir)?
+    let rec = engine.fitq.Fitq.get(fq, "model.language_model.embed_tokens.weight")?
+    let kind = rec.kind.clone()
+    let (scale_span, u8_span) = match kind {
+        .Int8Row { scale, u8_part } => (scale, u8_part)
+        _ => {
+            assert false
+            return Vec.new<i32>()
+        }
+    }
+    let raw_scale = engine.fitq.read_span(fq, scale_span)?
+    let raw_u8 = engine.fitq.read_span(fq, u8_span)?
+    let scales = bytes_to_u16(raw_scale.view_of())
+    assert scales.len() == engine.qwen.VOCAB
+    assert raw_u8.len() == engine.qwen.VOCAB * engine.qwen.HIDDEN
+
+    engine.hip.set_device(devs[0])
+    let dr = DFlash2Drafter.load(drafter_dir, devs_and_streams, geom, 1)?
+    defer DFlash2Drafter.close(move dr)
+
+    let embed_scales: Vec<engine.hip.DevBuf<u16>> = []
+    defer close_devbufs_u16(move embed_scales)
+    let embed_tables: Vec<engine.hip.DevBuf<u8>> = []
+    defer close_devbufs_u8(move embed_tables)
+    let taps_bufs: Vec<engine.hip.DevBuf<f32>> = []
+    defer close_devbufs_f32(move taps_bufs)
+    let cand_bufs: Vec<engine.hip.DevBuf<i32>> = []
+    defer close_devbufs_i32(move cand_bufs)
+    let unary_bufs: Vec<engine.hip.DevBuf<f32>> = []
+    defer close_devbufs_f32(move unary_bufs)
+    let err_bufs: Vec<engine.hip.DevBuf<i32>> = []
+    defer close_devbufs_i32(move err_bufs)
+
+    let taps_host = Vec.filled<f32>(DF2_LAYERS * DF2_XS * engine.qwen.HIDDEN, 1.0)
+    let cand_host = Vec.filled<i32>(DF2_DRAFT_K * 16, 0)
+    let unary_host = Vec.filled<f32>(DF2_DRAFT_K * 16, 0.0)
+    let l: u64 = 0
+    while l < DF2_DRAFT_K {
+        let k: u64 = 0
+        while k < 16 {
+            cand_host[l * 16 + k] = (200 + l * 16 + k).to_i32()
+            unary_host[l * 16 + k] = k.to_f32() * 0.01
+            k += 1
+        }
+        l += 1
+    }
+
+    let ri: u64 = 0
+    while ri < 2 {
+        engine.hip.set_device(devs[ri])
+        let s = devs_and_streams[ri].1
+        embed_scales.push(engine.hip.DevBuf.from_slice(scales.view_of(), s))
+        embed_tables.push(engine.hip.DevBuf.from_slice(raw_u8.view_of(), s))
+        taps_bufs.push(engine.hip.DevBuf.from_slice(taps_host.view_of(), s))
+        cand_bufs.push(engine.hip.DevBuf.from_slice(cand_host.view_of(), s))
+        unary_bufs.push(engine.hip.DevBuf.from_slice(unary_host.view_of(), s))
+        err_bufs.push(engine.hip.DevBuf.zeroed<i32>(1, s))
+        dr.store_context_rank(
+            ri,
+            std.ffi.Ptr.as_const(taps_bufs[ri].ptr()),
+            DF2_XS,
+            3,
+            0,
+            0,
+            false
+        )
+        ri += 1
+    }
+    dr.upload_draft_inputs([(0u64, (3u64, 100u32))])
+
+    // Queue both ranks' forwards before syncing: the all-reduce convolutions spin on each
+    // other's BAR1 flags.
+    engine.hip.set_device(devs[0])
+    dr.launch_rank_hidden(
+        0,
+        std.ffi.Ptr.as_const(embed_tables[0].ptr()),
+        std.ffi.Ptr.as_const(embed_scales[0].ptr()),
+        err_bufs[0].ptr(),
+        1
+    )
+    engine.hip.set_device(devs[1])
+    dr.launch_rank_hidden(
+        1,
+        std.ffi.Ptr.as_const(embed_tables[1].ptr()),
+        std.ffi.Ptr.as_const(embed_scales[1].ptr()),
+        err_bufs[1].ptr(),
+        1
+    )
+    engine.hip.set_device(devs[1])
+    dr.launch_rank_top16_and_select(
+        1,
+        std.ffi.Ptr.as_const(cand_bufs[1].ptr()),
+        std.ffi.Ptr.as_const(unary_bufs[1].ptr()),
+        err_bufs[1].ptr(),
+        1
+    )
+    engine.hip.set_device(devs[0])
+    dr.launch_rank_top16_and_select(
+        0,
+        std.ffi.Ptr.as_const(cand_bufs[0].ptr()),
+        std.ffi.Ptr.as_const(unary_bufs[0].ptr()),
+        err_bufs[0].ptr(),
+        1
+    )
+    for s in streams {
+        engine.hip.sync(s)
+    }
+
+    let got_err: Vec<i32> = []
+    let rj: u64 = 0
+    while rj < 2 {
+        engine.hip.set_device(devs[rj])
+        let one = Vec.filled<i32>(1, -1)
+        engine.hip.download_ptr(
+            mut one.view_of_mut(),
+            std.ffi.Ptr.as_const(err_bufs[rj].ptr()),
+            devs_and_streams[rj].1
+        )
+        got_err.push(one[0])
+        rj += 1
+    }
+    assert got_err.len() == 2
+    for e in got_err {
+        assert e == 0
+    }
+
+    engine.hip.set_device(devs[0])
+    let ids = Vec.filled<i32>(DF2_DRAFT_K, -1)
+    dr.download_draft_ids(0, mut ids.view_of_mut(), devs_and_streams[0].1)
+    engine.hip.sync(devs_and_streams[0].1)
+    ids
+}
+
+@timeout(ms: 900000)
+test "drafter_tp2_forward_merges_top16_and_selects" {
+    provide { std.sys.Host, engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+        let target_dir = match engine.testsupport.fixture_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let drafter_dir = match engine.testsupport.fixture_dir("DFLASH_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        if engine.hip.init() < 2 {
+            return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        let devs = match pick_devs([DRAFTER_RANK_BYTES, DRAFTER_RANK_BYTES]) {
+            .Some(d) => d
+            .None => return
+        }
+        let geom = target_geom(target_dir)?
+        let ids = smoke_draft_tp2_on(devs.view_of(), drafter_dir, target_dir, geom)?
+        assert ids.len() == DF2_DRAFT_K
+        for id in ids {
+            // Rank 0 merged rank 1's 16 candidates with its own: any of the 32 can win.
+            assert id >= 200 && id < 200 + (DF2_DRAFT_K * 16).to_i32()
+        }
+    }
+}

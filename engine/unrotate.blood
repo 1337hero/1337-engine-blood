@@ -1,0 +1,114 @@
+namespace engine.fitq
+
+// Reference unrotation in fp64, rounded once to fp32.
+priv fn fwht_in_place_f64(mut row: [f64], b: u64) {
+    if b <= 1 {
+        return
+    }
+    let root = std.f64.sqrt(b.to_f64())
+    let full_len = row.len() / b * b
+    let base: u64 = 0
+    while base < full_len {
+        let h: u64 = 1
+        while h < b {
+            let i: u64 = 0
+            while i < b {
+                let j = i
+                while j < i + h {
+                    let a = row[base + j]
+                    let c = row[base + j + h]
+                    row[base + j] = a + c
+                    row[base + j + h] = a - c
+                    j += 1
+                }
+                i += 2 * h
+            }
+            h *= 2
+        }
+        for j in 0..b {
+            row[base + j] /= root
+        }
+        base += b
+    }
+}
+
+priv fn unrotate_matrix(
+    rot: [f32],
+    rows: u64,
+    cols: u64,
+    sig_in: Option<[u8]>,
+    b_in: u64,
+    sig_out: Option<[u8]>,
+    b_out: u64,
+) -> Vec<f32> {
+    let x: Vec<f64> = []
+    for v in rot {
+        x.push(v.to_f64())
+    }
+    if b_in > 1 {
+        let .Some(signs) = sig_in else { assert false; return [] }
+        for r in 0..rows {
+            let row = x.slice_mut(r * cols, (r + 1) * cols)
+            fwht_in_place_f64(mut row, b_in)
+            let sign_len = if row.len() < signs.len() { row.len() } else { signs.len() }
+            for c in 0..sign_len {
+                if signs[c] != 0 {
+                    row[c] = -row[c]
+                }
+            }
+        }
+    }
+    if b_out > 1 {
+        let .Some(signs) = sig_out else { assert false; return [] }
+        let col_buf: Vec<f64> = Vec.filled(rows, 0.0)
+        for c in 0..cols {
+            for r in 0..rows {
+                col_buf[r] = x[r * cols + c]
+            }
+            fwht_in_place_f64(mut col_buf, b_out)
+            for r in 0..rows {
+                let value = col_buf[r]
+                x[r * cols + c] = if signs[r] != 0 { -value } else { value }
+            }
+        }
+    }
+    let out: Vec<f32> = []
+    for v in x {
+        out.push(v.to_f32())
+    }
+    out
+}
+
+priv fn unrotate_in_place(
+    mut data: [f32],
+    rows: u64,
+    cols: u64,
+    sig_in: Option<[u8]>,
+    b_in: u64,
+    sig_out: Option<[u8]>,
+    b_out: u64,
+) {
+    if b_in <= 1 && b_out <= 1 {
+        return
+    }
+    if b_out <= 1 {
+        let .Some(signs) = sig_in else { assert false; return }
+        let row_buf: Vec<f64> = Vec.filled(cols, 0.0)
+        for r in 0..rows {
+            for c in 0..cols {
+                row_buf[c] = data[r * cols + c].to_f64()
+            }
+            fwht_in_place_f64(mut row_buf, b_in)
+            let sign_len = if cols < signs.len() { cols } else { signs.len() }
+            for c in 0..sign_len {
+                let value = row_buf[c]
+                data[r * cols + c] = if signs[c] != 0 { (-value).to_f32() } else { value.to_f32() }
+            }
+        }
+        return
+    }
+    let orig = unrotate_matrix(data, rows, cols, sig_in, b_in, sig_out, b_out)
+    for i in 0..orig.len() {
+        data[i] = orig[i]
+    }
+}

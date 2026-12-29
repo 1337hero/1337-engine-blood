@@ -1,0 +1,197 @@
+namespace sched_probe
+
+/// 100, 101, 102, ...
+pub layer ScriptSeq : TokenScript {
+    fn token(index: u64) -> Option<u32> {
+        if index < 16 {
+            Option.Some((100 + index).to_u32())
+        } else {
+            Option.None
+        }
+    }
+}
+
+/// 100, 101, 999, 1000, 1001, 1002: the second row breaks the draft `last + 1`.
+pub layer ScriptJump : TokenScript {
+    fn token(index: u64) -> Option<u32> {
+        match index {
+            0 => Option.Some(100)
+            1 => Option.Some(101)
+            2 => Option.Some(999)
+            3 => Option.Some(1000)
+            4 => Option.Some(1001)
+            5 => Option.Some(1002)
+            _ => Option.None
+        }
+    }
+}
+
+fn prompt_of(xs: [u32]) -> Vec<u32> {
+    let v: Vec<u32> = Vec.new()
+    for x in xs {
+        v.push(x)
+    }
+    v
+}
+
+fn job(id: u64, xs: [u32], max_tokens: u64) -> Job {
+    Job { id, prompt: prompt_of(xs), max_tokens }
+}
+
+fn queue_of(jobs: [Job]) -> Vec<Job> {
+    let q: Vec<Job> = Vec.new()
+    for j in jobs {
+        q.push(j.clone())
+    }
+    q
+}
+
+fn cfg(draft_n: u64, chunk: u64) -> Config {
+    let stop_ids: Vec<u32> = Vec.new()
+    Config { draft_n, ctx: 64, chunk, stop_ids }
+}
+
+fn tokens_of(r: JobResult) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for ev in r.events {
+        match ev {
+            .Token { token } => out.push(token),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn done_of(r: JobResult) -> Done {
+    let found: Option<Done> = Option.None
+    for ev in r.events {
+        match ev {
+            .Done { done } => { found = Option.Some(done.clone()) }
+            _ => {}
+        }
+    }
+    found ?? Done {
+        finish_reason: "missing", prompt_tokens: 0, cached_tokens: 0,
+        completion_tokens: 0, drafted: 0, accepted: 0,
+    }
+}
+
+test "prefill chunks then decode stops on length" {
+    provide { ScriptSeq, ScriptedEngine } {
+        let d = Driver.new(cfg(0, 2), 1)
+        let q = queue_of([job(1, [1, 2, 3, 4, 5], 3)])
+        let rs = d.run_all(move q)
+        assert rs.len() == 1
+        let toks = tokens_of(rs[0].clone())
+        assert toks.len() == 3 && toks[0] == 100 && toks[1] == 101 && toks[2] == 102
+        let done = done_of(rs[0].clone())
+        assert done.finish_reason == "length"
+        assert done.prompt_tokens == 5 && done.completion_tokens == 3
+        assert done.drafted == 0 && done.accepted == 0
+        assert EngineSpy.step_count() == 5
+    }
+}
+
+test "two slots batch into one decode step" {
+    provide { ScriptSeq, ScriptedEngine } {
+        let d = Driver.new(cfg(0, 8), 2)
+        let q = queue_of([job(1, [1, 2], 2), job(2, [3, 4], 2)])
+        let rs = d.run_all(move q)
+        assert rs.len() == 2
+        assert tokens_of(rs[0].clone()).len() == 2
+        assert tokens_of(rs[1].clone()).len() == 2
+        assert EngineSpy.max_batch() == 2
+    }
+}
+
+test "verify accepts the whole drafted block" {
+    provide { ScriptSeq, ScriptedEngine } {
+        let d = Driver.new(cfg(2, 8), 1)
+        let q = queue_of([job(1, [1, 2], 5)])
+        let rs = d.run_all(move q)
+        let toks = tokens_of(rs[0].clone())
+        assert toks.len() == 5
+        assert toks[0] == 100 && toks[4] == 104
+        let done = done_of(rs[0].clone())
+        assert done.completion_tokens == 5
+        assert done.drafted == 4
+        assert done.accepted == 2
+    }
+}
+
+test "verify counts accepted drafts on the final speculative step" {
+    provide { ScriptSeq, ScriptedEngine } {
+        let d = Driver.new(cfg(2, 8), 1)
+        let q = queue_of([job(1, [1, 2], 7)])
+        let rs = d.run_all(move q)
+        let done = done_of(rs[0].clone())
+        assert done.completion_tokens == 7
+        assert done.drafted == 4
+        assert done.accepted == 4
+    }
+}
+
+test "verify stops at the first mismatching draft" {
+    provide { ScriptJump, ScriptedEngine } {
+        let d = Driver.new(cfg(2, 8), 1)
+        let q = queue_of([job(1, [1, 2], 4)])
+        let rs = d.run_all(move q)
+        let toks = tokens_of(rs[0].clone())
+        assert toks.len() == 4
+        assert toks[0] == 100 && toks[1] == 101 && toks[2] == 999
+        let done = done_of(rs[0].clone())
+        assert done.drafted == 4
+        assert done.accepted == 1
+    }
+}
+
+test "a second job reuses the slot's cached prefix" {
+    provide { ScriptSeq, ScriptedEngine } {
+        let d = Driver.new(cfg(0, 8), 1)
+        let q = queue_of([job(1, [1, 2, 3], 1), job(2, [1, 2, 3, 4], 1)])
+        let rs = d.run_all(move q)
+        assert rs.len() == 2
+        let first = done_of(rs[0].clone())
+        let second = done_of(rs[1].clone())
+        assert first.cached_tokens == 0
+        assert second.cached_tokens == 3
+        assert EngineSpy.step_count() == 2
+    }
+}
+
+test "a device fault ends every active job" {
+    provide { FaultyEngine } {
+        let d = Driver.new(cfg(0, 8), 1)
+        let q = queue_of([job(1, [1, 2], 4)])
+        let rs = d.run_all(move q)
+        assert rs.len() == 1
+        let saw_error: bool = false
+        for ev in rs[0].events {
+            match ev {
+                .Error { message } => { saw_error = message == "device fault" }
+                _ => {}
+            }
+        }
+        assert saw_error
+    }
+}
+
+test "a run never emits more than max_tokens" (seed: u64, mut random: std.Tape) {
+    provide { ScriptSeq, ScriptedEngine } {
+        let max_tokens = 1 + random.pick(6)
+        let draft_n = random.pick(4)
+        let prompt_len = 1 + random.pick(5)
+        let p: Vec<u32> = Vec.new()
+        for i in 0..prompt_len {
+            p.push(1000 + i.to_u32())
+        }
+        let d = Driver.new(cfg(draft_n, 8), 1)
+        let q = Vec.new<Job>()
+        q.push(Job { id: 1, prompt: p, max_tokens })
+        let rs = d.run_all(move q)
+        assert rs.len() == 1
+        let done = done_of(rs[0].clone())
+        assert done.completion_tokens <= max_tokens
+        assert done.accepted <= done.drafted
+    }
+}

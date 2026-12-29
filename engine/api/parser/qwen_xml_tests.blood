@@ -1,0 +1,830 @@
+/// Port of all 29 `#[cfg(test)]` tests from 1337-engine's `src/api/parser/qwen_xml.rs`, plus the
+/// seeded random chunk-split property test carried over from `probes/parser`.
+///
+/// The Rust tests drive the parser through `ResponseParser::new(ChatProtocol::Qwen4, ..)` and
+/// `ResponseParser::for_text_only(..)`, which delegate straight to `QwenXmlParser::new` and
+/// `QwenXmlParser::text_only`; this file calls those directly until `ResponseParser` is ported.
+namespace engine.api.parser.qwen_xml
+
+const CHUNK_SIZES: [u64; 5] = [1, 2, 3, 7, 13]
+
+fn j(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+fn str_val(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn obj1(k1: str, move v1: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push(k1.clone())
+    values.push(move v1)
+    std.json.Value.Object { keys, values }
+}
+
+fn obj2(k1: str, move v1: std.json.Value, k2: str, move v2: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push(k1.clone())
+    values.push(move v1)
+    keys.push(k2.clone())
+    values.push(move v2)
+    std.json.Value.Object { keys, values }
+}
+
+fn default_schemas() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.Some(j(r#"[{"name": "f"}]"#)))
+}
+
+fn empty_schemas() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.None)
+}
+
+fn qwen_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab_with_added([
+        ("<|endoftext|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<|im_start|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<|im_end|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<think>", engine.tokenizer.TokenKind.Special),
+        ("</think>", engine.tokenizer.TokenKind.Special),
+        ("<tool_call>", engine.tokenizer.TokenKind.Special),
+        ("</tool_call>", engine.tokenizer.TokenKind.Special),
+    ])
+}
+
+fn must_special_id(tok: engine.tokenizer.Tokenizer, tag: str) -> u32 {
+    match tok.special_id(tag) {
+        .Some(id) => id
+        .None => {
+            assert false
+            0
+        }
+    }
+}
+
+/// One stream piece: ordinary decoded text or a special token with its literal text.
+enum Piece {
+    Text { s: str }
+    Special { id: u32, text: str }
+}
+
+/// Split `input` at `<tool_call>` / `</tool_call>` / `</think>` boundaries into genuine `Special`
+/// pieces for token-ID mode testing.
+fn split_as_specials(tok: engine.tokenizer.Tokenizer, input: str, tags: [str]) -> Vec<Piece> {
+    let pieces: Vec<Piece> = Vec.new()
+    let rest = input.clone()
+    let running = true
+    while running && !rest.is_empty() {
+        let best_pos: u64 = 0
+        let best_tag: str = ""
+        let best_id: u32 = 0
+        let found = false
+        for tag in tags {
+            match try std.text.find(rest, tag) {
+                .Ok(pos) => {
+                    if !found || pos < best_pos {
+                        best_pos = pos
+                        best_tag = tag.clone()
+                        best_id = must_special_id(tok, tag)
+                        found = true
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        if found {
+            if best_pos > 0 {
+                pieces.push(move Piece.Text { s: rest[0..best_pos].clone() })
+            }
+            pieces.push(move Piece.Special { id: best_id, text: best_tag.clone() })
+            rest = rest[best_pos + best_tag.len()..].clone()
+        } else {
+            pieces.push(move Piece.Text { s: rest.clone() })
+            running = false
+        }
+    }
+    pieces
+}
+
+@derive(Eq)
+struct Output {
+    reasoning: str
+    content: str
+    calls: Vec<CallArgs>
+}
+
+@derive(Eq)
+struct ContentAndCalls {
+    content: str
+    calls: Vec<CallArgs>
+}
+
+fn chunk_by_chars(s: str, chunk_chars: u64) -> Vec<str> {
+    let chunks: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    let len = s.len()
+    while pos < len {
+        let start = pos
+        let count: u64 = 0
+        while pos < len && count < chunk_chars {
+            if s.is_char_boundary(pos) {
+                let d = std.text.decode_char(s, pos)
+                pos += d.len
+            } else {
+                pos += 1
+            }
+            count += 1
+        }
+        chunks.push(s[start..pos].clone())
+    }
+    chunks
+}
+
+fn run_pieces(move parser: QwenXmlParser, pieces: [Piece], chunk_chars: u64) -> Output {
+    let p = parser
+    let total = engine.api.parser.ResponseDelta.empty()
+    for piece in pieces {
+        match piece {
+            .Text { s } => {
+                if chunk_chars == std.u64.MAX {
+                    total.extend(p.push_text(s))
+                } else {
+                    let chunks = chunk_by_chars(s, chunk_chars)
+                    for ch in chunks {
+                        total.extend(p.push_text(ch))
+                    }
+                }
+            }
+            .Special { id, text } => total.extend(p.push_special(id, text))
+        }
+    }
+    total.extend(p.finish())
+    let calls: Vec<CallArgs> = Vec.new()
+    for c in total.calls {
+        calls.push(move CallArgs { name: c.name.clone(), arguments: c.arguments.clone() })
+    }
+    Output { reasoning: total.reasoning, content: total.content, calls }
+}
+
+/// Parse `input` in text-fallback mode across whole + small chunk sizes, asserting invariance.
+fn parse_text_mode(
+    thinking: engine.api.internal.Thinking,
+    schemas: engine.api.toolcall.ToolSchemas,
+    input: str,
+) -> Output {
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Text { s: input.clone() })
+    let whole = run_pieces(
+        move QwenXmlParser.text_only(thinking, move schemas.clone()),
+        pieces.view_of(),
+        std.u64.MAX,
+    )
+    for chunk_chars in CHUNK_SIZES {
+        let chunked = run_pieces(
+            move QwenXmlParser.text_only(thinking, move schemas.clone()),
+            pieces.view_of(),
+            chunk_chars,
+        )
+        assert chunked == whole
+    }
+    whole
+}
+
+/// Parse `pieces` in token-ID mode across whole + small chunk sizes, asserting invariance.
+fn parse_token_mode(
+    tok: engine.tokenizer.Tokenizer,
+    thinking: engine.api.internal.Thinking,
+    schemas: engine.api.toolcall.ToolSchemas,
+    pieces: [Piece],
+) -> Output {
+    let whole = run_pieces(move QwenXmlParser.new(tok, thinking, move schemas.clone()), pieces, std.u64.MAX)
+    for chunk_chars in CHUNK_SIZES {
+        let chunked =
+            run_pieces(move QwenXmlParser.new(tok, thinking, move schemas.clone()), pieces, chunk_chars)
+        assert chunked == whole
+    }
+    whole
+}
+
+/// Parse `input` in BOTH text-fallback mode and token-ID mode (promoting `<tool_call>` /
+/// `</tool_call>` to real specials), asserting both modes agree across all chunk sizes.
+fn parse_both(schemas: engine.api.toolcall.ToolSchemas, input: str) -> ContentAndCalls {
+    let text_out = parse_text_mode(engine.api.internal.Thinking.Disabled, schemas, input)
+    assert text_out.reasoning.is_empty()
+
+    let tok = qwen_tok()
+    let tags: [str; 2] = [TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
+    let pieces = split_as_specials(tok, input, tags)
+    let tok_out = parse_token_mode(tok, engine.api.internal.Thinking.Disabled, schemas, pieces.view_of())
+    assert tok_out.reasoning.is_empty()
+    assert tok_out.content == text_out.content
+    assert tok_out.calls == text_out.calls
+    ContentAndCalls { content: text_out.content, calls: text_out.calls }
+}
+
+fn parse(input: str) -> ContentAndCalls {
+    parse_both(default_schemas(), input)
+}
+
+fn calls1(name: str, move args: std.json.Value) -> Vec<CallArgs> {
+    let out: Vec<CallArgs> = Vec.new()
+    out.push(move CallArgs { name: name.clone(), arguments: args })
+    out
+}
+
+fn calls2(name1: str, move args1: std.json.Value, name2: str, move args2: std.json.Value) -> Vec<CallArgs> {
+    let out: Vec<CallArgs> = Vec.new()
+    out.push(move CallArgs { name: name1.clone(), arguments: args1 })
+    out.push(move CallArgs { name: name2.clone(), arguments: args2 })
+    out
+}
+
+fn empty_calls() -> Vec<CallArgs> {
+    Vec.new()
+}
+
+fn field_val(obj: std.json.Value, key: str) -> std.json.Value {
+    match try std.json.Value.get(obj, key) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+fn edit_arguments(properties_json: str, body: str) -> std.json.Value {
+    let tools_json = "[{\"type\": \"function\", \"function\": {\"name\": \"edit\", \"parameters\": {\"type\": \"object\", \"properties\": ${properties_json}}}}]"
+    let schemas = engine.api.toolcall.ToolSchemas.new(.Some(j(tools_json)))
+    let input = "<tool_call>\n<function=edit>\n${body}\n</function>\n</tool_call>"
+    let res = parse_both(schemas, input)
+    assert res.calls.len() == 1
+    res.calls[0].arguments.clone()
+}
+
+// --- Thinking tests (migrated from ThinkSplit + anti-spoofing) ---
+
+test "think_drops_blank_lines_after_close_in_both_modes" {
+    let tok = qwen_tok()
+    let close_id = must_special_id(tok, THINK_CLOSE)
+
+    let o1 = parse_text_mode(engine.api.internal.Thinking.Enabled, empty_schemas(), "why</think>\n\n51\n\nmore")
+    assert o1.reasoning == "why"
+    assert o1.content == "51\n\nmore"
+    assert o1.calls.len() == 0
+
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Text { s: "why" })
+    pieces.push(move Piece.Special { id: close_id, text: THINK_CLOSE })
+    pieces.push(move Piece.Text { s: "\n\n" })
+    pieces.push(move Piece.Text { s: "51\n\nmore" })
+    let o2 = parse_token_mode(tok, engine.api.internal.Thinking.Enabled, empty_schemas(), pieces.view_of())
+    assert o2.reasoning == "why"
+    assert o2.content == "51\n\nmore"
+    assert o2.calls.len() == 0
+}
+
+test "think_trims_trailing_whitespace_before_close_in_both_modes" {
+    let tok = qwen_tok()
+    let input = "reasoning line        \n</think>\n\nanswer"
+    let o1 = parse_text_mode(engine.api.internal.Thinking.Enabled, empty_schemas(), input)
+    assert o1.reasoning == "reasoning line"
+    assert o1.content == "answer"
+
+    let tags: [str; 1] = [THINK_CLOSE]
+    let pieces = split_as_specials(tok, input, tags)
+    let o2 = parse_token_mode(tok, engine.api.internal.Thinking.Enabled, empty_schemas(), pieces.view_of())
+    assert o2.reasoning == "reasoning line"
+    assert o2.content == "answer"
+}
+
+/// Rust trims with `str::trim`/`char::is_whitespace`, which follow the Unicode White_Space
+/// property, so an EM SPACE around the closing think tag is trimmed and dropped like `\n`.
+test "unicode_whitespace_is_trimmed_and_dropped_like_ascii" {
+    let o = parse_text_mode(
+        engine.api.internal.Thinking.Enabled,
+        empty_schemas(),
+        "why\u{2003}</think>\u{2003}answer",
+    )
+    assert o.reasoning == "why"
+    assert o.content == "answer"
+
+    let res = parse("${empty_call("a")}\u{2003}")
+    assert res.content == ""
+    assert res.calls == calls1("a", move j("{}"))
+}
+
+test "think_disabled_leaves_tags_in_content" {
+    let o1 = parse_text_mode(engine.api.internal.Thinking.Disabled, empty_schemas(), "<think>foo</think>bar")
+    assert o1.reasoning == ""
+    assert o1.content == "<think>foo</think>bar"
+    assert o1.calls.len() == 0
+
+    let tok = qwen_tok()
+    let tags: [str; 2] = ["<think>", THINK_CLOSE]
+    let pieces = split_as_specials(tok, "<think>foo</think>bar", tags)
+    let o2 = parse_token_mode(tok, engine.api.internal.Thinking.Disabled, empty_schemas(), pieces.view_of())
+    assert o2.reasoning == ""
+    assert o2.content == "<think>foo</think>bar"
+    assert o2.calls.len() == 0
+}
+
+test "think_unclosed_flushes_reasoning_verbatim" {
+    let tok = qwen_tok()
+    let input = "still thinking   "
+    let o1 = parse_text_mode(engine.api.internal.Thinking.Enabled, empty_schemas(), input)
+    assert o1.reasoning == input
+    assert o1.content == ""
+
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Text { s: input.clone() })
+    let o2 = parse_token_mode(tok, engine.api.internal.Thinking.Enabled, empty_schemas(), pieces.view_of())
+    assert o2.reasoning == input
+    assert o2.content == ""
+}
+
+test "literal_think_close_in_text_does_not_exit_reasoning_in_token_id_mode" {
+    let tok = qwen_tok()
+    let close_id = must_special_id(tok, THINK_CLOSE)
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Text { s: "The tag </think> should not end my thought.\n" })
+    pieces.push(move Piece.Special { id: close_id, text: THINK_CLOSE })
+    pieces.push(move Piece.Text { s: "\n\nFinal answer." })
+    let o = parse_token_mode(tok, engine.api.internal.Thinking.Enabled, empty_schemas(), pieces.view_of())
+    assert o.reasoning == "The tag </think> should not end my thought."
+    assert o.content == "Final answer."
+    assert o.calls.is_empty()
+
+    let raw = "The tag </think> should not end my thought.\n</think>\n\nFinal answer."
+    let o_text = parse_text_mode(engine.api.internal.Thinking.Enabled, empty_schemas(), raw)
+    assert o_text.reasoning == "The tag"
+    assert std.text.contains(o_text.content, "should not end my thought.")
+}
+
+test "reasoning_followed_by_tool_call_in_both_modes" {
+    let tok = qwen_tok()
+    let input = "Let me check.\n</think>\n\n<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>"
+    let expected = calls1("f", move j(r#"{"a": 1}"#))
+
+    let o1 = parse_text_mode(engine.api.internal.Thinking.Enabled, default_schemas(), input)
+    assert o1.reasoning == "Let me check."
+    assert o1.content == ""
+    assert o1.calls == expected
+
+    let tags: [str; 3] = [THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
+    let pieces = split_as_specials(tok, input, tags)
+    let o2 = parse_token_mode(tok, engine.api.internal.Thinking.Enabled, default_schemas(), pieces.view_of())
+    assert o2.reasoning == "Let me check."
+    assert o2.content == ""
+    assert o2.calls == expected
+}
+
+// --- Anti-spoofing negative control & proof of Phase 1+2 fix ---
+
+test "pasted_full_closing_tags_inside_parameter_survive_in_token_id_mode" {
+    let tok = qwen_tok()
+    let open_id = must_special_id(tok, TOOL_CALL_OPEN)
+    let close_id = must_special_id(tok, TOOL_CALL_CLOSE)
+
+    let tools = j(r#"[{
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "required": ["path", "content"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                }
+            }
+        }
+    }]"#)
+    let schemas = engine.api.toolcall.ToolSchemas.new(.Some(tools))
+    let pasted = "Example tool call:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\nafter example"
+    let body = "\n<function=write_file>\n<parameter=path>\ndocs.md\n</parameter>\n<parameter=content>\n${pasted}\n</parameter>\n</function>\n"
+
+    let expected_calls = calls1("write_file", move obj2("path", move str_val("docs.md"), "content", move str_val(pasted)))
+
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Special { id: open_id, text: TOOL_CALL_OPEN })
+    pieces.push(move Piece.Text { s: body.clone() })
+    pieces.push(move Piece.Special { id: close_id, text: TOOL_CALL_CLOSE })
+    let o = parse_token_mode(tok, engine.api.internal.Thinking.Disabled, schemas, pieces.view_of())
+    assert o.reasoning == ""
+    assert o.content == ""
+    assert o.calls == expected_calls
+
+    // Negative control: text-only parsing cannot distinguish the pasted closing sequence from the
+    // real closing delimiter, so it truncates/breaks the parameter value.
+    let raw = "${TOOL_CALL_OPEN}${body}${TOOL_CALL_CLOSE}"
+    let o_text = parse_text_mode(engine.api.internal.Thinking.Disabled, schemas, raw)
+    assert o_text.content != "" || o_text.calls != expected_calls
+}
+
+test "literal_tool_call_in_text_is_ignored_in_token_id_mode" {
+    let tok = qwen_tok()
+    let literal = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Text { s: literal.clone() })
+    let o = parse_token_mode(tok, engine.api.internal.Thinking.Disabled, default_schemas(), pieces.view_of())
+    assert o.reasoning == ""
+    assert o.content == literal
+    assert o.calls.is_empty()
+}
+
+// --- Tool-call grammar, repair, and fallback tests ---
+
+test "malformed_blocks_pass_through_verbatim" {
+    let blocks: [str; 14] = [
+        "<tool_call>\nnot a call\n</tool_call>",
+        "<tool_call></tool_call>",
+        "<tool_call><function=></function></tool_call>",
+        "<tool_call><function=f></tool_call>",
+        "<tool_call><function=f><parameter=a>1</parameter><parameter=b>2</function></tool_call>",
+        "<tool_call><function=f>stray<parameter=a>1</parameter></function></tool_call>",
+        "<tool_call><function=f></function><function=g></tool_call>",
+        "<function=f>stray</function>",
+        "<tool_call>\n<function=>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\nstray\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=a>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=a>\n1\n</wrong>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n</function>\n<function=g>\n</tool_call>",
+        "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\nstray\n</function>\n</tool_call>",
+    ]
+    for block in blocks {
+        let input = "é before ${block} after"
+        let res = parse(input)
+        assert res.content == input
+        assert res.calls == empty_calls()
+    }
+}
+
+test "unclosed_blocks_pass_through_verbatim" {
+    let inputs: [str; 7] = [
+        "text <tool_call>",
+        "text <tool_call>\n",
+        "text <tool_call>\n<function=f",
+        "text <tool_call>\n<function=f>\n<parameter=a>\nhalf a val",
+        "text <function=f><parameter=a>1</parameter>",
+        "text <tool_",
+        "a < b",
+    ]
+    for input in inputs {
+        let res = parse(input)
+        assert res.content == input
+        assert res.calls == empty_calls()
+    }
+}
+
+test "one_line_calls_and_bare_functions_stay_raw_text" {
+    let inputs: [str; 4] = [
+        "<tool_call><function=f></function></tool_call>",
+        "<tool_call><function=f><parameter=a>1</parameter></function></tool_call>",
+        "Sure. <function=f>\n<parameter=a>\n1\n</parameter>\n</function> ok",
+        "Sure. <function=f><parameter=a>1</parameter></function> ok",
+    ]
+    for input in inputs {
+        let res = parse(input)
+        assert res.content == input
+        assert res.calls == empty_calls()
+    }
+}
+
+fn empty_call(name: str) -> str {
+    "<tool_call>\n<function=${name}>\n</function>\n</tool_call>"
+}
+
+test "a_malformed_block_leaves_its_neighbours_intact" {
+    let bad = "<tool_call>oops</tool_call>"
+    let res1 = parse("${empty_call("f")}${bad}${empty_call("g")}")
+    assert res1.content == bad
+    assert res1.calls == calls2("f", move j("{}"), "g", move j("{}"))
+
+    let bad_header = "<tool_call>\n<function=bad\nprose "
+    let res2 = parse("${bad_header}${empty_call("g")}")
+    assert res2.content == bad_header
+    assert res2.calls == calls1("g", move j("{}"))
+
+    let bad_stray = "<tool_call>\n<function=f>\nstray\n"
+    let res3 = parse("${bad_stray}${empty_call("g")}")
+    assert res3.content == bad_stray
+    assert res3.calls == calls1("g", move j("{}"))
+
+    let bad_unclosed = "<tool_call>\n<function=f>\n<parameter=a>\n1\n</wrong>\n"
+    let res4 = parse("${bad_unclosed}${empty_call("g")}")
+    assert res4.content == bad_unclosed
+    assert res4.calls == calls1("g", move j("{}"))
+}
+
+test "one_block_may_hold_several_functions" {
+    let res = parse(
+        "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n<function=g>\n</function>\n</tool_call>",
+    )
+    assert res.content == ""
+    assert res.calls == calls2("f", move j(r#"{"a": 1}"#), "g", move j("{}"))
+}
+
+test "inline_and_non_closing_tags_stay_part_of_value" {
+    let tools = j(r#"[{
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}
+        }
+    }]"#)
+    let schemas = engine.api.toolcall.ToolSchemas.new(.Some(tools))
+    let code = "let a = \"</tool_call>\";\nlet b = \"</parameter>\";\nlet c = \"</function>\n</tool_call>\";\n</function>\nnot a tool_call close\n</tool_call>\né 🚀 end"
+    let expected = calls1("write_file", move obj1("content", move str_val(code)))
+
+    let input = "<tool_call>\n<function=write_file>\n<parameter=content>\n${code}\n</parameter>\n</function>\n</tool_call>"
+    let o1 = parse_text_mode(engine.api.internal.Thinking.Disabled, schemas, input)
+    assert o1.content == ""
+    assert o1.calls == expected
+
+    // In token-ID mode, only the outer tags are real specials; inner literal tags stay Text.
+    let tok = qwen_tok()
+    let pieces: Vec<Piece> = Vec.new()
+    pieces.push(move Piece.Special { id: must_special_id(tok, TOOL_CALL_OPEN), text: TOOL_CALL_OPEN })
+    pieces.push(move Piece.Text { s: "\n<function=write_file>\n<parameter=content>\n${code}\n</parameter>\n</function>\n" })
+    pieces.push(move Piece.Special { id: must_special_id(tok, TOOL_CALL_CLOSE), text: TOOL_CALL_CLOSE })
+    let o2 = parse_token_mode(tok, engine.api.internal.Thinking.Disabled, schemas, pieces.view_of())
+    assert o2.content == ""
+    assert o2.calls == expected
+}
+
+test "repairs_missing_parameter_close_at_end_of_body" {
+    let input = "<tool_call>\n<function=f>\n<parameter=a>\nhello\n</function>\n</tool_call>"
+    let res = parse(input)
+    assert res.content == ""
+    assert res.calls == calls1("f", move j(r#"{"a": "hello"}"#))
+}
+
+test "repairs_misspelled_parameter_close" {
+    let input = "<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter1>\n<parameter=b>\n2\n</parameters>\n</function>\n</tool_call>"
+    let res = parse(input)
+    assert res.content == ""
+    assert res.calls == calls1("f", move j(r#"{"a": 1, "b": 2}"#))
+}
+
+test "repairs_unclosed_parameter_before_required_parameter" {
+    let tools = j(r#"[{
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "parameters": {
+                "type": "object",
+                "required": ["path", "content"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "note": {"type": "string"}
+                }
+            }
+        }
+    }]"#)
+    let schemas = engine.api.toolcall.ToolSchemas.new(.Some(tools))
+    let expected = calls1("edit", move j(r#"{"path": "src/main.rs", "content": "fn main() {}"}"#))
+
+    let one_missing = "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/main.rs\n<parameter=content>\nfn main() {}\n</parameter>\n</function>\n</tool_call>"
+    let r1 = parse_both(schemas, one_missing)
+    assert r1.content == ""
+    assert r1.calls == expected
+
+    let both_missing = "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/main.rs\n<parameter=content>\nfn main() {}\n</function>\n</tool_call>"
+    let r2 = parse_both(schemas, both_missing)
+    assert r2.content == ""
+    assert r2.calls == expected
+
+    let misspelled = "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/main.rs\n</parameter1>\n<parameter=content>\nfn main() {}\n</parameter>\n</function>\n</tool_call>"
+    let r3 = parse_both(schemas, misspelled)
+    assert r3.content == ""
+    assert r3.calls == expected
+
+    let embedded_optional = "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=content>\nline1\n<parameter=note>\nliteral\n</parameter>\n</function>\n</tool_call>"
+    let r4 = parse_both(schemas, embedded_optional)
+    assert r4.content == ""
+    assert r4.calls == calls1(
+        "edit",
+        move obj2("path", move str_val("src/main.rs"), "content", move str_val("line1\n<parameter=note>\nliteral")),
+    )
+}
+
+test "does_not_split_when_split_violates_required_schema" {
+    let tools = j(r#"[{
+        "type": "function",
+        "function": {
+            "name": "run",
+            "parameters": {
+                "type": "object",
+                "required": ["text", "count"],
+                "properties": {
+                    "text": {"type": "string"},
+                    "count": {"type": "integer"}
+                }
+            }
+        }
+    }]"#)
+    let schemas = engine.api.toolcall.ToolSchemas.new(.Some(tools))
+    let input = "<tool_call>\n<function=run>\n<parameter=text>\nhello\n<parameter=count>\nnot_an_int\n</parameter>\n</function>\n</tool_call>"
+    let res = parse_both(schemas, input)
+    assert res.calls == calls1("run", move obj1("text", move str_val("hello\n<parameter=count>\nnot_an_int")))
+}
+
+test "handles_crlf_line_endings" {
+    let input = "Hi\r\n<tool_call>\r\n<function=f>\r\n<parameter=a>\r\n1\r\n</parameter>\r\n</function>\r\n</tool_call>\r\n"
+    let res = parse(input)
+    assert res.content == "Hi\r\n"
+    assert res.calls == calls1("f", move j(r#"{"a": 1}"#))
+}
+
+test "whitespace_between_calls_is_dropped_but_kept_before_text" {
+    let r1 = parse("${empty_call("a")}\n${empty_call("b")}\n")
+    assert r1.content == ""
+    assert r1.calls == calls2("a", move j("{}"), "b", move j("{}"))
+
+    let r2 = parse("${empty_call("a")}${empty_call("b")}")
+    assert r2.content == ""
+    assert r2.calls == calls2("a", move j("{}"), "b", move j("{}"))
+
+    let r3 = parse("${empty_call("a")}\nDone")
+    assert r3.content == "\nDone"
+    assert r3.calls == calls1("a", move j("{}"))
+
+    let r4 = parse("${empty_call("a")} <tool_call>\n<function=b>\n")
+    assert r4.content == " <tool_call>\n<function=b>\n"
+    assert r4.calls == calls1("a", move j("{}"))
+}
+
+test "non_call_tool_call_tag_streams_immediately" {
+    let p = QwenXmlParser.text_only(engine.api.internal.Thinking.Disabled, move default_schemas())
+    let out = p.push_text("Use <tool_call> in prose and keep streaming")
+    assert out.content == "Use <tool_call> in prose and keep streaming"
+    assert out.calls.is_empty()
+    assert p.finish() == engine.api.parser.ResponseDelta.empty()
+}
+
+test "requests_without_tools_get_their_text_untouched" {
+    let input = "Format: <tool_call>\n<function=f>\n</function>\n</tool_call> or <tool_"
+    let p = QwenXmlParser.text_only(engine.api.internal.Thinking.Disabled, empty_schemas())
+    let out = p.push_text(input)
+    assert out.content == input
+    assert out.calls.is_empty()
+    assert p.finish() == engine.api.parser.ResponseDelta.empty()
+
+    let tok = qwen_tok()
+    let tags: [str; 2] = [TOOL_CALL_OPEN, TOOL_CALL_CLOSE]
+    let pieces = split_as_specials(tok, input, tags)
+    let o = parse_token_mode(tok, engine.api.internal.Thinking.Disabled, empty_schemas(), pieces.view_of())
+    assert o.reasoning == ""
+    assert o.content == input
+    assert o.calls.len() == 0
+}
+
+test "parse_single_call" {
+    let input = "Sure! <tool_call>\n<function=get_weather>\n<parameter=location>\n\"San Francisco\"\n</parameter>\n<parameter=unit>\n\"celsius\"\n</parameter>\n</function>\n</tool_call>"
+    let res = parse(input)
+    assert res.content == "Sure! "
+    assert res.calls.len() == 1
+    assert res.calls[0].name == "get_weather"
+    assert field_val(res.calls[0].arguments, "location") == str_val("San Francisco")
+    assert field_val(res.calls[0].arguments, "unit") == str_val("celsius")
+}
+
+test "string_parameters_are_verbatim" {
+    let properties = r#"{"text": {"type": "string"}}"#
+    let samples: [str; 9] = [
+        "    return x",
+        "\nblank lines kept\n",
+        r#"{"name": "app"}"#,
+        "12345",
+        "null",
+        "True",
+        "None",
+        "\"q\"",
+        "",
+    ]
+    for text in samples {
+        let body = "<parameter=text>\n${text}\n</parameter>"
+        assert edit_arguments(properties, body) == obj1("text", move str_val(text))
+    }
+}
+
+test "other_parameters_follow_their_schema" {
+    let properties = r#"{
+        "count": {"type": "integer"},
+        "ratio": {"type": ["number", "string"]},
+        "path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        "mode": {"enum": ["1", "2"]},
+        "items": {"type": "array"},
+        "flag": {"type": "boolean"},
+        "nothing": {"type": "null"}
+    }"#
+    let body = "<parameter=count>\n3\n</parameter>\n<parameter=ratio>\n2\n</parameter>\n<parameter=path>\nnull\n</parameter>\n<parameter=mode>\n1\n</parameter>\n<parameter=items>\n[1, 2]\n</parameter>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=nothing>\nNone\n</parameter>\n<parameter=undeclared>\ntrue\n</parameter>"
+    assert edit_arguments(properties, body) == j(r#"{
+        "count": 3,
+        "ratio": 2,
+        "path": null,
+        "mode": "1",
+        "items": [1, 2],
+        "flag": true,
+        "nothing": null,
+        "undeclared": true
+    }"#)
+}
+
+test "parse_multiple_calls" {
+    let input = "<tool_call>\n<function=foo>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>middle<tool_call>\n<function=bar>\n<parameter=b>\n\"x\"\n</parameter>\n</function>\n</tool_call>end"
+    let res = parse(input)
+    assert res.content == "middleend"
+    assert res.calls.len() == 2
+    assert res.calls[0].name == "foo"
+    assert field_val(res.calls[0].arguments, "a") == j("1")
+    assert res.calls[1].name == "bar"
+    assert field_val(res.calls[1].arguments, "b") == str_val("x")
+}
+
+test "incremental_across_chunks" {
+    let p = QwenXmlParser.text_only(engine.api.internal.Thinking.Disabled, move default_schemas())
+
+    let out1 = p.push_text("hello <tool_")
+    assert out1.content == "hello "
+    assert out1.calls.is_empty()
+
+    let out2 = p.push_text("call>\n<function=test>\n</function>\n</tool_call>done")
+    out2.extend(p.finish())
+    assert out2.content == "done"
+    assert out2.calls.len() == 1
+    assert out2.calls[0].name == "test"
+}
+
+test "no_tool_calls" {
+    let res = parse("Just regular text with no calls")
+    assert res.content == "Just regular text with no calls"
+    assert res.calls.is_empty()
+}
+
+test "json_number_parameter" {
+    let input = "<tool_call>\n<function=calculate>\n<parameter=x>\n42\n</parameter>\n<parameter=y>\n1.25\n</parameter>\n</function>\n</tool_call>"
+    let res = parse(input)
+    assert res.calls.len() == 1
+    assert field_val(res.calls[0].arguments, "x") == j("42")
+    let y: f64 = match std.json.Value.as_f64(field_val(res.calls[0].arguments, "y")) {
+        .Some(v) => v
+        .None => {
+            assert false
+            0.0
+        }
+    }
+    let diff = if y > 1.25 { y - 1.25 } else { 1.25 - y }
+    assert diff < 0.001
+}
+
+/// Splitmix-style step for the random chunk-split property test.
+@overflow(wrap)
+fn next_u64(state: u64) -> u64 {
+    let x = state ^ (state >> 12)
+    let y = x ^ (x << 25)
+    y ^ (y >> 27)
+}
+
+test "random_chunk_splits_match_whole" (seed: u64) {
+    let input = "é thinking 🚀  \n</think>\n\nHi <tool_call>oops</tool_call><tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call> end"
+    let schemas = default_schemas()
+
+    let p_whole = QwenXmlParser.text_only(engine.api.internal.Thinking.Enabled, move schemas.clone())
+    let whole = p_whole.push_text(input)
+    whole.extend(p_whole.finish())
+
+    let p_rand = QwenXmlParser.text_only(engine.api.internal.Thinking.Enabled, move schemas)
+    let got = engine.api.parser.ResponseDelta.empty()
+    let rng: u64 = seed + 1
+    let pos: u64 = 0
+    let len = input.len()
+    while pos < len {
+        rng = next_u64(rng)
+        let step_chars = 1 + (rng % 12)
+        let start = pos
+        let count: u64 = 0
+        while pos < len && count < step_chars {
+            if input.is_char_boundary(pos) {
+                let d = std.text.decode_char(input, pos)
+                pos += d.len
+            } else {
+                pos += 1
+            }
+            count += 1
+        }
+        got.extend(p_rand.push_text(input[start..pos].clone()))
+    }
+    got.extend(p_rand.finish())
+    assert got == whole
+}

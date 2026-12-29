@@ -1,0 +1,3916 @@
+namespace engine.qwen.engine
+
+// Port of `src/qwen/engine.rs`: Qwen-family FITQ GPU engine load, per-rank state, KV page
+// pool, snapshot pool, shared launch helpers and the decode/score entry points.
+//
+// Structural adaptations from the Rust source (all forced by Blood):
+//
+// 1. Ownership/teardown. Rust frees every `DevBuf`/`FinegrainedBuf`/`CapturedGraph`, destroys
+//    every stream and event, and closes weights in `Drop`. Blood has no destructors, so
+//    `QwenEngine.close(move e)` does the whole teardown explicitly (callers `defer` it) and
+//    every buffer is closed exactly once. `close` frees each rank on its own device and closes
+//    the snapshot regions on their rank's device.
+// 2. Errors. Rust returns `Result<_, String>`; the port funnels the typed error enums into
+//    `EngineError`, whose `format` reproduces each underlying error's Display text.
+// 3. Optional device pointers. Kernel arguments are `Option<Ptr<T>>`/`Option<MutPtr<T>>`, so a
+//    null pointer rides in `Option.None` (`oc`/`om`/`op`, `opt_dev_ptr`); `P2pRank`'s peer
+//    pointers are `Option<MutPtr<..>>` rather than possibly-null raw pointers.
+// 4. Graphs. Rust's `HashMap<GraphKey, Vec<CapturedGraph>>` becomes a `Vec<(GraphKey,
+//    Vec<CapturedGraph>)>` with linear lookup (`SampleTopK` does not derive `Hash` here).
+//    `sdma_recv_f16: [DevBuf<u16>; 2]` becomes a two-element `Vec` so teardown can pop the
+//    affine buffers.
+// 5. Dumps. Rust threads `Option<&mut BTreeMap<String, Vec<f32>>>`; Blood passes a `Dumps`
+//    value (`enabled` flag + insertion-ordered `(name, data)` list) that the forward fills and
+//    the `dump-oracle` command sorts before writing.
+// 6. Timing. `Instant` becomes `std.sys.Clock.now()` nanoseconds.
+// 7. `LEET_HC_DU` is read once per call (no `OnceLock`) through `std.sys.Env`; an unset or
+//    non-"0" value keeps the fused launch enabled, as in Rust.
+// 8. `#[cfg(test)]` debug accessors (`qsa_sel_debug`, `qsa_idx_kc_debug`, `pos`) stay public.
+
+pub const MAX_BATCH: u64 = engine.qwen.limits.MAX_BATCH
+pub const VERIFY_MAX_BATCH: u64 = engine.qwen.limits.VERIFY_MAX_BATCH
+pub const MAX_VERIFY_ROWS: u64 = engine.qwen.limits.MAX_VERIFY_ROWS
+pub const MAX_SLOTS: u64 = engine.qwen.limits.MAX_SLOTS
+pub const KV_PAGE_TOKENS: u64 = engine.qwen.limits.KV_PAGE_TOKENS
+pub const SNAPSHOT_SLOTS: u64 = engine.qwen.limits.SNAPSHOT_SLOTS
+pub const MOE_FUSE_MAX_BATCH: u64 = engine.qwen.limits.MOE_FUSE_MAX_BATCH
+pub const SAMPLE_PARTS: u64 = engine.qwen.limits.SAMPLE_PARTS
+pub const SAMPLE_K_MAX: u64 = engine.qwen.limits.SAMPLE_K_MAX
+pub const SAMPLE_ROWS_MAX: u64 = engine.qwen.limits.SAMPLE_ROWS_MAX
+
+/// Per-tile wait counters of the fused HC norm+quant+`w_down` launch; must match
+/// `HC_DOWN_MAX_TILES` in `kernels/fitq.cpp`.
+pub const HC_DOWN_MAX_TILES: u64 = 64
+
+pub enum EngineError {
+    Message {
+        message: str
+    }
+    Fitq {
+        error: engine.fitq.FitqError
+    }
+    Geom {
+        error: engine.qwen.geom.GeomError
+    }
+    Weights {
+        error: engine.qwen.weights.WeightsError
+    }
+    Dflash {
+        error: engine.qwen.dflash.DflashError
+    }
+    Hip {
+        error: engine.hip.HipError
+    }
+}
+
+pub fn EngineError.format(move e: EngineError) -> str {
+    match e {
+        .Message { message } => message
+        .Fitq { error } => error.format()
+        .Geom { error } => error.format()
+        .Weights { error } => error.format()
+        .Dflash { error } => error.format()
+        .Hip { error } => error.format()
+    }
+}
+
+priv fn div_ceil_u64(x: u64, d: u64) -> u64 {
+    let q = x / d
+    let r = x % d
+    if r != 0 {
+        q + 1
+    } else {
+        q
+    }
+}
+
+priv fn moe_mode_name(m: engine.qwen.geom.MoeShardMode) -> str {
+    match m {
+        .IntraExpert => "IntraExpert"
+        .OwnedExperts => "OwnedExperts"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nullable kernel-argument helpers: a null pointer must ride in `Option.None`.
+// ---------------------------------------------------------------------------
+
+/// A mutable device pointer as a kernel `Option<Ptr<T>>` (`None` when null).
+pub fn oc<T>(p: std.ffi.MutPtr<T>) -> Option<std.ffi.Ptr<T>> {
+    if p.is_null() {
+        .None
+    } else {
+        Option.Some(std.ffi.Ptr.as_const(p))
+    }
+}
+
+/// A mutable device pointer as a kernel `Option<MutPtr<T>>` (`None` when null).
+pub fn om<T>(p: std.ffi.MutPtr<T>) -> Option<std.ffi.MutPtr<T>> {
+    if p.is_null() {
+        .None
+    } else {
+        Option.Some(p)
+    }
+}
+
+/// A read device pointer as a kernel `Option<Ptr<T>>` (`None` when null).
+pub fn op<T>(p: std.ffi.Ptr<T>) -> Option<std.ffi.Ptr<T>> {
+    if p.is_null() {
+        .None
+    } else {
+        Option.Some(p)
+    }
+}
+
+/// The device pointer of an optional buffer as a kernel `Option<Ptr<T>>`.
+pub fn opt_dev_ptr<T: engine.hip.DeviceScalar>(
+    b: Option<engine.hip.DevBuf<T>>,
+) -> Option<std.ffi.Ptr<T>> {
+    match b {
+        .Some(buf) => Option.Some(std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(buf)))
+        .None => Option.None
+    }
+}
+
+/// The device pointer of an optional buffer as a kernel `Option<MutPtr<T>>`.
+pub fn opt_dev_mptr<T: engine.hip.DeviceScalar>(
+    b: Option<engine.hip.DevBuf<T>>,
+) -> Option<std.ffi.MutPtr<T>> {
+    match b {
+        .Some(buf) => Option.Some(engine.hip.DevBuf.ptr(buf))
+        .None => Option.None
+    }
+}
+
+/// The device pointer of a buffer as a kernel `Option<Ptr<T>>`.
+pub fn dev_ptr<T: engine.hip.DeviceScalar>(b: engine.hip.DevBuf<T>) -> Option<std.ffi.Ptr<T>> {
+    Option.Some(std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)))
+}
+
+/// The device pointer of a buffer as a kernel `Option<MutPtr<T>>`.
+pub fn dev_mptr<T: engine.hip.DeviceScalar>(b: engine.hip.DevBuf<T>) -> Option<std.ffi.MutPtr<T>> {
+    Option.Some(engine.hip.DevBuf.ptr(b))
+}
+
+// ---------------------------------------------------------------------------
+// Forward-pass dump sink (Rust's `Option<&mut BTreeMap<String, Vec<f32>>>`).
+// ---------------------------------------------------------------------------
+
+pub struct Dumps {
+    pub enabled: bool
+    pub entries: Vec<(str, Vec<f32>)>
+}
+
+pub fn Dumps.disabled() -> Dumps {
+    Dumps { enabled: false, entries: Vec.new() }
+}
+
+pub fn Dumps.enabled() -> Dumps {
+    Dumps { enabled: true, entries: Vec.new() }
+}
+
+pub fn Dumps.put(mut d: Dumps, name: str, data: Vec<f32>) {
+    if d.enabled {
+        d.entries.push((name.clone(), data.clone()))
+    }
+}
+
+pub fn Dumps.len(d: Dumps) -> u64 {
+    d.entries.len()
+}
+
+// ---------------------------------------------------------------------------
+// Forward batch rows and verify slots (`Row`, `VerifySlot`).
+// ---------------------------------------------------------------------------
+
+/// One row of a forward batch: a token, the sequence slot that owns it, and its absolute position.
+@derive(Copy, Eq)
+pub struct Row {
+    pub token: u32
+    pub slot: u64
+    pub pos: u64
+}
+
+/// One slot's rows from the last verify forward, kept until each slot's accept arrives.
+pub struct VerifySlot {
+    pub slot: u64
+    pub pos0: u64
+    /// First index of this slot's rows in the verify snapshot buffers.
+    pub row_base: u64
+    pub tokens: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// KV page pool.
+// ---------------------------------------------------------------------------
+
+/// Host allocator for the shared 16-token KV page pool and each slot's page table.
+pub struct KvPool {
+    pub pages_per_slot: u64
+    pub pages_total: u64
+    pub free: Vec<i32>
+    pub slot_pages: Vec<Vec<i32>>
+    /// Pages already uploaded to the device page tables, per slot.
+    priv uploaded: Vec<u64>
+    /// Holds on each page: slot ownership plus snapshot pins.
+    priv holds: Vec<u32>
+    /// Snapshot pins on each page, a subset of `holds`.
+    priv pins: Vec<u32>
+}
+
+pub fn KvPool.new(n_slots: u64, max_ctx: u64) -> KvPool {
+    let pages_per_slot = div_ceil_u64(max_ctx, KV_PAGE_TOKENS) + 1
+    // One spare page per slot absorbs per-slot rounding against the scheduler's token accounting.
+    let pages_total = div_ceil_u64(max_ctx, KV_PAGE_TOKENS) + n_slots
+    let slot_pages: Vec<Vec<i32>> = Vec.with_capacity(n_slots)
+    let s: u64 = 0
+    while s < n_slots {
+        slot_pages.push(Vec.new())
+        s += 1
+    }
+    let free: Vec<i32> = Vec.new()
+    let uploaded: Vec<u64> = Vec.filled(n_slots, 0)
+    let holds: Vec<u32> = Vec.filled(pages_total, 0)
+    let pins: Vec<u32> = Vec.filled(pages_total, 0)
+    if n_slots == 1 {
+        let p: u64 = 0
+        while p < pages_total {
+            slot_pages[0].push(p.to_i32())
+            holds[p] = 1
+            p += 1
+        }
+    } else {
+        // `(0..pages_total).rev()`: the lowest page id sits at the top of the free list.
+        let p = pages_total
+        while p > 0 {
+            free.push((p - 1).to_i32())
+            p -= 1
+        }
+    }
+    KvPool {
+        pages_per_slot
+        pages_total
+        free
+        slot_pages
+        uploaded
+        holds
+        pins
+    }
+}
+
+/// Make `slot` hold pages covering positions `0..end` (exclusive). Returns the page range
+/// added since the last upload.
+pub fn KvPool.prepare(
+    mut kv: KvPool,
+    slot: u64,
+    end: u64,
+) -> Option<(u64, u64)> fails { EngineError } {
+    let need = div_ceil_u64(end, KV_PAGE_TOKENS)
+    if need > kv.pages_per_slot {
+        let limit = kv.pages_per_slot * KV_PAGE_TOKENS
+        fail EngineError.Message {
+            message: "slot $slot position $end exceeds the $limit token context"
+        }
+    }
+    while kv.slot_pages[slot].len() < need {
+        let p = match kv.free.try_pop() {
+            .Some(p) => p
+            .None => fail EngineError.Message {
+                message: "KV cache pool exhausted (${kv.pages_total} pages)"
+            }
+        }
+        kv.holds[p.to_u64()] = 1
+        kv.slot_pages[slot].push(p)
+    }
+    let uploaded = kv.uploaded[slot]
+    let pages_len = kv.slot_pages[slot].len()
+    if uploaded == pages_len {
+        return .None
+    }
+    kv.uploaded[slot] = pages_len
+    .Some((uploaded, pages_len))
+}
+
+pub fn KvPool.reset_slot(mut kv: KvPool, slot: u64) {
+    if kv.slot_pages.len() == 1 {
+        return
+    }
+    let old = std.mem.take(mut kv.slot_pages[slot])
+    for p in old {
+        KvPool.release(mut kv, p)
+    }
+    kv.uploaded[slot] = 0
+}
+
+/// Add one hold on page `p`.
+pub fn KvPool.hold(mut kv: KvPool, p: i32) {
+    kv.holds[p.to_u64()] += 1
+}
+
+/// Release one hold on page `p`; the last release returns it to the free list.
+pub fn KvPool.release(mut kv: KvPool, p: i32) {
+    let idx = p.to_u64()
+    let h = kv.holds[idx]
+    assert h > 0
+    kv.holds[idx] = h - 1
+    if h - 1 == 0 {
+        kv.free.push(p)
+    }
+}
+
+/// Pin `slot`'s first `n` pages and return them as a snapshot's page list.
+pub fn KvPool.pin_pages(mut kv: KvPool, slot: u64, n: u64) -> Vec<i32> {
+    assert kv.slot_pages.len() > 1
+    let pages: Vec<i32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        pages.push(kv.slot_pages[slot][i])
+        i += 1
+    }
+    for p in pages {
+        let idx = p.to_u64()
+        kv.pins[idx] += 1
+        kv.holds[idx] += 1
+    }
+    pages
+}
+
+/// Drop the pins a snapshot held; pinned-only pages return to `free`.
+pub fn KvPool.unpin(mut kv: KvPool, pages: [i32]) {
+    for p in pages {
+        let idx = p.to_u64()
+        assert kv.pins[idx] > 0
+        kv.pins[idx] -= 1
+        KvPool.release(mut kv, p)
+    }
+}
+
+/// Pages snapshots pin that no slot's page list also holds, so only the snapshot keeps them
+/// out of the free list.
+pub fn KvPool.pinned_only_pages(kv: KvPool) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < kv.pins.len() {
+        if kv.pins[i] > 0 && kv.holds[i] == kv.pins[i] {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Pages of one snapshot that unpinning it would return to the free list.
+pub fn KvPool.pages_freed_by_one_unpin(kv: KvPool, pages: [i32]) -> u64 {
+    let count: u64 = 0
+    for p in pages {
+        let idx = p.to_u64()
+        if kv.pins[idx] == 1 && kv.holds[idx] == 1 {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn KvPool.pages_share_pins(kv: KvPool, pages: [i32]) -> bool {
+    for p in pages {
+        let idx = p.to_u64()
+        if kv.pins[idx] > 1 && kv.holds[idx] == kv.pins[idx] {
+            return true
+        }
+    }
+    false
+}
+
+pub fn KvPool.slot_would_free_a_page(kv: KvPool, slot: u64) -> bool {
+    let pages = kv.slot_pages[slot]
+    for p in pages {
+        if kv.holds[p.to_u64()] == 1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Take one page from the pool for a snapshot's stored tail page.
+pub fn KvPool.take_page(mut kv: KvPool) -> Option<i32> {
+    match kv.free.try_pop() {
+        .Some(p) => {
+            kv.holds[p.to_u64()] = 1
+            .Some(p)
+        }
+        .None => .None
+    }
+}
+
+/// Give `slot` the snapshot's pinned pages plus a fresh tail page when `need_tail` is set,
+/// releasing whatever `slot` held first so its own unpinned pages can supply that tail page.
+pub fn KvPool.restore_slot(
+    mut kv: KvPool,
+    slot: u64,
+    pages: [i32],
+    need_tail: bool,
+) -> Option<i32> {
+    assert kv.slot_pages.len() > 1
+    let old = std.mem.take(mut kv.slot_pages[slot])
+    for p in old {
+        KvPool.release(mut kv, p)
+    }
+    for p in pages {
+        KvPool.hold(mut kv, p)
+    }
+    let fresh: Option<i32> = if need_tail {
+        match KvPool.take_page(mut kv) {
+            .Some(p) => .Some(p)
+            .None => {
+                assert false
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let list: Vec<i32> = Vec.with_capacity(pages.len() + 1)
+    for p in pages {
+        list.push(p)
+    }
+    if fresh is .Some(p) {
+        list.push(p)
+    }
+    // The caller rewrites the whole page-table row, so every entry is uploaded at once.
+    kv.uploaded[slot] = list.len()
+    std.mem.replace(mut kv.slot_pages[slot], move list)
+    fresh
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot pool.
+// ---------------------------------------------------------------------------
+
+/// Where one slot's snapshot bookkeeping lives in `SnapshotPool`.
+pub struct SnapshotEntry {
+    /// Tokens whose effects the snapshot restores.
+    pub pos: u64
+    /// `idx_kc` groups copied per QSA layer (`ceil(pos / idx_group)`, capped at the layer's count).
+    pub idx_groups: u64
+    /// KV pages the snapshot pins: the whole pages covering `0..pos`.
+    pub pages: Vec<i32>
+    /// PLE n-gram history at snapshot time.
+    pub ple_history: Option<(i64, i64)>
+    /// Whether the drafter context rings were copied.
+    pub drafter: bool
+}
+
+/// One rank's copy regions, `SNAPSHOT_SLOTS` entries each.
+pub struct SnapRank {
+    pub conv: engine.hip.DevBuf<f32>
+    pub gdn: engine.hip.DevBuf<u16>
+    pub idx_tail: engine.hip.DevBuf<f32>
+    pub idx_kc: engine.hip.DevBuf<u16>
+    pub ple_conv: engine.hip.DevBuf<f32>
+    pub drafter: engine.hip.DevBuf<u16>
+    /// Per snapshot and full-attention layer, the K and V rows of the 16-token page that holds
+    /// the last partial group of positions before `pos`.
+    pub kv_tail: engine.hip.DevBuf<u16>
+}
+
+pub fn SnapRank.bytes(r: SnapRank) -> u64 {
+    (engine.hip.DevBuf.len(r.conv) + engine.hip.DevBuf.len(r.ple_conv)) * 4
+        + (engine.hip.DevBuf.len(r.gdn)
+            + engine.hip.DevBuf.len(r.idx_kc)
+            + engine.hip.DevBuf.len(r.drafter)
+            + engine.hip.DevBuf.len(r.kv_tail))
+            * 2
+        + engine.hip.DevBuf.len(r.idx_tail) * 4
+}
+
+/// Bounded pool of per-slot decode-state snapshots.
+pub struct SnapshotPool {
+    /// Device bytes one snapshot reserves across every rank; 0 disables snapshots.
+    pub bytes_per_snapshot: u64
+    /// Device bytes the whole pool allocates: `entries.len()` x `bytes_per_snapshot`.
+    pub budget_bytes: u64
+    pub entries: Vec<Option<SnapshotEntry>>
+    pub ranks: Vec<SnapRank>
+}
+
+/// Device bytes one snapshot reserves out of a `budget_bytes` pool of `n_snapshots` equal
+/// entries; traps unless the pool splits evenly.
+pub fn snapshot_bytes_per(budget_bytes: u64, n_snapshots: u64) -> u64 {
+    if n_snapshots == 0 {
+        0
+    } else {
+        assert budget_bytes % n_snapshots == 0
+        budget_bytes / n_snapshots
+    }
+}
+
+pub fn SnapshotPool.new(move ranks: Vec<SnapRank>, n_snapshots: u64) -> SnapshotPool {
+    let budget_bytes: u64 = 0
+    for r in ranks {
+        budget_bytes += SnapRank.bytes(r)
+    }
+    let bytes_per_snapshot = snapshot_bytes_per(budget_bytes, n_snapshots)
+    let entries: Vec<Option<SnapshotEntry>> = Vec.with_capacity(n_snapshots)
+    let i: u64 = 0
+    while i < n_snapshots {
+        entries.push(.None)
+        i += 1
+    }
+    SnapshotPool { bytes_per_snapshot, budget_bytes, entries, ranks }
+}
+
+// ---------------------------------------------------------------------------
+// Layer counts and KV tail plan.
+// ---------------------------------------------------------------------------
+
+/// Per-model layer counts that size the per-rank state and its snapshot regions.
+@derive(Copy, Eq)
+pub struct LayerCounts {
+    pub gdn: u64
+    pub full: u64
+    pub idx: u64
+}
+
+pub fn LayerCounts.new(geom: engine.qwen.geom.QwenGeom) -> LayerCounts {
+    let has_idx = match geom.attn {
+        .Qsa { .. } => true
+        .DenseGqa => false
+    }
+    let gdn: u64 = 0
+    let full: u64 = 0
+    let idx: u64 = 0
+    let l: u64 = 0
+    while l < geom.n_layers {
+        if geom.is_full_attn(l) {
+            full += 1
+            if has_idx {
+                idx += 1
+            }
+        } else {
+            gdn += 1
+        }
+        l += 1
+    }
+    LayerCounts { gdn, full, idx }
+}
+
+/// Copy regions of one full-attention layer's partial KV page in a snapshot.
+@derive(Copy, Eq)
+pub struct KvTailPlan {
+    priv n_layers: u64
+    priv page_elems: u64
+}
+
+pub fn KvTailPlan.for_rank(
+    geom: engine.qwen.geom.QwenGeom,
+    hkv_local: u64,
+) -> KvTailPlan {
+    KvTailPlan {
+        n_layers: LayerCounts.new(geom).full
+        page_elems: KV_PAGE_TOKENS * hkv_local * geom.head_dim
+    }
+}
+
+/// Element count the snapshot pool allocates for `n_snapshots` entries.
+pub fn KvTailPlan.pool_elems(t: KvTailPlan, n_snapshots: u64) -> u64 {
+    n_snapshots * t.n_layers * 2 * t.page_elems
+}
+
+/// Full-attention layer count whose tail page a snapshot copies (`0..layers()`).
+pub fn KvTailPlan.layers(t: KvTailPlan) -> u64 {
+    t.n_layers
+}
+
+pub fn KvTailPlan.n_layers(t: KvTailPlan) -> u64 {
+    t.n_layers
+}
+
+pub fn KvTailPlan.page_elems(t: KvTailPlan) -> u64 {
+    t.page_elems
+}
+
+/// Snapshot region offsets `(k, v)` for entry `id` and layer `l`.
+pub fn KvTailPlan.offsets(t: KvTailPlan, id: u64, l: u64) -> (u64, u64) {
+    assert l < t.n_layers
+    let base = (id * t.n_layers + l) * 2 * t.page_elems
+    (base, base + t.page_elems)
+}
+
+// ---------------------------------------------------------------------------
+// Per-rank state.
+// ---------------------------------------------------------------------------
+
+/// Per-rank top-K candidates downloaded alongside `best` after each scored forward.
+pub struct RankTopK {
+    pub ids: Vec<i32>
+    pub vals: Vec<f32>
+    pub stats: Vec<f32>
+    pub k_shard: u64
+}
+
+pub struct P2pRank {
+    pub scratch: engine.hip.FinegrainedBuf<f32>
+    pub flags: engine.hip.FinegrainedBuf<u64>
+    pub seq_ctrs: engine.hip.DevBuf<u32>
+    pub peer_scratch: [Option<std.ffi.MutPtr<f32>>; 2]
+    pub peer_flags: [Option<std.ffi.MutPtr<u64>>; 2]
+    pub bf16_scratch: engine.hip.FinegrainedBuf<u64>
+    pub bf16_flags: engine.hip.FinegrainedBuf<u64>
+    pub bf16_push_seq: engine.hip.DevBuf<u32>
+    pub bf16_recv_seq: engine.hip.DevBuf<u32>
+    pub bf16_arrival: engine.hip.DevBuf<u32>
+    pub bf16_row_hash: engine.hip.DevBuf<u32>
+    pub peer_bf16_scratch: [Option<std.ffi.MutPtr<u64>>; 2]
+    pub peer_bf16_flags: [Option<std.ffi.MutPtr<u64>>; 2]
+}
+
+/// The residual bf16 push the attention launch would make on its own, deferred into the next
+/// layer's HC mix launch (which folds it into its producer blocks).
+@derive(Copy)
+pub struct PushSide {
+    pub out_signs: Option<std.ffi.Ptr<u32>>
+    pub do_had_out128: bool
+}
+
+pub struct NextQuant {
+    pub sign_in: Option<std.ffi.Ptr<u32>>
+    pub with_xtot: bool
+    /// `xs` the consumer's GEMM reads the quantized rows with.
+    pub xs: i32
+}
+
+pub struct RankState {
+    pub dev: u64
+    pub s: engine.hip.Stream
+    pub w: engine.qwen.weights.QwenRankWeights
+    pub xs: i32
+    pub n_gdn_layers: u64
+    pub n_qsa_layers: u64
+    /// Full-attention layers this rank holds KV pages for (`qsa_kc`/`qsa_vc` length).
+    pub n_full_layers: u64
+    /// Full-attention KV heads this rank holds; a KV page is `KV_PAGE_TOKENS` rows of them.
+    pub hkv_local: u64
+    pub gdn_hk_local: u64
+    pub gdn_hv_local: u64
+    pub gdn_conv_dim: u64
+    pub gdn_state_elems: u64
+    pub idx_tail_elems: u64
+    pub ple_conv_state: engine.hip.DevBuf<f32>
+    pub gdn_conv_states: engine.hip.DevBuf<f32>
+    pub gdn_states: engine.hip.DevBuf<u16>
+    pub qsa_kc: Vec<engine.hip.DevBuf<u16>>
+    pub qsa_vc: Vec<engine.hip.DevBuf<u16>>
+    pub idx_kc: Vec<engine.hip.DevBuf<u16>>
+    pub idx_k_tail: engine.hip.DevBuf<f32>
+    pub verify_idx_tail_steps: engine.hip.DevBuf<f32>
+    pub tok_buf: engine.hip.DevBuf<i32>
+    /// Per-row absolute positions, KV page table, slot ids, and verbatim prompt tokens.
+    pub pos_buf: engine.hip.DevBuf<i32>
+    pub slot_buf: engine.hip.DevBuf<i32>
+    pub kv_page_table: engine.hip.DevBuf<i32>
+    pub commit_meta_buf: engine.hip.DevBuf<i32>
+    pub host_commit_meta: Vec<i32>
+    pub ple_row_ids: engine.hip.DevBuf<i64>
+    pub h4: engine.hip.DevBuf<f32>
+    pub hc_normed: engine.hip.DevBuf<f32>
+    pub hc_scaled: engine.hip.DevBuf<f32>
+    pub hc_lora: engine.hip.DevBuf<f32>
+    pub hc_mix_w: engine.hip.DevBuf<f32>
+    pub hc_inj: engine.hip.DevBuf<f32>
+    /// Release counters of the fused HC norm+quant+`w_down` launch.
+    pub hc_down_ready: engine.hip.DevBuf<u32>
+    pub hc_down_produced: engine.hip.DevBuf<u32>
+    pub hc_down_consumed: engine.hip.DevBuf<u32>
+    /// `hc_lora_done` counts the `w_down` tiles of a token that have landed, `hc_lora_ack` the
+    /// `w_up` tiles that read them; the last ack clears both.
+    pub hc_lora_done: engine.hip.DevBuf<u32>
+    pub hc_lora_ack: engine.hip.DevBuf<u32>
+    /// Per-token arrival counters of the rotated quants that ride a producer's epilogue.
+    pub quant_done: engine.hip.DevBuf<u32>
+    pub mixed: engine.hip.DevBuf<f32>
+    pub ple_emb: engine.hip.DevBuf<f32>
+    pub ple_key: engine.hip.DevBuf<f32>
+    pub ple_val: engine.hip.DevBuf<f32>
+    pub ple_gv: engine.hip.DevBuf<f32>
+    pub ple_gvn: engine.hip.DevBuf<f32>
+    pub qkv_in: engine.hip.DevBuf<f32>
+    pub qkv_out: engine.hip.DevBuf<f32>
+    pub q_rot: engine.hip.DevBuf<f32>
+    pub ab_buf: engine.hip.DevBuf<f32>
+    pub kv_buf: engine.hip.DevBuf<f32>
+    pub idx_qk: engine.hip.DevBuf<f32>
+    pub idx_q: engine.hip.DevBuf<f32>
+    pub idx_k_raw: engine.hip.DevBuf<f32>
+    pub idx_scores: engine.hip.DevBuf<f32>
+    pub idx_sel: Vec<engine.hip.DevBuf<i32>>
+    pub idx_sel_n: Vec<engine.hip.DevBuf<i32>>
+    pub idx_pm: engine.hip.DevBuf<f32>
+    pub idx_pl: engine.hip.DevBuf<f32>
+    pub idx_pacc: engine.hip.DevBuf<f32>
+    pub idx_score_stride: u64
+    pub idx_groups: u64
+    pub attn_core: engine.hip.DevBuf<f32>
+    pub own_out: engine.hip.DevBuf<f32>
+    pub p2p: P2pRank
+    pub xq: engine.hip.DevBuf<i8>
+    pub xd: engine.hip.DevBuf<f32>
+    pub xtot: engine.hip.DevBuf<f32>
+    pub router_logits: engine.hip.DevBuf<f32>
+    pub moe_tok_idx: engine.hip.DevBuf<i32>
+    pub moe_pair_idx: engine.hip.DevBuf<i32>
+    pub moe_exp_ids: engine.hip.DevBuf<i32>
+    pub moe_weights: engine.hip.DevBuf<f32>
+    pub moe_n_groups: engine.hip.DevBuf<i32>
+    pub moe_grp_exp: engine.hip.DevBuf<i32>
+    pub moe_grp_cnt: engine.hip.DevBuf<i32>
+    pub moe_grp_pairs: engine.hip.DevBuf<i32>
+    pub moe_grp_toks: engine.hip.DevBuf<i32>
+    /// Handoff counters of the fused MoE back half, one per pair / group / token, strided by 32.
+    pub moe_pair_grp: engine.hip.DevBuf<i32>
+    pub moe_pair_gu_done: engine.hip.DevBuf<u32>
+    pub moe_grp_sw_done: engine.hip.DevBuf<u32>
+    pub moe_grp_sw_ack: engine.hip.DevBuf<u32>
+    pub moe_pair_dn_done: engine.hip.DevBuf<u32>
+    pub moe_tok_dn_ack: engine.hip.DevBuf<u32>
+    pub moe_sw_xq: engine.hip.DevBuf<i8>
+    pub moe_sw_xd: engine.hip.DevBuf<f32>
+    pub moe_sw_xtot: engine.hip.DevBuf<f32>
+    pub moe_gu_y: engine.hip.DevBuf<f32>
+    pub moe_dn_y: engine.hip.DevBuf<f32>
+    pub sh_act: engine.hip.DevBuf<f32>
+    pub sh_gsc: engine.hip.DevBuf<f32>
+    pub dense_gu: engine.hip.DevBuf<f32>
+    pub dense_act: engine.hip.DevBuf<f32>
+    pub logits: engine.hip.DevBuf<f32>
+    pub best: engine.hip.DevBuf<i32>
+    pub err: engine.hip.DevBuf<i32>
+    pub verify_ple_gvn: engine.hip.DevBuf<f32>
+    pub verify_gdn_conv_in: engine.hip.DevBuf<f32>
+    pub verify_gdn_k: engine.hip.DevBuf<f32>
+    pub verify_gdn_v: engine.hip.DevBuf<f32>
+    pub verify_gdn_db: engine.hip.DevBuf<f32>
+    pub tap_buf: engine.hip.DevBuf<f32>
+    pub top16_part_i: engine.hip.DevBuf<i32>
+    pub top16_part_v: engine.hip.DevBuf<f32>
+    pub top16_cand: engine.hip.DevBuf<i32>
+    pub top16_unary: engine.hip.DevBuf<f32>
+    pub sample_part_i: engine.hip.DevBuf<i32>
+    pub sample_part_v: engine.hip.DevBuf<f32>
+    pub sample_part_stats: engine.hip.DevBuf<f32>
+    pub sample_out_i: engine.hip.DevBuf<i32>
+    pub sample_out_v: engine.hip.DevBuf<f32>
+    pub sample_out_stats: engine.hip.DevBuf<f32>
+    pub sdma_send_f16: engine.hip.DevBuf<u16>
+    pub sdma_recv_f16: Vec<engine.hip.DevBuf<u16>>
+    pub sdma_own_ready: engine.hip.Event
+    pub sdma_recv_done: engine.hip.Event
+    pub gdn_wy_w: engine.hip.DevBuf<u16>
+    pub gdn_wy_u: engine.hip.DevBuf<f32>
+    pub gdn_wy_q: engine.hip.DevBuf<u16>
+    pub gdn_wy_k: engine.hip.DevBuf<u16>
+    pub gdn_wy_qk: engine.hip.DevBuf<u16>
+    pub gdn_wy_g_end: engine.hip.DevBuf<f32>
+}
+
+pub struct QwenEngine {
+    pub graphs: Vec<(engine.qwen.forward.GraphKey, Vec<engine.hip.CapturedGraph>)>
+    /// Lazily captured commit-verify graphs, one per slot and rank.
+    pub commit_graphs: Vec<Vec<engine.hip.CapturedGraph>>
+    pub draft_graphs: Vec<engine.hip.CapturedGraph>
+    pub ranks: Vec<RankState>
+    pub geom: engine.qwen.geom.QwenGeom
+    pub ple_hasher: Option<Vec<engine.qwen.PleHasher>>
+    pub drafter: Option<engine.qwen.dflash.DFlash2Drafter>
+    pub last_verify: Vec<VerifySlot>
+    pub last_scored_rows: u64
+    pub n_slots: u64
+    /// Tokens whose effects are in each slot's state.
+    pub slot_pos: Vec<u64>
+    pub kv: KvPool
+    /// Per-slot decode-state snapshots; empty for a single-slot engine.
+    pub snap: SnapshotPool
+    pub max_ctx: u64
+    pub prompt_len: Option<u64>
+    /// `(slot, row_off, rows, pos0)` of taps captured by the previous forward.
+    pub pending_taps: Option<(u64, u64, u64, u64)>
+    pub sample_cache: Vec<RankTopK>
+}
+
+// ---------------------------------------------------------------------------
+// Loading.
+// ---------------------------------------------------------------------------
+
+pub fn QwenEngine.load(
+    model_dir: str,
+    max_ctx: u64,
+    tp: u64,
+    ple_placement: engine.qwen.geom.PlePlacement,
+) -> QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { EngineError }
+{
+    QwenEngine.load_config(model_dir, max_ctx, tp, ple_placement, .None, 1)?
+}
+
+pub fn QwenEngine.load_with_moe_override(
+    model_dir: str,
+    max_ctx: u64,
+    tp: u64,
+    ple_placement: engine.qwen.geom.PlePlacement,
+    moe_override: Option<engine.qwen.geom.MoeShardMode>,
+) -> QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { EngineError }
+{
+    QwenEngine.load_config(model_dir, max_ctx, tp, ple_placement, moe_override, 1)?
+}
+
+pub fn QwenEngine.load_with_slots(
+    model_dir: str,
+    max_ctx: u64,
+    tp: u64,
+    ple_placement: engine.qwen.geom.PlePlacement,
+    n_slots: u64,
+) -> QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { EngineError }
+{
+    QwenEngine.load_config(model_dir, max_ctx, tp, ple_placement, .None, n_slots)?
+}
+
+priv fn QwenEngine.load_config(
+    model_dir: str,
+    max_ctx: u64,
+    tp: u64,
+    ple_placement: engine.qwen.geom.PlePlacement,
+    moe_override: Option<engine.qwen.geom.MoeShardMode>,
+    n_slots: u64,
+) -> QwenEngine
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Clock,
+        engine.hip.HipRt,
+        std.Unsafe
+    }
+    fails { EngineError }
+{
+    let t0 = std.sys.Clock.now()
+    if n_slots < 1 || n_slots > MAX_SLOTS {
+        fail EngineError.Message {
+            message: "--slots $n_slots out of range (expected 1..=${MAX_SLOTS})"
+        }
+    }
+    let n_dev = engine.hip.init()
+    if tp < 1 || tp > 3 {
+        fail EngineError.Message { message: "TP=$tp unsupported (expected 1, 2, or 3)" }
+    }
+    if n_dev < tp {
+        fail EngineError.Message { message: "requested TP=$tp but only $n_dev GPUs visible" }
+    }
+    let devs: Vec<u64> = Vec.with_capacity(tp)
+    let di: u64 = 0
+    while di < tp {
+        devs.push(di)
+        di += 1
+    }
+    engine.hip.enable_peer_mesh(devs.view_of()) catch {
+        e => fail EngineError.Hip { error: e }
+    }
+
+    let fq = engine.fitq.Fitq.open(model_dir) catch {
+        e => fail EngineError.Fitq { error: e }
+    }
+    let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(model_dir, fq, ple_placement) catch {
+        e => fail EngineError.Geom { error: e }
+    }
+    let kv = KvPool.new(n_slots, max_ctx)
+    let kv_pool_tokens = kv.pages_total * KV_PAGE_TOKENS
+    let plans: Vec<engine.qwen.geom.ShardPlan> = Vec.with_capacity(tp)
+    let pr: u64 = 0
+    while pr < tp {
+        let plan = match moe_override {
+            .Some(mode) => engine.qwen.geom.ShardPlan.with_moe_mode(geom, tp, pr, mode) catch {
+                e => fail EngineError.Geom { error: e }
+            }
+            .None => engine.qwen.geom.ShardPlan.new(geom, tp, pr) catch {
+                e => fail EngineError.Geom { error: e }
+            }
+        }
+        plans.push(plan)
+        pr += 1
+    }
+    let moe_mode = plans[0].moe_mode
+    let ple_hasher: Option<Vec<engine.qwen.PleHasher>> = match geom.ple {
+        .Some(ple) => {
+            let m = engine.qwen.weights.load_ple_hash_meta_at(
+                fq,
+                geom.tensor_prefix,
+                ple.layer,
+            ) catch {
+                e => fail EngineError.Weights { error: e }
+            }
+            let eos = geom.eos_token_id.to_i64()
+            let hashers: Vec<engine.qwen.PleHasher> = Vec.with_capacity(n_slots)
+            let hs: u64 = 0
+            while hs < n_slots {
+                hashers.push(engine.qwen.PleHasher.new(m.mult, m.sizes, m.offs, eos))
+                hs += 1
+            }
+            .Some(hashers)
+        }
+        .None => .None
+    }
+    let loaded = match try engine.qwen.weights.load_all_ranks(
+        fq,
+        geom,
+        plans.view_of(),
+        devs.view_of(),
+    ) {
+        .Ok(v) => v
+        .Err(e) => fail EngineError.Weights { error: e }
+    }
+
+    let n_experts: u64 = 0
+    let top_k: u64 = 0
+    let moe_inter: u64 = 0
+    let shared_inter: u64 = 0
+    match geom.ffn {
+        .Moe { n_experts: ne, top_k: tk, moe_inter: mi, shared_inter: si } => {
+            n_experts = ne
+            top_k = tk
+            moe_inter = mi
+            shared_inter = si
+        }
+        .DenseSwiGlu { .. } => {}
+    }
+    let top_k_eff = if top_k > 1 { top_k } else { 1 }
+    let xs = MAX_BATCH * top_k_eff
+    // Pairs the fused back half can see: MOE_FUSE_MAX_BATCH tokens x top_k.
+    let fuse_pairs = MOE_FUSE_MAX_BATCH * top_k_eff
+    let pair_iota: Vec<i32> = Vec.with_capacity(xs)
+    let pi: u64 = 0
+    while pi < xs {
+        pair_iota.push(pi.to_i32())
+        pi += 1
+    }
+
+    let hidden = geom.hidden
+    let hc_dim = geom.hc_dim()
+    let hc_rank = geom.hc_rank()
+    let has_hc = match geom.residual {
+        .HyperConn4 { .. } => true
+        .RmsNorm => false
+    }
+    let has_ple = geom.ple.is_some()
+    let ple_heads: u64 = match geom.ple {
+        .Some(p) => p.n_heads
+        .None => 0
+    }
+    let ple_embed: u64 = match geom.ple {
+        .Some(p) => p.embed_dim
+        .None => 0
+    }
+    let idx_hq: u64 = 0
+    let idx_dim: u64 = 0
+    let idx_group: u64 = 1
+    let has_idx = match geom.attn {
+        .Qsa { idx_hq: hq, idx_dim: d, idx_group: g, .. } => {
+            idx_hq = hq
+            idx_dim = d
+            idx_group = g
+            true
+        }
+        .DenseGqa => false
+    }
+    let idx_qk_out = (idx_hq + 1) * idx_dim
+    let max_groups = if has_idx { div_ceil_u64(max_ctx, idx_group) } else { 0 }
+    // A single slot keeps an identity page map, so only multi-slot engines hold snapshots.
+    let n_snapshots = if n_slots > 1 { SNAPSHOT_SLOTS } else { 0 }
+    let snap_drafter_elems =
+        n_snapshots * engine.qwen.dflash.DF2_LAYERS * 2
+            * engine.qwen.dflash.DF2_WINDOW
+            * engine.qwen.dflash.drafter_kv_rows(tp)
+
+    let layers = LayerCounts.new(geom)
+    let ranks: Vec<RankState> = Vec.with_capacity(tp)
+    let snap_ranks: Vec<SnapRank> = Vec.with_capacity(tp)
+    let rank: u64 = 0
+    for item in move loaded {
+        let (dev, s, w) = item
+        engine.hip.set_device(dev)
+        let qsa_kc: Vec<engine.hip.DevBuf<u16>> = Vec.new()
+        let qsa_vc: Vec<engine.hip.DevBuf<u16>> = Vec.new()
+        let idx_kc: Vec<engine.hip.DevBuf<u16>> = Vec.new()
+        let idx_sel: Vec<engine.hip.DevBuf<i32>> = Vec.new()
+        let idx_sel_n: Vec<engine.hip.DevBuf<i32>> = Vec.new()
+        let l: u64 = 0
+        while l < geom.n_layers {
+            if geom.is_full_attn(l) {
+                let kv_elems = kv_pool_tokens * plans[rank].hkv_local * geom.head_dim
+                qsa_kc.push(engine.hip.DevBuf.zeroed<u16>(kv_elems, s))
+                qsa_vc.push(engine.hip.DevBuf.zeroed<u16>(kv_elems, s))
+                if has_idx {
+                    idx_kc.push(engine.hip.DevBuf.zeroed<u16>(n_slots * max_groups * idx_dim, s))
+                    idx_sel.push(engine.hip.DevBuf.new<i32>(MAX_BATCH * engine.qwen.geom.IDX_SEL_STRIDE))
+                    idx_sel_n.push(engine.hip.DevBuf.new<i32>(MAX_BATCH))
+                }
+            }
+            l += 1
+        }
+        assert qsa_kc.len() == layers.full
+        assert idx_kc.len() == layers.idx
+        let n_gdn_layers = layers.gdn
+        let n_qsa_layers = layers.idx
+        let n_full_layers = layers.full
+        let gdn_conv_dim = engine.qwen.geom.ShardPlan.gdn_conv_dim(plans[rank], geom)
+        let gdn_state_elems = plans[rank].gdn_hv_local * geom.gdn_d * geom.gdn_d
+        let idx_tail_elems = if has_idx { idx_group * idx_dim } else { 0 }
+        let gdn_conv_states = engine.hip.DevBuf.zeroed<f32>(
+            n_gdn_layers * n_slots * (geom.gdn_conv_k - 1) * gdn_conv_dim,
+            s,
+        )
+        let gdn_states =
+            engine.hip.DevBuf.zeroed<u16>(n_gdn_layers * n_slots * gdn_state_elems, s)
+        let verify_gdn_conv_in =
+            engine.hip.DevBuf.new<f32>(n_gdn_layers * MAX_VERIFY_ROWS * gdn_conv_dim)
+        let verify_gdn_k = engine.hip.DevBuf.new<f32>(
+            n_gdn_layers * MAX_VERIFY_ROWS * plans[rank].gdn_hk_local * geom.gdn_d,
+        )
+        let verify_gdn_v = engine.hip.DevBuf.new<f32>(
+            n_gdn_layers * MAX_VERIFY_ROWS * plans[rank].gdn_hv_local * geom.gdn_d,
+        )
+        let verify_gdn_db = engine.hip.DevBuf.new<f32>(
+            n_gdn_layers * MAX_VERIFY_ROWS * 2 * plans[rank].gdn_hv_local,
+        )
+        let idx_k_tail = engine.hip.DevBuf.zeroed<f32>(n_qsa_layers * n_slots * idx_tail_elems, s)
+        let verify_idx_tail_steps =
+            engine.hip.DevBuf.new<f32>(n_qsa_layers * MAX_VERIFY_ROWS * idx_tail_elems)
+        // Snapshot regions sized for one slot's worst case at `max_ctx`.
+        let kv_tail_plan = KvTailPlan.for_rank(geom, plans[rank].hkv_local)
+        if n_snapshots > 0 {
+            snap_ranks.push(SnapRank {
+                conv: engine.hip.DevBuf.zeroed<f32>(
+                    n_snapshots * n_gdn_layers * (geom.gdn_conv_k - 1) * gdn_conv_dim,
+                    s
+                )
+                gdn: engine.hip.DevBuf.zeroed<u16>(
+                    n_snapshots * n_gdn_layers * gdn_state_elems,
+                    s
+                )
+                idx_tail: engine.hip.DevBuf.zeroed<f32>(
+                    n_snapshots * n_qsa_layers * idx_tail_elems,
+                    s
+                )
+                idx_kc: engine.hip.DevBuf.zeroed<u16>(
+                    n_snapshots * n_qsa_layers * max_groups * idx_dim,
+                    s
+                )
+                ple_conv: engine.hip.DevBuf.zeroed<f32>(
+                    n_snapshots * (if has_ple { 9 * hc_dim } else { 0 }),
+                    s
+                )
+                drafter: engine.hip.DevBuf.zeroed<u16>(snap_drafter_elems, s)
+                kv_tail: engine.hip.DevBuf.zeroed<u16>(kv_tail_plan.pool_elems(n_snapshots), s)
+            })
+        }
+        let moe_inter_local: u64 = if n_experts == 0 {
+            0
+        } else if plans[rank].moe_mode == engine.qwen.geom.MoeShardMode.OwnedExperts {
+            moe_inter
+        } else {
+            moe_inter / tp
+        }
+        let dense_inter_local = engine.qwen.geom.ShardPlan.dense_inter_len(plans[rank])
+        let max_k = std.num.max(
+            std.num.max(
+                std.num.max(hc_dim, hidden),
+                std.num.max(
+                    plans[rank].gdn_hv_local * geom.gdn_d,
+                    plans[rank].hq_local * geom.head_dim
+                )
+            ),
+            std.num.max(moe_inter_local, dense_inter_local)
+        )
+        let max_k_blks = div_ceil_u64(max_k, 32)
+        let vocab_n = w.vocab_n
+        let gdn_qkvz_dim = engine.qwen.geom.ShardPlan.gdn_qkvz_dim(plans[rank], geom)
+        let hq_dim = plans[rank].hq_local * geom.head_dim
+        let gdn_hv_dim = plans[rank].gdn_hv_local * geom.gdn_d
+        let kv_heads_dim = plans[rank].hkv_local * geom.head_dim
+        let ple_conv_state = engine.hip.DevBuf.zeroed<f32>(
+            if has_ple { n_slots * 9 * hc_dim } else { 0 },
+            s,
+        )
+        let host_commit_meta: Vec<i32> = Vec.filled(4 * MAX_SLOTS, 0)
+        let pair_iota_src: [i32] = if n_experts > 0 {
+            pair_iota.view_of()
+        } else {
+            pair_iota.view_of()[0..0]
+        }
+        let rs = RankState {
+            dev
+            s
+            w
+            xs: xs.to_i32()
+            n_gdn_layers
+            n_qsa_layers
+            n_full_layers
+            hkv_local: plans[rank].hkv_local
+            gdn_hk_local: plans[rank].gdn_hk_local
+            gdn_hv_local: plans[rank].gdn_hv_local
+            gdn_conv_dim
+            gdn_state_elems
+            idx_tail_elems
+            ple_conv_state
+            gdn_conv_states
+            gdn_states
+            qsa_kc
+            qsa_vc
+            idx_kc
+            idx_k_tail
+            verify_idx_tail_steps
+            tok_buf: engine.hip.DevBuf.new(MAX_BATCH)
+            pos_buf: engine.hip.DevBuf.new(MAX_BATCH)
+            slot_buf: engine.hip.DevBuf.new(MAX_BATCH)
+            kv_page_table: engine.hip.DevBuf.new(n_slots * kv.pages_per_slot)
+            commit_meta_buf: engine.hip.DevBuf.new(4 * n_slots)
+            host_commit_meta
+            ple_row_ids: engine.hip.DevBuf.new(MAX_BATCH * ple_heads)
+            h4: engine.hip.DevBuf.new(MAX_BATCH * hc_dim)
+            hc_normed: engine.hip.DevBuf.new(if has_hc { MAX_BATCH * hc_dim } else { 0 })
+            hc_scaled: engine.hip.DevBuf.new(if has_hc { MAX_BATCH * hc_dim } else { 0 })
+            hc_lora: engine.hip.DevBuf.new(MAX_BATCH * hc_rank)
+            hc_mix_w: engine.hip.DevBuf.new(if has_hc { MAX_BATCH * hc_dim } else { 0 })
+            hc_inj: engine.hip.DevBuf.new(if has_hc { MAX_BATCH * 4 } else { 0 })
+            hc_down_ready: engine.hip.DevBuf.zeroed(
+                if has_hc && tp > 1 { MAX_BATCH } else { 0 },
+                s
+            )
+            hc_down_produced: engine.hip.DevBuf.zeroed(
+                if has_hc && tp > 1 { MAX_BATCH } else { 0 },
+                s
+            )
+            hc_down_consumed: engine.hip.DevBuf.zeroed(
+                if has_hc && tp > 1 { MAX_BATCH * HC_DOWN_MAX_TILES } else { 0 },
+                s
+            )
+            hc_lora_done: engine.hip.DevBuf.zeroed(
+                if has_hc && tp > 1 { MAX_BATCH } else { 0 },
+                s
+            )
+            hc_lora_ack: engine.hip.DevBuf.zeroed(
+                if has_hc && tp > 1 { MAX_BATCH } else { 0 },
+                s
+            )
+            quant_done: engine.hip.DevBuf.zeroed(
+                if has_hc { VERIFY_MAX_BATCH * 32 } else { 0 },
+                s
+            )
+            mixed: engine.hip.DevBuf.new(MAX_BATCH * hidden)
+            ple_emb: engine.hip.DevBuf.new(MAX_BATCH * ple_embed)
+            ple_key: engine.hip.DevBuf.new(if has_ple { MAX_BATCH * hc_dim } else { 0 })
+            ple_val: engine.hip.DevBuf.new(if has_ple { MAX_BATCH * hidden } else { 0 })
+            ple_gv: engine.hip.DevBuf.new(if has_ple { MAX_BATCH * hc_dim } else { 0 })
+            ple_gvn: engine.hip.DevBuf.new(if has_ple { MAX_BATCH * hc_dim } else { 0 })
+            qkv_in: engine.hip.DevBuf.new(
+                MAX_BATCH * std.num.max(gdn_qkvz_dim, hq_dim * 2)
+            )
+            qkv_out: engine.hip.DevBuf.new(MAX_BATCH * gdn_conv_dim)
+            q_rot: engine.hip.DevBuf.new(MAX_BATCH * hq_dim)
+            ab_buf: engine.hip.DevBuf.new(MAX_BATCH * 2 * plans[rank].gdn_hv_local)
+            kv_buf: engine.hip.DevBuf.new(MAX_BATCH * 2 * kv_heads_dim)
+            idx_qk: engine.hip.DevBuf.new(if has_idx { MAX_BATCH * idx_qk_out } else { 0 })
+            idx_q: engine.hip.DevBuf.new(if has_idx { MAX_BATCH * idx_hq * idx_dim } else { 0 })
+            idx_k_raw: engine.hip.DevBuf.new(if has_idx { MAX_BATCH * idx_dim } else { 0 })
+            idx_scores: engine.hip.DevBuf.new(MAX_BATCH * max_groups)
+            idx_sel
+            idx_sel_n
+            idx_pm: engine.hip.DevBuf.new(if has_idx { MAX_BATCH * plans[rank].hq_local * 8 } else { 0 })
+            idx_pl: engine.hip.DevBuf.new(if has_idx { MAX_BATCH * plans[rank].hq_local * 8 } else { 0 })
+            idx_pacc: engine.hip.DevBuf.new(
+                if has_idx { MAX_BATCH * plans[rank].hq_local * 8 * geom.head_dim } else { 0 }
+            )
+            idx_score_stride: max_groups
+            idx_groups: max_groups
+            attn_core: engine.hip.DevBuf.new(MAX_BATCH * std.num.max(hq_dim, gdn_hv_dim))
+            own_out: engine.hip.DevBuf.new(MAX_BATCH * hidden)
+            p2p: P2pRank {
+                scratch: engine.hip.FinegrainedBuf.zeroed(engine.hip.p2p_scratch_len(tp), s)
+                flags: engine.hip.FinegrainedBuf.zeroed(engine.hip.p2p_flags_len(tp), s)
+                seq_ctrs: engine.hip.DevBuf.zeroed(engine.hip.P2P_MAX_BLOCKS, s)
+                peer_scratch: [.None, .None]
+                peer_flags: [.None, .None]
+                bf16_scratch: engine.hip.FinegrainedBuf.zeroed(
+                    if tp > 1 { 2 * tp * MAX_VERIFY_ROWS * (hidden / 4) } else { 0 },
+                    s
+                )
+                bf16_flags: engine.hip.FinegrainedBuf.zeroed(
+                    if tp > 1 { 2 * tp * MAX_VERIFY_ROWS } else { 0 },
+                    s
+                )
+                bf16_push_seq: engine.hip.DevBuf.zeroed(if tp > 1 { 1 } else { 0 }, s)
+                bf16_recv_seq: engine.hip.DevBuf.zeroed(
+                    if tp > 1 { MAX_VERIFY_ROWS } else { 0 },
+                    s
+                )
+                bf16_arrival: engine.hip.DevBuf.zeroed(if tp > 1 { 1 } else { 0 }, s)
+                bf16_row_hash: engine.hip.DevBuf.zeroed(
+                    if tp > 1 { 2 * MAX_VERIFY_ROWS } else { 0 },
+                    s
+                )
+                peer_bf16_scratch: [.None, .None]
+                peer_bf16_flags: [.None, .None]
+            }
+            xq: engine.hip.DevBuf.new(max_k_blks * xs * 32)
+            xd: engine.hip.DevBuf.new(max_k_blks * xs)
+            xtot: engine.hip.DevBuf.new(xs)
+            router_logits: engine.hip.DevBuf.new(MAX_BATCH * n_experts)
+            moe_tok_idx: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_pair_idx: engine.hip.DevBuf.from_slice(pair_iota_src, s)
+            moe_exp_ids: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_weights: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_n_groups: engine.hip.DevBuf.new(if n_experts > 0 { 1 } else { 0 })
+            moe_grp_exp: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_grp_cnt: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_grp_pairs: engine.hip.DevBuf.new(if n_experts > 0 { xs * 16 } else { 0 })
+            moe_grp_toks: engine.hip.DevBuf.new(if n_experts > 0 { xs * 16 } else { 0 })
+            moe_pair_grp: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_pair_gu_done: engine.hip.DevBuf.zeroed(
+                if n_experts > 0 { fuse_pairs * 32 } else { 0 },
+                s
+            )
+            moe_grp_sw_done: engine.hip.DevBuf.zeroed(
+                if n_experts > 0 { fuse_pairs * 32 } else { 0 },
+                s
+            )
+            moe_grp_sw_ack: engine.hip.DevBuf.zeroed(
+                if n_experts > 0 { fuse_pairs * 32 } else { 0 },
+                s
+            )
+            moe_pair_dn_done: engine.hip.DevBuf.zeroed(
+                if n_experts > 0 { fuse_pairs * 32 } else { 0 },
+                s
+            )
+            moe_tok_dn_ack: engine.hip.DevBuf.zeroed(
+                if n_experts > 0 { MOE_FUSE_MAX_BATCH * 32 } else { 0 },
+                s
+            )
+            moe_sw_xq: engine.hip.DevBuf.new(
+                if n_experts > 0 { div_ceil_u64(moe_inter_local, 32) * xs * 32 } else { 0 }
+            )
+            moe_sw_xd: engine.hip.DevBuf.new(
+                if n_experts > 0 { div_ceil_u64(moe_inter_local, 32) * xs } else { 0 }
+            )
+            moe_sw_xtot: engine.hip.DevBuf.new(if n_experts > 0 { xs } else { 0 })
+            moe_gu_y: engine.hip.DevBuf.new(xs * 2 * moe_inter_local)
+            moe_dn_y: engine.hip.DevBuf.new(if n_experts > 0 { xs * hidden } else { 0 })
+            sh_act: engine.hip.DevBuf.new(MAX_BATCH * shared_inter)
+            sh_gsc: engine.hip.DevBuf.new(if shared_inter > 0 { MAX_BATCH } else { 0 })
+            dense_gu: engine.hip.DevBuf.new(MAX_BATCH * 2 * dense_inter_local)
+            dense_act: engine.hip.DevBuf.new(MAX_BATCH * dense_inter_local)
+            logits: engine.hip.DevBuf.new(MAX_BATCH * vocab_n)
+            best: engine.hip.DevBuf.new(MAX_BATCH * 2)
+            err: engine.hip.DevBuf.zeroed(1, s)
+            verify_ple_gvn: engine.hip.DevBuf.new(if has_ple { MAX_VERIFY_ROWS * hc_dim } else { 0 })
+            verify_gdn_conv_in
+            verify_gdn_k
+            verify_gdn_v
+            verify_gdn_db
+            tap_buf: engine.hip.DevBuf.new(5 * MAX_BATCH * hidden)
+            top16_part_i: engine.hip.DevBuf.new(MAX_VERIFY_ROWS * 256)
+            top16_part_v: engine.hip.DevBuf.new(MAX_VERIFY_ROWS * 256)
+            top16_cand: engine.hip.DevBuf.new(MAX_VERIFY_ROWS * 16)
+            top16_unary: engine.hip.DevBuf.new(MAX_VERIFY_ROWS * 16)
+            sample_part_i: engine.hip.DevBuf.new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * SAMPLE_K_MAX)
+            sample_part_v: engine.hip.DevBuf.new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * SAMPLE_K_MAX)
+            sample_part_stats: engine.hip.DevBuf.new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * 2)
+            sample_out_i: engine.hip.DevBuf.new(SAMPLE_ROWS_MAX * SAMPLE_K_MAX)
+            sample_out_v: engine.hip.DevBuf.new(SAMPLE_ROWS_MAX * SAMPLE_K_MAX)
+            sample_out_stats: engine.hip.DevBuf.new(SAMPLE_ROWS_MAX * 2)
+            sdma_send_f16: engine.hip.DevBuf.new(if tp > 1 { MAX_BATCH * hidden } else { 0 })
+            sdma_recv_f16: sdma_recv_f16_vec(tp, hidden, s)
+            sdma_own_ready: engine.hip.event_create_notiming()
+            sdma_recv_done: engine.hip.event_create_notiming()
+            gdn_wy_w: engine.hip.DevBuf.new(
+                if plans[rank].gdn_hv_local > 0 {
+                    div_ceil_u64(MAX_BATCH, 64) * 64 * plans[rank].gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }
+            )
+            gdn_wy_u: engine.hip.DevBuf.new(
+                if plans[rank].gdn_hv_local > 0 {
+                    div_ceil_u64(MAX_BATCH, 64) * 64 * plans[rank].gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }
+            )
+            gdn_wy_q: engine.hip.DevBuf.new(
+                if plans[rank].gdn_hv_local > 0 {
+                    div_ceil_u64(MAX_BATCH, 64) * 64 * plans[rank].gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }
+            )
+            gdn_wy_k: engine.hip.DevBuf.new(
+                if plans[rank].gdn_hv_local > 0 {
+                    div_ceil_u64(MAX_BATCH, 64) * 64 * plans[rank].gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }
+            )
+            gdn_wy_qk: engine.hip.DevBuf.new(
+                if plans[rank].gdn_hv_local > 0 {
+                    div_ceil_u64(MAX_BATCH, 64) * plans[rank].gdn_hv_local * 64 * 64
+                } else {
+                    0
+                }
+            )
+            gdn_wy_g_end: engine.hip.DevBuf.new(
+                if plans[rank].gdn_hv_local > 0 {
+                    div_ceil_u64(MAX_BATCH, 64) * plans[rank].gdn_hv_local
+                } else {
+                    0
+                }
+            )
+        }
+        engine.hip.sync(s)
+        ranks.push(rs)
+        rank += 1
+    }
+
+    let i: u64 = 0
+    while i < ranks.len() {
+        let slot_k: u64 = 0
+        let peer: u64 = 0
+        while peer < tp {
+            if peer != i {
+                ranks[i].p2p.peer_scratch[slot_k] =
+                    Option.Some(engine.hip.FinegrainedBuf.ptr(ranks[peer].p2p.scratch))
+                ranks[i].p2p.peer_flags[slot_k] =
+                    Option.Some(engine.hip.FinegrainedBuf.ptr(ranks[peer].p2p.flags))
+                ranks[i].p2p.peer_bf16_scratch[slot_k] =
+                    Option.Some(engine.hip.FinegrainedBuf.ptr(ranks[peer].p2p.bf16_scratch))
+                ranks[i].p2p.peer_bf16_flags[slot_k] =
+                    Option.Some(engine.hip.FinegrainedBuf.ptr(ranks[peer].p2p.bf16_flags))
+                slot_k += 1
+            }
+            peer += 1
+        }
+        i += 1
+    }
+
+    engine.hip.set_device(0)
+    let gpu0 = engine.hip.mem_info()
+    let g0_free = gpu0.0.to_f64() / (1u64 << 30).to_f64()
+    let g0_tot = gpu0.1.to_f64() / (1u64 << 30).to_f64()
+    let elapsed = (std.sys.Clock.now() - t0).to_f64() / 1_000_000_000.0
+    let mem_msg = "qwen (${geom.model_type}, TP=$tp, moe=${moe_mode_name(moe_mode)}): loaded in ${std.text.fmt_f64_fixed_ties_even(elapsed, 2)}s (GPU0 ${std.text.fmt_f64_fixed_ties_even(g0_free, 2)}/${std.text.fmt_f64_fixed_ties_even(g0_tot, 2)} GiB free"
+    let dev = 1u64
+    while dev < tp {
+        engine.hip.set_device(dev)
+        let info = engine.hip.mem_info()
+        let f = info.0.to_f64() / (1u64 << 30).to_f64()
+        let t = info.1.to_f64() / (1u64 << 30).to_f64()
+        mem_msg.push(", GPU$dev ${std.text.fmt_f64_fixed_ties_even(f, 2)}/${std.text.fmt_f64_fixed_ties_even(t, 2)} GiB free")
+        dev += 1
+    }
+    mem_msg.push(")")
+    std.sys.Stdio.eprintln(mem_msg)
+    let snap = SnapshotPool.new(move snap_ranks, n_snapshots)
+    if snap.budget_bytes > 0 {
+        let per = snap.bytes_per_snapshot.to_f64() / (1u64 << 20).to_f64()
+        let tot = snap.budget_bytes.to_f64() / (1u64 << 20).to_f64()
+        std.sys.Stdio.eprintln(
+            "snapshots: $n_snapshots x ${std.text.fmt_f64_fixed_ties_even(per, 1)} MiB = ${std.text.fmt_f64_fixed_ties_even(tot, 1)} MiB of device state across $tp ranks (KV pages pinned by reference, not copied)"
+        )
+    }
+
+    let slot_pos: Vec<u64> = Vec.filled(n_slots, 0)
+    QwenEngine {
+        graphs: Vec.new()
+        commit_graphs: Vec.new()
+        draft_graphs: Vec.new()
+        ranks
+        geom
+        ple_hasher
+        drafter: .None
+        last_verify: Vec.new()
+        last_scored_rows: 0
+        n_slots
+        slot_pos
+        kv
+        snap
+        max_ctx
+        prompt_len: .None
+        pending_taps: .None
+        sample_cache: Vec.new()
+    }
+}
+
+priv fn sdma_recv_f16_vec(
+    tp: u64,
+    hidden: u64,
+    s: engine.hip.Stream,
+) -> Vec<engine.hip.DevBuf<u16>> needs { engine.hip.HipRt } {
+    let out: Vec<engine.hip.DevBuf<u16>> = Vec.with_capacity(2)
+    out.push(engine.hip.DevBuf.new(if tp > 1 { MAX_BATCH * hidden } else { 0 }))
+    out.push(engine.hip.DevBuf.new(if tp > 2 { MAX_BATCH * hidden } else { 0 }))
+    let _ = s
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Accessors and drafter attach.
+// ---------------------------------------------------------------------------
+
+pub fn QwenEngine.geom(e: QwenEngine) -> engine.qwen.geom.QwenGeom {
+    e.geom.clone()
+}
+
+pub fn QwenEngine.tp(e: QwenEngine) -> u64 {
+    e.ranks.len()
+}
+
+pub fn QwenEngine.load_drafter(
+    mut e: QwenEngine,
+    drafter_path: str,
+) -> ()
+    needs { std.sys.Fs, std.sys.Random, engine.hip.HipRt, std.Unsafe, std.sys.Clock, std.sys.Stdio }
+    fails { EngineError }
+{
+    while e.draft_graphs.try_pop() is .Some(g) {
+        engine.hip.CapturedGraph.close(move g)
+    }
+    let devs_and_streams: Vec<(u64, engine.hip.Stream)> = Vec.with_capacity(e.ranks.len())
+    let i: u64 = 0
+    while i < e.ranks.len() {
+        devs_and_streams.push((e.ranks[i].dev, e.ranks[i].s))
+        i += 1
+    }
+    let dr = engine.qwen.dflash.DFlash2Drafter.load(
+        drafter_path,
+        devs_and_streams.view_of(),
+        e.geom,
+        e.n_slots,
+    ) catch {
+        eerr => fail EngineError.Dflash { error: eerr }
+    }
+    let old = std.mem.take(mut e.drafter)
+    match old {
+        .Some(d) => engine.qwen.dflash.DFlash2Drafter.close(move d)
+        .None => {}
+    }
+    e.drafter = .Some(dr)
+}
+
+pub fn QwenEngine.has_drafter(e: QwenEngine) -> bool {
+    e.drafter.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Teardown (Rust's `Drop for QwenEngine`).
+// ---------------------------------------------------------------------------
+
+priv fn close_snap_rank(move r: SnapRank) needs { engine.hip.HipRt } {
+    let SnapRank { conv, gdn, idx_tail, idx_kc, ple_conv, drafter, kv_tail } = r
+    engine.hip.DevBuf.close(move conv)
+    engine.hip.DevBuf.close(move gdn)
+    engine.hip.DevBuf.close(move idx_tail)
+    engine.hip.DevBuf.close(move idx_kc)
+    engine.hip.DevBuf.close(move ple_conv)
+    engine.hip.DevBuf.close(move drafter)
+    engine.hip.DevBuf.close(move kv_tail)
+}
+
+priv fn close_db_vec<T: engine.hip.DeviceScalar>(
+    mut v: Vec<engine.hip.DevBuf<T>>,
+) needs { engine.hip.HipRt } {
+    loop {
+        match v.try_pop() {
+            .Some(b) => engine.hip.DevBuf.close(move b)
+            .None => break
+        }
+    }
+}
+
+priv fn close_p2p_rank(move p: P2pRank) needs { engine.hip.HipRt } {
+    let P2pRank {
+        scratch,
+        flags,
+        seq_ctrs,
+        peer_scratch,
+        peer_flags,
+        bf16_scratch,
+        bf16_flags,
+        bf16_push_seq,
+        bf16_recv_seq,
+        bf16_arrival,
+        bf16_row_hash,
+        peer_bf16_scratch,
+        peer_bf16_flags
+    } = p
+    let _ = peer_scratch
+    let _ = peer_flags
+    let _ = peer_bf16_scratch
+    let _ = peer_bf16_flags
+    engine.hip.FinegrainedBuf.close(move scratch)
+    engine.hip.FinegrainedBuf.close(move flags)
+    engine.hip.DevBuf.close(move seq_ctrs)
+    engine.hip.FinegrainedBuf.close(move bf16_scratch)
+    engine.hip.FinegrainedBuf.close(move bf16_flags)
+    engine.hip.DevBuf.close(move bf16_push_seq)
+    engine.hip.DevBuf.close(move bf16_recv_seq)
+    engine.hip.DevBuf.close(move bf16_arrival)
+    engine.hip.DevBuf.close(move bf16_row_hash)
+}
+
+priv fn close_rank_state(
+    move r: RankState,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    engine.hip.set_device(r.dev)
+    let RankState {
+        dev,
+        s,
+        w,
+        xs,
+        n_gdn_layers,
+        n_qsa_layers,
+        n_full_layers,
+        hkv_local,
+        gdn_hk_local,
+        gdn_hv_local,
+        gdn_conv_dim,
+        gdn_state_elems,
+        idx_tail_elems,
+        ple_conv_state,
+        gdn_conv_states,
+        gdn_states,
+        qsa_kc,
+        qsa_vc,
+        idx_kc,
+        idx_k_tail,
+        verify_idx_tail_steps,
+        tok_buf,
+        pos_buf,
+        slot_buf,
+        kv_page_table,
+        commit_meta_buf,
+        host_commit_meta,
+        ple_row_ids,
+        h4,
+        hc_normed,
+        hc_scaled,
+        hc_lora,
+        hc_mix_w,
+        hc_inj,
+        hc_down_ready,
+        hc_down_produced,
+        hc_down_consumed,
+        hc_lora_done,
+        hc_lora_ack,
+        quant_done,
+        mixed,
+        ple_emb,
+        ple_key,
+        ple_val,
+        ple_gv,
+        ple_gvn,
+        qkv_in,
+        qkv_out,
+        q_rot,
+        ab_buf,
+        kv_buf,
+        idx_qk,
+        idx_q,
+        idx_k_raw,
+        idx_scores,
+        idx_sel,
+        idx_sel_n,
+        idx_pm,
+        idx_pl,
+        idx_pacc,
+        idx_score_stride,
+        idx_groups,
+        attn_core,
+        own_out,
+        p2p,
+        xq,
+        xd,
+        xtot,
+        router_logits,
+        moe_tok_idx,
+        moe_pair_idx,
+        moe_exp_ids,
+        moe_weights,
+        moe_n_groups,
+        moe_grp_exp,
+        moe_grp_cnt,
+        moe_grp_pairs,
+        moe_grp_toks,
+        moe_pair_grp,
+        moe_pair_gu_done,
+        moe_grp_sw_done,
+        moe_grp_sw_ack,
+        moe_pair_dn_done,
+        moe_tok_dn_ack,
+        moe_sw_xq,
+        moe_sw_xd,
+        moe_sw_xtot,
+        moe_gu_y,
+        moe_dn_y,
+        sh_act,
+        sh_gsc,
+        dense_gu,
+        dense_act,
+        logits,
+        best,
+        err,
+        verify_ple_gvn,
+        verify_gdn_conv_in,
+        verify_gdn_k,
+        verify_gdn_v,
+        verify_gdn_db,
+        tap_buf,
+        top16_part_i,
+        top16_part_v,
+        top16_cand,
+        top16_unary,
+        sample_part_i,
+        sample_part_v,
+        sample_part_stats,
+        sample_out_i,
+        sample_out_v,
+        sample_out_stats,
+        sdma_send_f16,
+        sdma_recv_f16,
+        sdma_own_ready,
+        sdma_recv_done,
+        gdn_wy_w,
+        gdn_wy_u,
+        gdn_wy_q,
+        gdn_wy_k,
+        gdn_wy_qk,
+        gdn_wy_g_end
+    } = r
+    let _ = dev
+    let _ = xs
+    let _ = n_gdn_layers
+    let _ = n_qsa_layers
+    let _ = n_full_layers
+    let _ = hkv_local
+    let _ = gdn_hk_local
+    let _ = gdn_hv_local
+    let _ = gdn_conv_dim
+    let _ = gdn_state_elems
+    let _ = idx_tail_elems
+    let _ = host_commit_meta
+    let _ = idx_score_stride
+    let _ = idx_groups
+    engine.hip.DevBuf.close(move ple_conv_state)
+    engine.hip.DevBuf.close(move gdn_conv_states)
+    engine.hip.DevBuf.close(move gdn_states)
+    close_db_vec(mut qsa_kc)
+    close_db_vec(mut qsa_vc)
+    close_db_vec(mut idx_kc)
+    engine.hip.DevBuf.close(move idx_k_tail)
+    engine.hip.DevBuf.close(move verify_idx_tail_steps)
+    engine.hip.DevBuf.close(move tok_buf)
+    engine.hip.DevBuf.close(move pos_buf)
+    engine.hip.DevBuf.close(move slot_buf)
+    engine.hip.DevBuf.close(move kv_page_table)
+    engine.hip.DevBuf.close(move commit_meta_buf)
+    engine.hip.DevBuf.close(move ple_row_ids)
+    engine.hip.DevBuf.close(move h4)
+    engine.hip.DevBuf.close(move hc_normed)
+    engine.hip.DevBuf.close(move hc_scaled)
+    engine.hip.DevBuf.close(move hc_lora)
+    engine.hip.DevBuf.close(move hc_mix_w)
+    engine.hip.DevBuf.close(move hc_inj)
+    engine.hip.DevBuf.close(move hc_down_ready)
+    engine.hip.DevBuf.close(move hc_down_produced)
+    engine.hip.DevBuf.close(move hc_down_consumed)
+    engine.hip.DevBuf.close(move hc_lora_done)
+    engine.hip.DevBuf.close(move hc_lora_ack)
+    engine.hip.DevBuf.close(move quant_done)
+    engine.hip.DevBuf.close(move mixed)
+    engine.hip.DevBuf.close(move ple_emb)
+    engine.hip.DevBuf.close(move ple_key)
+    engine.hip.DevBuf.close(move ple_val)
+    engine.hip.DevBuf.close(move ple_gv)
+    engine.hip.DevBuf.close(move ple_gvn)
+    engine.hip.DevBuf.close(move qkv_in)
+    engine.hip.DevBuf.close(move qkv_out)
+    engine.hip.DevBuf.close(move q_rot)
+    engine.hip.DevBuf.close(move ab_buf)
+    engine.hip.DevBuf.close(move kv_buf)
+    engine.hip.DevBuf.close(move idx_qk)
+    engine.hip.DevBuf.close(move idx_q)
+    engine.hip.DevBuf.close(move idx_k_raw)
+    engine.hip.DevBuf.close(move idx_scores)
+    close_db_vec(mut idx_sel)
+    close_db_vec(mut idx_sel_n)
+    engine.hip.DevBuf.close(move idx_pm)
+    engine.hip.DevBuf.close(move idx_pl)
+    engine.hip.DevBuf.close(move idx_pacc)
+    engine.hip.DevBuf.close(move attn_core)
+    engine.hip.DevBuf.close(move own_out)
+    close_p2p_rank(move p2p)
+    engine.hip.DevBuf.close(move xq)
+    engine.hip.DevBuf.close(move xd)
+    engine.hip.DevBuf.close(move xtot)
+    engine.hip.DevBuf.close(move router_logits)
+    engine.hip.DevBuf.close(move moe_tok_idx)
+    engine.hip.DevBuf.close(move moe_pair_idx)
+    engine.hip.DevBuf.close(move moe_exp_ids)
+    engine.hip.DevBuf.close(move moe_weights)
+    engine.hip.DevBuf.close(move moe_n_groups)
+    engine.hip.DevBuf.close(move moe_grp_exp)
+    engine.hip.DevBuf.close(move moe_grp_cnt)
+    engine.hip.DevBuf.close(move moe_grp_pairs)
+    engine.hip.DevBuf.close(move moe_grp_toks)
+    engine.hip.DevBuf.close(move moe_pair_grp)
+    engine.hip.DevBuf.close(move moe_pair_gu_done)
+    engine.hip.DevBuf.close(move moe_grp_sw_done)
+    engine.hip.DevBuf.close(move moe_grp_sw_ack)
+    engine.hip.DevBuf.close(move moe_pair_dn_done)
+    engine.hip.DevBuf.close(move moe_tok_dn_ack)
+    engine.hip.DevBuf.close(move moe_sw_xq)
+    engine.hip.DevBuf.close(move moe_sw_xd)
+    engine.hip.DevBuf.close(move moe_sw_xtot)
+    engine.hip.DevBuf.close(move moe_gu_y)
+    engine.hip.DevBuf.close(move moe_dn_y)
+    engine.hip.DevBuf.close(move sh_act)
+    engine.hip.DevBuf.close(move sh_gsc)
+    engine.hip.DevBuf.close(move dense_gu)
+    engine.hip.DevBuf.close(move dense_act)
+    engine.hip.DevBuf.close(move logits)
+    engine.hip.DevBuf.close(move best)
+    engine.hip.DevBuf.close(move err)
+    engine.hip.DevBuf.close(move verify_ple_gvn)
+    engine.hip.DevBuf.close(move verify_gdn_conv_in)
+    engine.hip.DevBuf.close(move verify_gdn_k)
+    engine.hip.DevBuf.close(move verify_gdn_v)
+    engine.hip.DevBuf.close(move verify_gdn_db)
+    engine.hip.DevBuf.close(move tap_buf)
+    engine.hip.DevBuf.close(move top16_part_i)
+    engine.hip.DevBuf.close(move top16_part_v)
+    engine.hip.DevBuf.close(move top16_cand)
+    engine.hip.DevBuf.close(move top16_unary)
+    engine.hip.DevBuf.close(move sample_part_i)
+    engine.hip.DevBuf.close(move sample_part_v)
+    engine.hip.DevBuf.close(move sample_part_stats)
+    engine.hip.DevBuf.close(move sample_out_i)
+    engine.hip.DevBuf.close(move sample_out_v)
+    engine.hip.DevBuf.close(move sample_out_stats)
+    engine.hip.DevBuf.close(move sdma_send_f16)
+    close_db_vec(mut sdma_recv_f16)
+    engine.hip.DevBuf.close(move gdn_wy_w)
+    engine.hip.DevBuf.close(move gdn_wy_u)
+    engine.hip.DevBuf.close(move gdn_wy_q)
+    engine.hip.DevBuf.close(move gdn_wy_k)
+    engine.hip.DevBuf.close(move gdn_wy_qk)
+    engine.hip.DevBuf.close(move gdn_wy_g_end)
+    engine.qwen.weights.QwenRankWeights.close(move w)
+    engine.hip.event_destroy(sdma_own_ready)
+    engine.hip.event_destroy(sdma_recv_done)
+    engine.hip.stream_destroy(s)
+}
+
+/// Release every device buffer, stream, event, graph, weight and the drafter (Rust's `Drop for
+/// QwenEngine`). Call exactly once; callers `defer` it right after `load`.
+pub fn QwenEngine.close(move e: QwenEngine) needs { engine.hip.HipRt, std.Unsafe } {
+    let QwenEngine {
+        graphs,
+        commit_graphs,
+        draft_graphs,
+        ranks,
+        geom,
+        ple_hasher,
+        drafter,
+        last_verify,
+        last_scored_rows,
+        n_slots,
+        slot_pos,
+        kv,
+        snap,
+        max_ctx,
+        prompt_len,
+        pending_taps,
+        sample_cache
+    } = e
+    let _ = geom
+    let _ = ple_hasher
+    let _ = last_verify
+    let _ = last_scored_rows
+    let _ = n_slots
+    let _ = slot_pos
+    let _ = kv
+    let _ = max_ctx
+    let _ = prompt_len
+    let _ = pending_taps
+    let _ = sample_cache
+    let i: u64 = 0
+    while i < ranks.len() {
+        engine.hip.set_device(ranks[i].dev)
+        engine.hip.sync(ranks[i].s)
+        i += 1
+    }
+    for entry in move graphs {
+        let (_key, per_rank) = entry
+        for g in move per_rank {
+            engine.hip.CapturedGraph.close(move g)
+        }
+    }
+    for per_rank in move commit_graphs {
+        for g in move per_rank {
+            engine.hip.CapturedGraph.close(move g)
+        }
+    }
+    for g in move draft_graphs {
+        engine.hip.CapturedGraph.close(move g)
+    }
+    match move drafter {
+        .Some(d) => engine.qwen.dflash.DFlash2Drafter.close(move d)
+        .None => {}
+    }
+    let SnapshotPool { bytes_per_snapshot, budget_bytes, entries, ranks: snap_ranks } = snap
+    let _ = bytes_per_snapshot
+    let _ = budget_bytes
+    let _ = entries
+    let si: u64 = 0
+    for sr in move snap_ranks {
+        if si < ranks.len() {
+            engine.hip.set_device(ranks[si].dev)
+        }
+        close_snap_rank(move sr)
+        si += 1
+    }
+    for r in move ranks {
+        close_rank_state(move r)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration predicates and residual exchange helpers.
+// ---------------------------------------------------------------------------
+
+pub fn sync_all(e: view QwenEngine) needs { engine.hip.HipRt } {
+    let i: u64 = 0
+    while i < e.ranks.len() {
+        engine.hip.set_device(e.ranks[i].dev)
+        engine.hip.sync(e.ranks[i].s)
+        i += 1
+    }
+}
+
+/// Zero every P2P counter and the error flag; used when a BAR1 exchange times out.
+pub fn reset_p2p_state(e: view QwenEngine) needs { engine.hip.HipRt } {
+    sync_all(e)
+    let i: u64 = 0
+    while i < e.ranks.len() {
+        let r: view RankState = e.ranks[i]
+        engine.hip.set_device(r.dev)
+        engine.hip.FinegrainedBuf.zero(r.p2p.flags, r.s)
+        engine.hip.DevBuf.zero(r.p2p.seq_ctrs, r.s)
+        engine.hip.FinegrainedBuf.zero(r.p2p.bf16_flags, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_push_seq, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_recv_seq, r.s)
+        engine.hip.DevBuf.zero(r.hc_down_ready, r.s)
+        engine.hip.DevBuf.zero(r.hc_down_produced, r.s)
+        engine.hip.DevBuf.zero(r.hc_down_consumed, r.s)
+        engine.hip.DevBuf.zero(r.hc_lora_done, r.s)
+        engine.hip.DevBuf.zero(r.hc_lora_ack, r.s)
+        engine.hip.DevBuf.zero(r.quant_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_pair_gu_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_grp_sw_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_grp_sw_ack, r.s)
+        engine.hip.DevBuf.zero(r.moe_pair_dn_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_tok_dn_ack, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_arrival, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_row_hash, r.s)
+        engine.hip.DevBuf.zero(r.err, r.s)
+        i += 1
+    }
+    match e.drafter {
+        .Some(dr) => engine.qwen.dflash.DFlash2Drafter.reset_p2p(dr)
+        .None => {}
+    }
+    sync_all(e)
+}
+
+/// The bf16 push path carries up to MAX_VERIFY_ROWS rows for a verify forward; committed
+/// prefill/decode keeps its 16-row window so chunk numerics stay unchanged.
+pub fn can_use_p2p_bf16(e: view QwenEngine, b: u64, commit: bool) -> bool {
+    let cap = if commit { VERIFY_MAX_BATCH } else { MAX_VERIFY_ROWS }
+    e.ranks.len() > 1 && b <= cap && e.geom.hidden % 128 == 0
+}
+
+pub fn can_fuse_hc_recv(e: view QwenEngine, b: u64, commit: bool) -> bool {
+    can_use_p2p_bf16(e, b, commit)
+        && match e.geom.residual {
+            .HyperConn4 { .. } => true
+            .RmsNorm => false
+        }
+        && e.geom.hidden == 2048
+}
+
+pub fn push_residual_bf16_rank(
+    e: view QwenEngine,
+    rank_idx: u64,
+    b: u64,
+    out_signs: Option<std.ffi.Ptr<u32>>,
+    do_had_out128: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r: view RankState = e.ranks[rank_idx]
+    engine.hip.set_device(r.dev)
+    engine.hip.abi.KernelsAbi.fk_p2p_push_bf16(
+        r.s,
+        om(r.own_out.ptr()),
+        out_signs,
+        if do_had_out128 { 1 } else { 0 },
+        om(r.p2p.bf16_push_seq.ptr()),
+        om(r.p2p.bf16_arrival.ptr()),
+        om(r.p2p.bf16_row_hash.ptr()),
+        r.p2p.peer_bf16_scratch[0],
+        r.p2p.peer_bf16_flags[0],
+        r.p2p.peer_bf16_scratch[1],
+        r.p2p.peer_bf16_flags[1],
+        e.geom.hidden.to_i32(),
+        b.to_i32(),
+        rank_idx.to_i32(),
+        e.ranks.len().to_i32()
+    )
+}
+
+pub fn recv_residual_bf16_rank(
+    e: view QwenEngine,
+    rank_idx: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let r: view RankState = e.ranks[rank_idx]
+    let hc_inject = match e.geom.residual {
+        .HyperConn4 { .. } => true
+        .RmsNorm => false
+    }
+    engine.hip.set_device(r.dev)
+    engine.hip.abi.KernelsAbi.fk_p2p_recv_bf16(
+        r.s,
+        oc(r.own_out.ptr()),
+        om(r.h4.ptr()),
+        if hc_inject { oc(r.hc_inj.ptr()) } else { Option.None },
+        oc(r.p2p.bf16_scratch.ptr()),
+        oc(r.p2p.bf16_flags.ptr()),
+        om(r.p2p.bf16_recv_seq.ptr()),
+        e.geom.hidden.to_i32(),
+        b.to_i32(),
+        rank_idx.to_i32(),
+        e.ranks.len().to_i32(),
+        if hc_inject { 1 } else { 0 },
+        engine.hip.P2P_DEFAULT_SPIN,
+        om(r.err.ptr())
+    )
+}
+
+pub fn allreduce_ple_inplace_rank(
+    e: view QwenEngine,
+    rank_idx: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    assert b <= MAX_BATCH
+    let embed_dim = match e.geom.ple {
+        .Some(p) => p.embed_dim
+        .None => e.geom.hidden
+    }
+    let elems = b * embed_dim
+    assert elems % 4 == 0
+    let n_elems = elems.to_i32()
+    let tp = e.ranks.len().to_i32()
+    let r: view RankState = e.ranks[rank_idx]
+    engine.hip.set_device(r.dev)
+    engine.hip.abi.KernelsAbi.fk_p2p_allreduce(
+        r.s,
+        oc(r.ple_emb.ptr()),
+        Option.None,
+        om(r.ple_emb.ptr()),
+        om(r.p2p.scratch.ptr()),
+        om(r.p2p.flags.ptr()),
+        om(r.p2p.seq_ctrs.ptr()),
+        r.p2p.peer_scratch[0],
+        r.p2p.peer_flags[0],
+        r.p2p.peer_scratch[1],
+        r.p2p.peer_flags[1],
+        n_elems,
+        rank_idx.to_i32(),
+        tp,
+        engine.hip.P2P_DEFAULT_SPIN,
+        om(r.err.ptr())
+    )
+}
+
+pub fn allreduce_ple_inplace(
+    e: view QwenEngine,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let i: u64 = 0
+    while i < e.ranks.len() {
+        allreduce_ple_inplace_rank(e, i, b)
+        i += 1
+    }
+}
+
+pub fn exchange_and_inject_rank(
+    e: view QwenEngine,
+    rank_idx: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let hidden = e.geom.hidden
+    assert hidden % 4 == 0 && hidden >= 4 && hidden <= engine.hip.P2P_CHUNK_ELEMS
+    assert b <= MAX_BATCH
+    let b_i32 = b.to_i32()
+    let hidden_i32 = hidden.to_i32()
+    let tp = e.ranks.len().to_i32()
+    let r: view RankState = e.ranks[rank_idx]
+    engine.hip.set_device(r.dev)
+    engine.hip.abi.KernelsAbi.fk_p2p_allreduce_hc_inject(
+        r.s,
+        oc(r.own_out.ptr()),
+        om(r.h4.ptr()),
+        oc(r.hc_inj.ptr()),
+        om(r.p2p.scratch.ptr()),
+        om(r.p2p.flags.ptr()),
+        om(r.p2p.seq_ctrs.ptr()),
+        r.p2p.peer_scratch[0],
+        r.p2p.peer_flags[0],
+        r.p2p.peer_scratch[1],
+        r.p2p.peer_flags[1],
+        b_i32,
+        hidden_i32,
+        rank_idx.to_i32(),
+        tp,
+        engine.hip.P2P_DEFAULT_SPIN,
+        om(r.err.ptr())
+    )
+}
+
+pub fn exchange_and_add_residual_rank(
+    e: view QwenEngine,
+    rank_idx: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let elems = b * e.geom.hidden
+    assert b <= MAX_BATCH && elems % 4 == 0
+    let n_elems = elems.to_i32()
+    let tp = e.ranks.len().to_i32()
+    let r: view RankState = e.ranks[rank_idx]
+    engine.hip.set_device(r.dev)
+    engine.hip.abi.KernelsAbi.fk_p2p_allreduce(
+        r.s,
+        oc(r.own_out.ptr()),
+        oc(r.h4.ptr()),
+        om(r.h4.ptr()),
+        om(r.p2p.scratch.ptr()),
+        om(r.p2p.flags.ptr()),
+        om(r.p2p.seq_ctrs.ptr()),
+        r.p2p.peer_scratch[0],
+        r.p2p.peer_flags[0],
+        r.p2p.peer_scratch[1],
+        r.p2p.peer_flags[1],
+        n_elems,
+        rank_idx.to_i32(),
+        tp,
+        engine.hip.P2P_DEFAULT_SPIN,
+        om(r.err.ptr())
+    )
+}
+
+pub fn exchange_residual_rank(
+    e: view QwenEngine,
+    rank_idx: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    match e.geom.residual {
+        .HyperConn4 { .. } => exchange_and_inject_rank(e, rank_idx, b)
+        .RmsNorm => exchange_and_add_residual_rank(e, rank_idx, b)
+    }
+}
+
+pub fn exchange_residual(
+    e: view QwenEngine,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let tp = e.ranks.len()
+    if tp > 1 && b >= 64 {
+        let hidden = e.geom.hidden
+        let elems = b * hidden
+        let elems_i32 = elems.to_i32()
+        let i: u64 = 0
+        while i < tp {
+            let r: view RankState = e.ranks[i]
+            engine.hip.set_device(r.dev)
+            engine.hip.abi.KernelsAbi.fk_f32_to_f16_clamp(
+                r.s,
+                oc(r.own_out.ptr()),
+                om(r.sdma_send_f16.ptr()),
+                elems_i32
+            )
+            engine.hip.event_record(r.sdma_own_ready, r.s)
+            i += 1
+        }
+        let i2: u64 = 0
+        while i2 < tp {
+            let r: view RankState = e.ranks[i2]
+            engine.hip.set_device(r.dev)
+            let slot_k: u64 = 0
+            let p: u64 = 0
+            while p < tp {
+                if p != i2 {
+                    let peer: view RankState = e.ranks[p]
+                    engine.hip.stream_wait_event(r.s, peer.sdma_own_ready)
+                    engine.hip.copy_peer(
+                        r.sdma_recv_f16[slot_k].ptr(),
+                        r.dev,
+                        std.ffi.Ptr.as_const(peer.sdma_send_f16.ptr()),
+                        peer.dev,
+                        elems,
+                        r.s
+                    )
+                    slot_k += 1
+                }
+                p += 1
+            }
+            engine.hip.event_record(r.sdma_recv_done, r.s)
+            i2 += 1
+        }
+        let tp_i32 = tp.to_i32()
+        let b_i32 = b.to_i32()
+        let hidden_i32 = hidden.to_i32()
+        let i3: u64 = 0
+        while i3 < tp {
+            let r: view RankState = e.ranks[i3]
+            engine.hip.set_device(r.dev)
+            let p: u64 = 0
+            while p < tp {
+                if p != i3 {
+                    engine.hip.stream_wait_event(r.s, e.ranks[p].sdma_recv_done)
+                }
+                p += 1
+            }
+            let p0 = r.sdma_recv_f16[0].ptr()
+            let p1: Option<std.ffi.Ptr<u16>> = if tp > 2 {
+                oc(r.sdma_recv_f16[1].ptr())
+            } else {
+                Option.None
+            }
+            match e.geom.residual {
+                .HyperConn4 { .. } => {
+                    engine.hip.abi.KernelsAbi.fk_sdma_reduce_hc_inject_f16(
+                        r.s,
+                        oc(r.own_out.ptr()),
+                        oc(p0),
+                        p1,
+                        om(r.h4.ptr()),
+                        oc(r.hc_inj.ptr()),
+                        b_i32,
+                        hidden_i32,
+                        tp_i32
+                    )
+                }
+                .RmsNorm => {
+                    engine.hip.abi.KernelsAbi.fk_sdma_reduce_add_f16(
+                        r.s,
+                        oc(r.own_out.ptr()),
+                        oc(p0),
+                        p1,
+                        oc(r.h4.ptr()),
+                        om(r.h4.ptr()),
+                        elems_i32,
+                        tp_i32
+                    )
+                }
+            }
+            i3 += 1
+        }
+        return
+    }
+    let i4: u64 = 0
+    while i4 < tp {
+        exchange_residual_rank(e, i4, b)
+        i4 += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projection and residual-norm launches.
+// ---------------------------------------------------------------------------
+
+pub fn run_plain8(
+    r: view RankState,
+    w: view engine.qwen.weights.Plain8Dev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    b: u64,
+    quantize: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    run_plain8_strided(r, w, x, y, w.rows, b, quantize)
+}
+
+pub fn run_plain8_strided(
+    r: view RankState,
+    w: view engine.qwen.weights.Plain8Dev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    y_stride: u64,
+    b: u64,
+    quantize: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    run_plain8_strided_opt(r, w, x, y, y_stride, b, quantize, false)
+}
+
+priv fn run_plain8_strided_opt(
+    r: view RankState,
+    w: view engine.qwen.weights.Plain8Dev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    y_stride: u64,
+    b: u64,
+    quantize: bool,
+    skip_had_out128: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let xs = b.to_i32()
+    if quantize && w.rot_in == 128 && b <= 16 {
+        let sptr = opt_dev_ptr(w.sign_in)
+        engine.hip.abi.KernelsAbi.fk_plain8_tiled_had128(
+            r.s,
+            oc(w.u8_w.ptr()),
+            oc(w.s_row.ptr()),
+            op(x),
+            sptr,
+            om(y),
+            w.rows.to_i64(),
+            w.cols.to_i32(),
+            b.to_i32(),
+            y_stride.to_i32()
+        )
+    } else {
+        if quantize {
+            let sptr = opt_dev_ptr(w.sign_in)
+            engine.hip.abi.KernelsAbi.fk_had_quant(
+                r.s,
+                op(x),
+                sptr,
+                w.cols.to_i32(),
+                w.rot_in.to_i32(),
+                b.to_i32(),
+                om(r.xq.ptr()),
+                om(r.xd.ptr()),
+                Option.None,
+                xs
+            )
+        }
+        if b <= 16 {
+            engine.hip.abi.KernelsAbi.fk_plain8_tiled(
+                r.s,
+                oc(w.u8_w.ptr()),
+                oc(w.s_row.ptr()),
+                oc(r.xq.ptr()),
+                oc(r.xd.ptr()),
+                xs,
+                0,
+                om(y),
+                w.rows.to_i64(),
+                w.cols.to_i32(),
+                b.to_i32(),
+                y_stride.to_i32()
+            )
+        } else {
+            engine.hip.abi.KernelsAbi.fk_plain8_tiled_m64(
+                r.s,
+                oc(w.u8_w.ptr()),
+                oc(w.s_row.ptr()),
+                oc(r.xq.ptr()),
+                oc(r.xd.ptr()),
+                xs,
+                0,
+                om(y),
+                w.rows.to_i64(),
+                w.cols.to_i32(),
+                b.to_i32(),
+                y_stride.to_i32()
+            )
+        }
+    }
+    if w.rot_out == 128 && !skip_had_out128 {
+        let optr = opt_dev_ptr(w.out_signs)
+        engine.hip.abi.KernelsAbi.fk_had_out128(
+            r.s,
+            om(y),
+            optr,
+            w.rows.to_i32(),
+            b.to_i32(),
+            y_stride.to_i32()
+        )
+    }
+}
+
+/// Flags of an output-projection launch: whether its `rot_out=128` unrotation may be deferred
+/// into a posted BF16 BAR1 push, and whether the input still needs quantizing.
+@derive(Copy, Eq)
+pub struct OutProjOpts {
+    pub defer_had: bool
+    pub quantize: bool
+}
+
+/// Run an output projection whose `rot_out=128` unrotation can be deferred into a posted BF16
+/// BAR1 push. `Some` reports that `had_out128` was deferred (`do_had_out128` true).
+pub fn run_out_proj_maybe_defer_had(
+    r: view RankState,
+    w: view engine.qwen.weights.ProjDev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    b: u64,
+    opts: OutProjOpts,
+) -> Option<PushSide> needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    match w {
+        .Plain8(p) => {
+            if opts.defer_had && p.rot_out == 128 {
+                run_plain8_strided_opt(r, p, x, y, p.rows, b, opts.quantize, true)
+                return .Some(PushSide { out_signs: opt_dev_ptr(p.out_signs), do_had_out128: true })
+            }
+            run_proj(r, w, x, y, b, opts.quantize)
+            .None
+        }
+        _ => {
+            run_proj(r, w, x, y, b, opts.quantize)
+            .None
+        }
+    }
+}
+
+pub fn run_proj(
+    r: view RankState,
+    w: view engine.qwen.weights.ProjDev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    b: u64,
+    quantize: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    run_proj_strided(r, w, x, y, w.rows(), b, quantize)
+}
+
+pub fn run_proj_strided(
+    r: view RankState,
+    w: view engine.qwen.weights.ProjDev,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    y_stride: u64,
+    b: u64,
+    quantize: bool,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    match w {
+        .Exact(ex) => {
+            engine.hip.abi.KernelsAbi.fk_bf16_gemm(
+                r.s,
+                oc(ex.w.ptr()),
+                op(x),
+                om(y),
+                ex.rows.to_i32(),
+                ex.cols.to_i32(),
+                b.to_i32(),
+                y_stride.to_i32()
+            )
+        }
+        .Plain8(p) => run_plain8_strided(r, p, x, y, y_stride, b, quantize)
+        .Packed(p) => {
+            let xs = b.to_i32()
+            if quantize {
+                let sptr = opt_dev_ptr(p.sign_in)
+                engine.hip.abi.KernelsAbi.fk_had_quant(
+                    r.s,
+                    op(x),
+                    sptr,
+                    p.cols.to_i32(),
+                    p.rot_in.to_i32(),
+                    b.to_i32(),
+                    om(r.xq.ptr()),
+                    om(r.xd.ptr()),
+                    om(r.xtot.ptr()),
+                    xs
+                )
+            }
+            let b_off: u64 = 0
+            while b_off < b {
+                let n = std.num.min(b - b_off, 16)
+                engine.hip.abi.KernelsAbi.fk_packed(
+                    r.s,
+                    if p.is_t6 { 1 } else { 0 },
+                    oc(p.streams.ptr()),
+                    oc(p.s_row.ptr()),
+                    p.unit,
+                    oc(r.xq.ptr()),
+                    oc(r.xd.ptr()),
+                    oc(r.xtot.ptr()),
+                    xs,
+                    b_off.to_i32(),
+                    om(y.add(b_off * y_stride)),
+                    p.rows.to_i64(),
+                    p.cols.to_i32(),
+                    n.to_i32(),
+                    y_stride.to_i32()
+                )
+                b_off += n
+            }
+            if p.rot_out == 128 {
+                let optr = opt_dev_ptr(p.out_signs)
+                engine.hip.abi.KernelsAbi.fk_had_out128(
+                    r.s,
+                    om(y),
+                    optr,
+                    p.rows.to_i32(),
+                    b.to_i32(),
+                    y_stride.to_i32()
+                )
+            }
+        }
+    }
+}
+
+pub fn run_paired_proj(
+    r: view RankState,
+    w: view engine.qwen.weights.PairedProj,
+    x: std.ffi.Ptr<f32>,
+    y: std.ffi.MutPtr<f32>,
+    half_rows: u64,
+    b: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let stride = 2 * half_rows
+    match w {
+        .Concat(p) => {
+            assert p.rows() == stride
+            run_proj_strided(r, p, x, y, stride, b, true)
+        }
+        .Split { first, second } => {
+            assert first.rows() == half_rows
+            assert second.rows() == half_rows
+            run_proj_strided(r, first, x, y, stride, b, true)
+            let y_second = y.add(half_rows)
+            run_proj_strided(r, second, x, y_second, stride, b, true)
+        }
+    }
+}
+
+/// `Some` when `run_proj(..., quantize = true)` on `w` would launch `k_fitq_had_quant_2048`.
+pub fn next_quant_for(
+    w: view engine.qwen.weights.ProjDev,
+    b: u64,
+) -> Option<NextQuant> {
+    match w {
+        .Plain8(p) => {
+            if p.rot_in == 2048 && p.cols == 2048 {
+                .Some(NextQuant { sign_in: opt_dev_ptr(p.sign_in), with_xtot: false, xs: b.to_i32() })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Returns whether the next projection's quant was already run by the HC up-combine epilogue
+/// (the caller then passes `quantize = false`).
+pub fn run_residual_norm(
+    r: view RankState,
+    res: view engine.qwen.weights.ResidualWeights,
+    b: u64,
+    geom: view engine.qwen.geom.QwenGeom,
+    p2p_recv: Option<(u64, u64)>,
+    next_quant: Option<NextQuant>,
+    push: Option<PushSide>,
+) -> bool needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env } {
+    match res {
+        .HyperConn(hc) => run_hc_mix(r, hc, b, geom, p2p_recv, next_quant, push)
+        .RmsNorm(nw) => {
+            assert p2p_recv.is_none()
+            engine.hip.abi.KernelsAbi.fk_rmsnorm(
+                r.s,
+                oc(r.h4.ptr()),
+                oc(nw.ptr()),
+                om(r.mixed.ptr()),
+                geom.hidden.to_i32(),
+                b.to_i32(),
+                geom.rms_norm_eps,
+                1
+            )
+            false
+        }
+    }
+}
+
+/// Diagnostic switch: `LEET_HC_DU=0` keeps the separate HC launches so the fused side can be
+/// A/B'd against the path it replaces in the same binary.
+pub fn hc_du_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("LEET_HC_DU") {
+        .Some(v) => v != "0"
+        .None => true
+    }
+}
+
+pub fn run_hc_mix(
+    r: view RankState,
+    hc: view engine.qwen.weights.HcWeights,
+    b: u64,
+    geom: view engine.qwen.geom.QwenGeom,
+    p2p_recv: Option<(u64, u64)>,
+    next_quant: Option<NextQuant>,
+    push: Option<PushSide>,
+) -> bool
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+{
+    let xs = b.to_i32()
+    let h = geom.hidden.to_i32()
+    let hc_dim = geom.hc_dim().to_i32()
+    let hc_rank = geom.hc_rank().to_i32()
+    let down_sin = opt_dev_ptr(hc.w_down.sign_in)
+    let down_sout = opt_dev_ptr(hc.w_down.out_signs)
+    let up_sin = opt_dev_ptr(hc.w_up.sign_in)
+    let up_sout = opt_dev_ptr(hc.w_up.out_signs)
+    let hc_p2p_shape = h == 2048 && hc.w_down.rot_in == 8192
+    let fused_down = p2p_recv.is_some() && hc_p2p_shape && b < 64
+    let can_fuse_lora =
+        b <= 16 && hc_rank == 256 && hc.w_down.rot_out == 128 && hc.w_up.rot_in == 256
+    let q_sign: Option<std.ffi.Ptr<u32>> = .None
+    let q_xq: Option<std.ffi.MutPtr<i8>> = .None
+    let q_xd: Option<std.ffi.MutPtr<f32>> = .None
+    let q_xtot: Option<std.ffi.MutPtr<f32>> = .None
+    let q_xs: i32 = 0
+    match next_quant {
+        .Some(nq) => {
+            q_sign = nq.sign_in
+            q_xq = om(r.xq.ptr())
+            q_xd = om(r.xd.ptr())
+            q_xtot = if nq.with_xtot { om(r.xtot.ptr()) } else { Option.None }
+            q_xs = nq.xs
+        }
+        .None => {}
+    }
+    if p2p_recv is .Some(rc)
+        && hc_p2p_shape
+        && fused_down
+        && can_fuse_lora
+        && b <= 8
+        && hc_du_enabled()
+    {
+        let rank_idx = rc.0
+        let tp = rc.1
+        let p_sout: Option<std.ffi.Ptr<u32>> = match push {
+            .Some(ps) => ps.out_signs
+            .None => Option.None
+        }
+        let p_had: i32 = match push {
+            .Some(ps) => if ps.do_had_out128 { 1 } else { 0 }
+            .None => 0
+        }
+        let p_on: i32 = match push {
+            .Some(_) => 1
+            .None => 0
+        }
+        let ret = engine.hip.abi.KernelsAbi.fk_hc_du_combine(
+            r.s,
+            om(r.h4.ptr()),
+            oc(hc.hc_norm.ptr()),
+            oc(hc.w_inject.ptr()),
+            down_sin,
+            om(r.hc_normed.ptr()),
+            om(r.hc_inj.ptr()),
+            om(r.xq.ptr()),
+            om(r.xd.ptr()),
+            xs,
+            oc(r.own_out.ptr()),
+            oc(r.p2p.bf16_scratch.ptr()),
+            oc(r.p2p.bf16_flags.ptr()),
+            om(r.p2p.bf16_recv_seq.ptr()),
+            rank_idx.to_i32(),
+            tp.to_i32(),
+            b.to_i32(),
+            engine.hip.P2P_DEFAULT_SPIN,
+            om(r.err.ptr()),
+            oc(hc.w_down.u8_w.ptr()),
+            oc(hc.w_down.s_row.ptr()),
+            om(r.hc_lora.ptr()),
+            hc_rank,
+            hc_dim,
+            om(r.hc_down_ready.ptr()),
+            om(r.hc_down_produced.ptr()),
+            om(r.hc_down_consumed.ptr()),
+            om(r.hc_lora_done.ptr()),
+            om(r.hc_lora_ack.ptr()),
+            oc(hc.w_up.u8_w.ptr()),
+            oc(hc.w_up.s_row.ptr()),
+            up_sout,
+            down_sout,
+            up_sin,
+            p_sout,
+            p_had,
+            om(r.own_out.ptr()),
+            om(r.p2p.bf16_push_seq.ptr()),
+            om(r.p2p.bf16_arrival.ptr()),
+            om(r.p2p.bf16_row_hash.ptr()),
+            r.p2p.peer_bf16_scratch[0],
+            r.p2p.peer_bf16_flags[0],
+            r.p2p.peer_bf16_scratch[1],
+            r.p2p.peer_bf16_flags[1],
+            p_on,
+            om(r.mixed.ptr()),
+            h,
+            q_sign,
+            q_xq,
+            q_xd,
+            q_xtot,
+            q_xs,
+            om(r.quant_done.ptr())
+        )
+        if ret >= 0 {
+            return ret != 0
+        }
+    }
+    if p2p_recv is .Some(rc2) && hc_p2p_shape {
+        let rank_idx2 = rc2.0
+        let tp2 = rc2.1
+        if fused_down {
+            if push is .Some(ps2) {
+                engine.hip.abi.KernelsAbi.fk_p2p_push_bf16(
+                    r.s,
+                    om(r.own_out.ptr()),
+                    ps2.out_signs,
+                    if ps2.do_had_out128 { 1 } else { 0 },
+                    om(r.p2p.bf16_push_seq.ptr()),
+                    om(r.p2p.bf16_arrival.ptr()),
+                    om(r.p2p.bf16_row_hash.ptr()),
+                    r.p2p.peer_bf16_scratch[0],
+                    r.p2p.peer_bf16_flags[0],
+                    r.p2p.peer_bf16_scratch[1],
+                    r.p2p.peer_bf16_flags[1],
+                    h,
+                    b.to_i32(),
+                    rank_idx2.to_i32(),
+                    tp2.to_i32()
+                )
+            }
+            engine.hip.abi.KernelsAbi.fk_hc_norm_quant_inject_p2p_bf16(
+                r.s,
+                om(r.h4.ptr()),
+                oc(hc.hc_norm.ptr()),
+                oc(hc.w_inject.ptr()),
+                down_sin,
+                om(r.hc_normed.ptr()),
+                om(r.hc_inj.ptr()),
+                om(r.xq.ptr()),
+                om(r.xd.ptr()),
+                Option.None,
+                xs,
+                oc(r.own_out.ptr()),
+                oc(r.p2p.bf16_scratch.ptr()),
+                oc(r.p2p.bf16_flags.ptr()),
+                om(r.p2p.bf16_recv_seq.ptr()),
+                rank_idx2.to_i32(),
+                tp2.to_i32(),
+                b.to_i32(),
+                engine.hip.P2P_DEFAULT_SPIN,
+                om(r.err.ptr())
+            )
+        } else {
+            assert push.is_none()
+            engine.hip.abi.KernelsAbi.fk_hc_norm_quant_inject_p2p_bf16(
+                r.s,
+                om(r.h4.ptr()),
+                oc(hc.hc_norm.ptr()),
+                oc(hc.w_inject.ptr()),
+                down_sin,
+                om(r.hc_normed.ptr()),
+                om(r.hc_inj.ptr()),
+                om(r.xq.ptr()),
+                om(r.xd.ptr()),
+                Option.None,
+                xs,
+                oc(r.own_out.ptr()),
+                oc(r.p2p.bf16_scratch.ptr()),
+                oc(r.p2p.bf16_flags.ptr()),
+                om(r.p2p.bf16_recv_seq.ptr()),
+                rank_idx2.to_i32(),
+                tp2.to_i32(),
+                b.to_i32(),
+                engine.hip.P2P_DEFAULT_SPIN,
+                om(r.err.ptr())
+            )
+        }
+    } else {
+        engine.hip.abi.KernelsAbi.fk_hc_norm_quant_inject(
+            r.s,
+            oc(r.h4.ptr()),
+            oc(hc.hc_norm.ptr()),
+            oc(hc.w_inject.ptr()),
+            down_sin,
+            om(r.hc_normed.ptr()),
+            om(r.hc_inj.ptr()),
+            om(r.xq.ptr()),
+            om(r.xd.ptr()),
+            Option.None,
+            xs,
+            h,
+            hc.w_down.rot_in.to_i32(),
+            b.to_i32(),
+            geom.rms_norm_eps
+        )
+    }
+    if b >= 64 {
+        engine.hip.abi.KernelsAbi.fk_plain8_tiled_m64(
+            r.s,
+            oc(hc.w_down_tiled.ptr()),
+            oc(hc.w_down.s_row.ptr()),
+            oc(r.xq.ptr()),
+            oc(r.xd.ptr()),
+            xs,
+            0,
+            om(r.hc_lora.ptr()),
+            hc_rank.to_i64(),
+            hc_dim,
+            b.to_i32(),
+            hc_rank
+        )
+    } else {
+        engine.hip.abi.KernelsAbi.fk_plain8_sdot4(
+            r.s,
+            oc(hc.w_down.u8_w.ptr()),
+            oc(hc.w_down.s_row.ptr()),
+            oc(r.xq.ptr()),
+            oc(r.xd.ptr()),
+            xs,
+            om(r.hc_lora.ptr()),
+            hc_rank,
+            hc_dim,
+            b.to_i32(),
+            hc_rank
+        )
+    }
+    let q_on = false
+    if can_fuse_lora {
+        q_on = engine.hip.abi.KernelsAbi.fk_hc_lora_up_combine(
+            r.s,
+            oc(hc.w_up.u8_w.ptr()),
+            oc(hc.w_up.s_row.ptr()),
+            up_sout,
+            oc(r.hc_lora.ptr()),
+            down_sout,
+            up_sin,
+            oc(r.hc_normed.ptr()),
+            om(r.mixed.ptr()),
+            h,
+            hc_rank,
+            b.to_i32(),
+            q_sign,
+            q_xq,
+            q_xd,
+            q_xtot,
+            q_xs,
+            om(r.quant_done.ptr()),
+            engine.hip.P2P_DEFAULT_SPIN,
+            om(r.err.ptr())
+        ) != 0
+    } else {
+        engine.hip.abi.KernelsAbi.fk_hc_lora_act_quant(
+            r.s,
+            oc(r.hc_lora.ptr()),
+            down_sout,
+            up_sin,
+            om(r.xq.ptr()),
+            om(r.xd.ptr()),
+            om(r.xtot.ptr()),
+            xs,
+            hc_rank,
+            hc.w_down.rot_out.to_i32(),
+            hc.w_up.rot_in.to_i32(),
+            b.to_i32()
+        )
+        if b >= 64 {
+            engine.hip.abi.KernelsAbi.fk_plain8_tiled_m64(
+                r.s,
+                oc(hc.w_up_tiled.ptr()),
+                oc(hc.w_up.s_row.ptr()),
+                oc(r.xq.ptr()),
+                oc(r.xd.ptr()),
+                xs,
+                0,
+                om(r.hc_mix_w.ptr()),
+                hc_dim.to_i64(),
+                hc_rank,
+                b.to_i32(),
+                hc_dim
+            )
+            if hc.w_up.rot_out == 128 {
+                engine.hip.abi.KernelsAbi.fk_had_out128(
+                    r.s,
+                    om(r.hc_mix_w.ptr()),
+                    up_sout,
+                    hc_dim,
+                    b.to_i32(),
+                    hc_dim
+                )
+            }
+            engine.hip.abi.KernelsAbi.fk_hc_mix_combine(
+                r.s,
+                oc(r.hc_mix_w.ptr()),
+                oc(r.hc_normed.ptr()),
+                om(r.mixed.ptr()),
+                h,
+                b.to_i32()
+            )
+        } else {
+            engine.hip.abi.KernelsAbi.fk_hc_up_combine(
+                r.s,
+                oc(hc.w_up.u8_w.ptr()),
+                oc(hc.w_up.s_row.ptr()),
+                up_sout,
+                oc(r.xq.ptr()),
+                oc(r.xd.ptr()),
+                xs,
+                oc(r.hc_normed.ptr()),
+                om(r.mixed.ptr()),
+                h,
+                hc_rank,
+                b.to_i32()
+            )
+        }
+    }
+    q_on
+}
+
+pub fn dump_buf(
+    r: view RankState,
+    buf: engine.hip.DevBuf<f32>,
+    len: u64,
+) -> Vec<f32> needs { engine.hip.HipRt, std.Unsafe } {
+    engine.hip.set_device(r.dev)
+    let v: Vec<f32> = Vec.filled(len, 0.0)
+    engine.hip.DevBuf.download(buf, mut v, r.s)
+    engine.hip.sync(r.s)
+    v
+}
+
+/// Rows of a `b`-token chunk whose taps belong in the drafter's sliding context window.
+pub fn tap_window(e: view QwenEngine, slot: u64, b: u64) -> Option<(u64, u64)> {
+    match e.prompt_len {
+        .Some(p) => {
+            let pos = e.slot_pos[slot]
+            let end = pos + b
+            let start = if p > engine.qwen.dflash.DF2_WINDOW {
+                p - engine.qwen.dflash.DF2_WINDOW
+            } else {
+                0
+            }
+            if end <= start {
+                return .None
+            }
+            let row_off = if start > pos { start - pos } else { 0 }
+            .Some((row_off, end - std.num.max(start, pos)))
+        }
+        .None => .Some((0, b))
+    }
+}
+
+/// Store the taps captured by the previous committed forward into the drafter's context rings.
+pub fn flush_pending_taps(
+    mut e: QwenEngine,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    let pending = std.mem.take(mut e.pending_taps)
+    let (slot, row_off, rows, pos0) = match pending {
+        .Some(v) => v
+        .None => return
+    }
+    let drafter = std.mem.take(mut e.drafter)
+    match drafter {
+        .Some(dr) => {
+            let hidden = e.geom.hidden
+            let done: u64 = 0
+            while done < rows {
+                let n = std.num.min(rows - done, engine.qwen.dflash.DF2_XS)
+                let need_sync = done > 0
+                let ri: u64 = 0
+                while ri < e.ranks.len() {
+                    let base = engine.hip.DevBuf.ptr(e.ranks[ri].tap_buf)
+                        .add((row_off + done) * hidden)
+                    engine.qwen.dflash.DFlash2Drafter.store_context_rank(
+                        mut dr,
+                        ri,
+                        std.ffi.Ptr.as_const(base),
+                        MAX_BATCH,
+                        n,
+                        pos0 + done,
+                        slot,
+                        need_sync
+                    )
+                    ri += 1
+                }
+                done += n
+            }
+            e.drafter = .Some(dr)
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reset and slot state.
+// ---------------------------------------------------------------------------
+
+/// Reset every slot and discard all snapshots.
+pub fn QwenEngine.reset(mut e: QwenEngine) needs { engine.hip.HipRt, std.Unsafe } {
+    sync_all(e)
+    let i: u64 = 0
+    while i < e.ranks.len() {
+        let r: view RankState = e.ranks[i]
+        engine.hip.set_device(r.dev)
+        engine.hip.DevBuf.zero(r.ple_conv_state, r.s)
+        engine.hip.DevBuf.zero(r.gdn_conv_states, r.s)
+        engine.hip.DevBuf.zero(r.gdn_states, r.s)
+        engine.hip.DevBuf.zero(r.idx_k_tail, r.s)
+        engine.hip.FinegrainedBuf.zero(r.p2p.flags, r.s)
+        engine.hip.DevBuf.zero(r.p2p.seq_ctrs, r.s)
+        engine.hip.FinegrainedBuf.zero(r.p2p.bf16_flags, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_push_seq, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_recv_seq, r.s)
+        engine.hip.DevBuf.zero(r.hc_down_ready, r.s)
+        engine.hip.DevBuf.zero(r.hc_down_produced, r.s)
+        engine.hip.DevBuf.zero(r.hc_down_consumed, r.s)
+        engine.hip.DevBuf.zero(r.hc_lora_done, r.s)
+        engine.hip.DevBuf.zero(r.hc_lora_ack, r.s)
+        engine.hip.DevBuf.zero(r.quant_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_pair_gu_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_grp_sw_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_grp_sw_ack, r.s)
+        engine.hip.DevBuf.zero(r.moe_pair_dn_done, r.s)
+        engine.hip.DevBuf.zero(r.moe_tok_dn_ack, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_arrival, r.s)
+        engine.hip.DevBuf.zero(r.p2p.bf16_row_hash, r.s)
+        engine.hip.DevBuf.zero(r.err, r.s)
+        i += 1
+    }
+    match e.drafter {
+        .Some(dr) => engine.qwen.dflash.DFlash2Drafter.reset_p2p(dr)
+        .None => {}
+    }
+    sync_all(e)
+    match std.mem.take(mut e.ple_hasher) {
+        .Some(hashers) => {
+            let hi: u64 = 0
+            while hi < hashers.len() {
+                hashers[hi].reset()
+                hi += 1
+            }
+            e.ple_hasher = .Some(hashers)
+        }
+        .None => {}
+    }
+    e.pending_taps = .None
+    e.prompt_len = .None
+    e.sample_cache.clear()
+    e.last_scored_rows = 0
+    // A full reset discards every snapshot too, releasing the KV pages they pinned.
+    let k: u64 = 0
+    while k < e.snap.entries.len() {
+        let entry = std.mem.take(mut e.snap.entries[k])
+        match entry {
+            .Some(se) => KvPool.unpin(mut e.kv, se.pages.view_of())
+            .None => {}
+        }
+        k += 1
+    }
+    let slot: u64 = 0
+    while slot < e.n_slots {
+        KvPool.reset_slot(mut e.kv, slot)
+        e.slot_pos[slot] = 0
+        slot += 1
+    }
+}
+
+/// Clear one slot's sequence state so a new request can reuse it, leaving other slots live.
+pub fn QwenEngine.reset_slot_state(
+    mut e: QwenEngine,
+    slot: u64,
+) needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    assert slot < e.n_slots
+    sync_all(e)
+    let conv_ring = e.geom.gdn_conv_k - 1
+    let hc_dim = e.geom.hc_dim()
+    let ri: u64 = 0
+    while ri < e.ranks.len() {
+        let r: view RankState = e.ranks[ri]
+        engine.hip.set_device(r.dev)
+        let conv_slot = conv_ring * r.gdn_conv_dim
+        let l: u64 = 0
+        while l < r.n_gdn_layers {
+            engine.hip.DevBuf.zero_at(
+                r.gdn_conv_states,
+                (l * e.n_slots + slot) * conv_slot,
+                conv_slot,
+                r.s
+            )
+            engine.hip.DevBuf.zero_at(
+                r.gdn_states,
+                (l * e.n_slots + slot) * r.gdn_state_elems,
+                r.gdn_state_elems,
+                r.s
+            )
+            l += 1
+        }
+        if e.geom.ple.is_some() {
+            engine.hip.DevBuf.zero_at(r.ple_conv_state, slot * 9 * hc_dim, 9 * hc_dim, r.s)
+        }
+        let lq: u64 = 0
+        while lq < r.n_qsa_layers {
+            if r.idx_tail_elems > 0 {
+                engine.hip.DevBuf.zero_at(
+                    r.idx_k_tail,
+                    (lq * e.n_slots + slot) * r.idx_tail_elems,
+                    r.idx_tail_elems,
+                    r.s
+                )
+            }
+            lq += 1
+        }
+        ri += 1
+    }
+    match std.mem.take(mut e.ple_hasher) {
+        .Some(hashers) => {
+            hashers[slot].reset()
+            e.ple_hasher = .Some(hashers)
+        }
+        .None => {}
+    }
+    if slot == 0 {
+        e.pending_taps = .None
+        e.prompt_len = .None
+    }
+    KvPool.reset_slot(mut e.kv, slot)
+    e.slot_pos[slot] = 0
+    e.sample_cache.clear()
+    e.last_scored_rows = 0
+    sync_all(e)
+}
+
+/// KV tokens snapshots monopolise: pages they pin that no slot's page list also covers.
+pub fn QwenEngine.pinned_kv_tokens(e: QwenEngine) -> u64 {
+    e.kv.pinned_only_pages() * KV_PAGE_TOKENS
+}
+
+/// KV tokens dropping snapshot `id` would return to the pool right now.
+pub fn QwenEngine.snapshot_free_tokens(e: QwenEngine, id: u64) -> u64 {
+    if id >= e.snap.entries.len() {
+        return 0
+    }
+    match e.snap.entries[id] {
+        .Some(entry) => e.kv.pages_freed_by_one_unpin(entry.pages.view_of()) * KV_PAGE_TOKENS
+        .None => 0
+    }
+}
+
+/// Whether snapshot `id` shares a pinned-only page with another snapshot.
+pub fn QwenEngine.snapshot_shares(e: QwenEngine, id: u64) -> bool {
+    if id >= e.snap.entries.len() {
+        return false
+    }
+    match e.snap.entries[id] {
+        .Some(entry) => e.kv.pages_share_pins(entry.pages.view_of())
+        .None => false
+    }
+}
+
+/// Snapshot `slot`'s decode state into a free pool entry and return the entry id.
+pub fn QwenEngine.snapshot_slot(
+    mut e: QwenEngine,
+    slot: u64,
+    pos: u64,
+) -> Option<u64> needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    flush_pending_taps(mut e)
+    assert slot < e.n_slots
+    assert e.slot_pos[slot] == pos
+    let full_pages = pos / KV_PAGE_TOKENS
+    let partial = pos % KV_PAGE_TOKENS != 0
+    let has_idx = match e.geom.attn {
+        .Qsa { .. } => true
+        .DenseGqa => false
+    }
+    if partial {
+        let bad = false
+        let ri: u64 = 0
+        while ri < e.ranks.len() {
+            let r: view RankState = e.ranks[ri]
+            if r.qsa_kc.len() != r.n_full_layers
+                || r.qsa_vc.len() != r.n_full_layers
+                || (has_idx && r.n_qsa_layers != r.n_full_layers)
+            {
+                bad = true
+            }
+            ri += 1
+        }
+        if bad {
+            return .None
+        }
+    }
+    let tail_page: u64 = 0
+    if partial {
+        if full_pages >= e.kv.slot_pages[slot].len() {
+            return .None
+        }
+        let p = e.kv.slot_pages[slot][full_pages]
+        if p < 0 {
+            return .None
+        }
+        tail_page = p.to_u64()
+    }
+    let id_opt: Option<u64> = .None
+    let ei: u64 = 0
+    while ei < e.snap.entries.len() {
+        if e.snap.entries[ei] is .None && id_opt is .None {
+            id_opt = .Some(ei)
+        }
+        ei += 1
+    }
+    let id = match id_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    let idx_group: u64 = 1
+    let idx_dim: u64 = 0
+    match e.geom.attn {
+        .Qsa { idx_group: g, idx_dim: d, .. } => {
+            idx_group = g
+            idx_dim = d
+        }
+        .DenseGqa => {}
+    }
+    let max_groups = e.ranks[0].idx_groups
+    let idx_groups = if idx_dim > 0 {
+        std.num.min(div_ceil_u64(pos, idx_group), max_groups)
+    } else {
+        0
+    }
+    let conv_ring = e.geom.gdn_conv_k - 1
+    let hc_dim = e.geom.hc_dim()
+    sync_all(e)
+    let ri: u64 = 0
+    while ri < e.ranks.len() {
+        let r: view RankState = e.ranks[ri]
+        let sn: view SnapRank = e.snap.ranks[ri]
+        engine.hip.set_device(r.dev)
+        let conv_slot = conv_ring * r.gdn_conv_dim
+        let kv_tail = KvTailPlan {
+            n_layers: r.n_full_layers
+            page_elems: KV_PAGE_TOKENS * r.hkv_local * e.geom.head_dim
+        }
+        let page_elems = kv_tail.page_elems()
+        let l: u64 = 0
+        while l < r.n_gdn_layers {
+            engine.hip.copy_d2d(
+                engine.hip.DevBuf.ptr(sn.conv).add((id * r.n_gdn_layers + l) * conv_slot),
+                std.ffi.Ptr.as_const(
+                    engine.hip.DevBuf.ptr(r.gdn_conv_states)
+                        .add((l * e.n_slots + slot) * conv_slot)
+                ),
+                conv_slot,
+                r.s
+            )
+            engine.hip.copy_d2d(
+                engine.hip.DevBuf.ptr(sn.gdn).add((id * r.n_gdn_layers + l) * r.gdn_state_elems),
+                std.ffi.Ptr.as_const(
+                    engine.hip.DevBuf.ptr(r.gdn_states)
+                        .add((l * e.n_slots + slot) * r.gdn_state_elems)
+                ),
+                r.gdn_state_elems,
+                r.s
+            )
+            l += 1
+        }
+        if e.geom.ple.is_some() {
+            engine.hip.copy_d2d(
+                engine.hip.DevBuf.ptr(sn.ple_conv).add(id * 9 * hc_dim),
+                std.ffi.Ptr.as_const(
+                    engine.hip.DevBuf.ptr(r.ple_conv_state).add(slot * 9 * hc_dim)
+                ),
+                9 * hc_dim,
+                r.s
+            )
+        }
+        let lq: u64 = 0
+        while lq < r.n_qsa_layers {
+            if r.idx_tail_elems > 0 {
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(sn.idx_tail)
+                        .add((id * r.n_qsa_layers + lq) * r.idx_tail_elems),
+                    std.ffi.Ptr.as_const(
+                        engine.hip.DevBuf.ptr(r.idx_k_tail)
+                            .add((lq * e.n_slots + slot) * r.idx_tail_elems)
+                    ),
+                    r.idx_tail_elems,
+                    r.s
+                )
+            }
+            if idx_groups > 0 {
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(sn.idx_kc)
+                        .add((id * r.n_qsa_layers + lq) * max_groups * idx_dim),
+                    std.ffi.Ptr.as_const(
+                        engine.hip.DevBuf.ptr(r.idx_kc[lq])
+                            .add(slot * max_groups * idx_dim)
+                    ),
+                    idx_groups * idx_dim,
+                    r.s
+                )
+            }
+            lq += 1
+        }
+        if partial {
+            let lk: u64 = 0
+            while lk < kv_tail.layers() {
+                let offs = kv_tail.offsets(id, lk)
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(sn.kv_tail).add(offs.0),
+                    std.ffi.Ptr.as_const(
+                        engine.hip.DevBuf.ptr(r.qsa_kc[lk]).add(tail_page * page_elems)
+                    ),
+                    page_elems,
+                    r.s
+                )
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(sn.kv_tail).add(offs.1),
+                    std.ffi.Ptr.as_const(
+                        engine.hip.DevBuf.ptr(r.qsa_vc[lk]).add(tail_page * page_elems)
+                    ),
+                    page_elems,
+                    r.s
+                )
+                lk += 1
+            }
+        }
+        match e.drafter {
+            .Some(dr) => engine.qwen.dflash.DFlash2Drafter.save_slot_rings(
+                dr,
+                ri,
+                slot,
+                sn.drafter,
+                id,
+                r.s
+            )
+            .None => {}
+        }
+        ri += 1
+    }
+    sync_all(e)
+    let pages = KvPool.pin_pages(mut e.kv, slot, full_pages)
+    let ple_history: Option<(i64, i64)> = match e.ple_hasher {
+        .Some(hashers) => .Some(hashers[slot].history())
+        .None => .None
+    }
+    e.snap.entries[id] = .Some(SnapshotEntry {
+        pos
+        idx_groups
+        pages
+        ple_history
+        drafter: e.drafter.is_some()
+    })
+    .Some(id)
+}
+
+/// Restore `slot` from snapshot entry `id`.
+pub fn QwenEngine.restore_snapshot(
+    mut e: QwenEngine,
+    slot: u64,
+    id: u64,
+) -> bool needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    assert slot < e.n_slots
+    if id >= e.snap.entries.len() {
+        return false
+    }
+    let has_entry = false
+    let snap_pos: u64 = 0
+    let snap_idx_groups: u64 = 0
+    let snap_pages: Vec<i32> = Vec.new()
+    let snap_ple_history: Option<(i64, i64)> = .None
+    let snap_drafter = false
+    match e.snap.entries[id] {
+        .Some(snap) => {
+            has_entry = true
+            snap_pos = snap.pos
+            snap_idx_groups = snap.idx_groups
+            snap_pages = snap.pages.clone()
+            snap_ple_history = snap.ple_history
+            snap_drafter = snap.drafter
+        }
+        .None => {}
+    }
+    if !has_entry {
+        return false
+    }
+    let partial = snap_pos % KV_PAGE_TOKENS != 0
+    if partial && e.kv.free.len() == 0 && !KvPool.slot_would_free_a_page(e.kv, slot) {
+        return false
+    }
+    sync_all(e)
+    let fresh = KvPool.restore_slot(mut e.kv, slot, snap_pages.view_of(), partial)
+    let pages_per_slot = e.kv.pages_per_slot
+    let row: Vec<i32> = Vec.filled(pages_per_slot, 0)
+    let row_len = e.kv.slot_pages[slot].len()
+    let kr: u64 = 0
+    while kr < row_len {
+        row[kr] = e.kv.slot_pages[slot][kr]
+        kr += 1
+    }
+    let idx_dim: u64 = 0
+    let max_groups: u64 = 0
+    match e.geom.attn {
+        .Qsa { idx_dim: d, .. } => {
+            idx_dim = d
+            max_groups = e.ranks[0].idx_groups
+        }
+        .DenseGqa => {}
+    }
+    let idx_groups = snap_idx_groups
+    let conv_ring = e.geom.gdn_conv_k - 1
+    let hc_dim = e.geom.hc_dim()
+    let ri: u64 = 0
+    while ri < e.ranks.len() {
+        let r: view RankState = e.ranks[ri]
+        let sn: view SnapRank = e.snap.ranks[ri]
+        engine.hip.set_device(r.dev)
+        let conv_slot = conv_ring * r.gdn_conv_dim
+        let kv_tail = KvTailPlan {
+            n_layers: r.n_full_layers
+            page_elems: KV_PAGE_TOKENS * r.hkv_local * e.geom.head_dim
+        }
+        let page_elems = kv_tail.page_elems()
+        engine.hip.DevBuf.upload_at(
+            r.kv_page_table,
+            slot * pages_per_slot,
+            row.view_of(),
+            r.s
+        )
+        let l: u64 = 0
+        while l < r.n_gdn_layers {
+            engine.hip.copy_d2d(
+                engine.hip.DevBuf.ptr(r.gdn_conv_states)
+                    .add((l * e.n_slots + slot) * conv_slot),
+                std.ffi.Ptr.as_const(
+                    engine.hip.DevBuf.ptr(sn.conv).add((id * r.n_gdn_layers + l) * conv_slot)
+                ),
+                conv_slot,
+                r.s
+            )
+            engine.hip.copy_d2d(
+                engine.hip.DevBuf.ptr(r.gdn_states)
+                    .add((l * e.n_slots + slot) * r.gdn_state_elems),
+                std.ffi.Ptr.as_const(
+                    engine.hip.DevBuf.ptr(sn.gdn).add((id * r.n_gdn_layers + l) * r.gdn_state_elems)
+                ),
+                r.gdn_state_elems,
+                r.s
+            )
+            l += 1
+        }
+        if e.geom.ple.is_some() {
+            engine.hip.copy_d2d(
+                engine.hip.DevBuf.ptr(r.ple_conv_state).add(slot * 9 * hc_dim),
+                std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(sn.ple_conv).add(id * 9 * hc_dim)),
+                9 * hc_dim,
+                r.s
+            )
+        }
+        let lq: u64 = 0
+        while lq < r.n_qsa_layers {
+            if r.idx_tail_elems > 0 {
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(r.idx_k_tail)
+                        .add((lq * e.n_slots + slot) * r.idx_tail_elems),
+                    std.ffi.Ptr.as_const(
+                        engine.hip.DevBuf.ptr(sn.idx_tail)
+                            .add((id * r.n_qsa_layers + lq) * r.idx_tail_elems)
+                    ),
+                    r.idx_tail_elems,
+                    r.s
+                )
+            }
+            if idx_groups > 0 {
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(r.idx_kc[lq]).add(slot * max_groups * idx_dim),
+                    std.ffi.Ptr.as_const(
+                        engine.hip.DevBuf.ptr(sn.idx_kc)
+                            .add((id * r.n_qsa_layers + lq) * max_groups * idx_dim)
+                    ),
+                    idx_groups * idx_dim,
+                    r.s
+                )
+            }
+            lq += 1
+        }
+        if fresh is .Some(p) {
+            let page = p.to_u64()
+            let lk: u64 = 0
+            while lk < kv_tail.layers() {
+                let offs = kv_tail.offsets(id, lk)
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(r.qsa_kc[lk]).add(page * page_elems),
+                    std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(sn.kv_tail).add(offs.0)),
+                    page_elems,
+                    r.s
+                )
+                engine.hip.copy_d2d(
+                    engine.hip.DevBuf.ptr(r.qsa_vc[lk]).add(page * page_elems),
+                    std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(sn.kv_tail).add(offs.1)),
+                    page_elems,
+                    r.s
+                )
+                lk += 1
+            }
+        }
+        if snap_drafter {
+            match e.drafter {
+                .Some(dr) => engine.qwen.dflash.DFlash2Drafter.restore_slot_rings(
+                    dr,
+                    ri,
+                    slot,
+                    sn.drafter,
+                    id,
+                    r.s
+                )
+                .None => {}
+            }
+        }
+        ri += 1
+    }
+    e.slot_pos[slot] = snap_pos
+    if snap_ple_history is .Some(ph) {
+        match std.mem.take(mut e.ple_hasher) {
+            .Some(hashers) => {
+                hashers[slot].set_history(ph.0, ph.1)
+                e.ple_hasher = .Some(hashers)
+            }
+            .None => {}
+        }
+    }
+    match e.pending_taps {
+        .Some(t) => if t.0 == slot { e.pending_taps = .None }
+        .None => {}
+    }
+    if slot == 0 {
+        e.prompt_len = .None
+    }
+    e.sample_cache.clear()
+    e.last_scored_rows = 0
+    sync_all(e)
+    true
+}
+
+/// Release snapshot entry `id`; the KV pages it was the last holder of return to the pool.
+pub fn QwenEngine.release_snapshot(
+    mut e: QwenEngine,
+    id: u64,
+) needs { engine.hip.HipRt } {
+    if id >= e.snap.entries.len() {
+        return
+    }
+    let entry = std.mem.take(mut e.snap.entries[id])
+    match entry {
+        .Some(se) => KvPool.unpin(mut e.kv, se.pages.view_of())
+        .None => {}
+    }
+}
+
+/// Tokens whose effects are in slot 0's state (the single-slot position).
+pub fn QwenEngine.pos(e: QwenEngine) -> u64 {
+    e.slot_pos[0]
+}
+
+// ---------------------------------------------------------------------------
+// Debug accessors (`#[cfg(test)]` in Rust).
+// ---------------------------------------------------------------------------
+
+pub fn QwenEngine.qsa_sel_debug(
+    e: view QwenEngine,
+    l: u64,
+    row: u64,
+) -> (Vec<i32>, i32) needs { engine.hip.HipRt, std.Unsafe } {
+    let budget: u64 = 0
+    let idx_group: u64 = 0
+    match e.geom.attn {
+        .Qsa { budget: bd, idx_group: ig, .. } => {
+            budget = bd
+            idx_group = ig
+        }
+        .DenseGqa => assert false
+    }
+    let idx_ngroups = budget / idx_group
+    let slot_key: u64 = 0
+    let i: u64 = 0
+    while i < l {
+        if e.geom.is_full_attn(i) {
+            slot_key += 1
+        }
+        i += 1
+    }
+    let r: view RankState = e.ranks[0]
+    engine.hip.set_device(r.dev)
+    let sel: Vec<i32> = Vec.filled(MAX_BATCH * idx_ngroups, 0)
+    let n: Vec<i32> = Vec.filled(MAX_BATCH, 0)
+    engine.hip.DevBuf.download(r.idx_sel[slot_key], mut sel, r.s)
+    engine.hip.DevBuf.download(r.idx_sel_n[slot_key], mut n, r.s)
+    engine.hip.sync(r.s)
+    let start = row * idx_ngroups
+    let out: Vec<i32> = Vec.with_capacity(idx_ngroups)
+    let j: u64 = 0
+    while j < idx_ngroups {
+        out.push(sel[start + j])
+        j += 1
+    }
+    (out, n[row])
+}
+
+pub fn QwenEngine.qsa_idx_kc_debug(
+    e: view QwenEngine,
+    l: u64,
+    n_groups: u64,
+) -> Vec<u16> needs { engine.hip.HipRt, std.Unsafe } {
+    let idx_dim: u64 = 0
+    match e.geom.attn {
+        .Qsa { idx_dim: d, .. } => idx_dim = d
+        .DenseGqa => assert false
+    }
+    let slot_key: u64 = 0
+    let i: u64 = 0
+    while i < l {
+        if e.geom.is_full_attn(i) {
+            slot_key += 1
+        }
+        i += 1
+    }
+    let r: view RankState = e.ranks[0]
+    engine.hip.set_device(r.dev)
+    let v: Vec<u16> = Vec.filled(n_groups * idx_dim, 0)
+    engine.hip.DevBuf.download(r.idx_kc[slot_key], mut v, r.s)
+    engine.hip.sync(r.s)
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Prefill, score, decode and sampling.
+// ---------------------------------------------------------------------------
+
+pub fn QwenEngine.prefill_chunks(
+    mut e: QwenEngine,
+    slot: u64,
+    tokens: [u32],
+    score_last: bool,
+    sample_k: engine.sched.SampleTopK,
+) -> Vec<u32>
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { EngineError }
+{
+    if tokens.is_empty() {
+        fail EngineError.Message { message: "prefill requires at least 1 token" }
+    }
+    let n_chunks = div_ceil_u64(tokens.len(), MAX_BATCH)
+    let last_am: Vec<u32> = Vec.new()
+    let ci: u64 = 0
+    while ci < n_chunks {
+        let start = ci * MAX_BATCH
+        let end = std.num.min(start + MAX_BATCH, tokens.len())
+        let head = if score_last && ci + 1 == n_chunks {
+            engine.qwen.forward.HeadMode.LastRow { sample_k }
+        } else {
+            engine.qwen.forward.HeadMode.None
+        }
+        let no_dumps = Dumps.disabled()
+        let res = engine.qwen.forward.forward_chunk_slot(
+            mut e,
+            slot,
+            tokens[start..end],
+            head,
+            mut no_dumps
+        )?
+        if score_last && ci + 1 == n_chunks {
+            last_am = res.0
+        }
+        ci += 1
+    }
+    if score_last && slot == 0 {
+        e.prompt_len = .None
+    }
+    last_am
+}
+
+pub fn QwenEngine.prefill(
+    mut e: QwenEngine,
+    tokens: [u32],
+) -> u32
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { EngineError }
+{
+    e.prompt_len = .Some(tokens.len())
+    let am = QwenEngine.prefill_chunks(
+        mut e,
+        0,
+        tokens,
+        true,
+        engine.sched.SampleTopK.None
+    )?
+    if am.is_empty() {
+        fail EngineError.Message { message: "empty argmax from final prefill chunk" }
+    }
+    am[am.len() - 1]
+}
+
+pub fn QwenEngine.score(
+    mut e: QwenEngine,
+    tokens: [u32],
+) -> (f64, u64)
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { EngineError }
+{
+    if tokens.len() < 2 {
+        fail EngineError.Message { message: "score requires at least 2 tokens" }
+    }
+    QwenEngine.reset(mut e)
+    e.prompt_len = .Some(tokens.len())
+    let vocab = e.geom.vocab
+    let total_nll: f64 = 0.0
+    let count: u64 = 0
+    let off: u64 = 0
+    while off < tokens.len() {
+        let end = std.num.min(off + MAX_BATCH, tokens.len())
+        let no_dumps = Dumps.disabled()
+        let res = engine.qwen.forward.forward_chunk(
+            mut e,
+            tokens[off..end],
+            true,
+            mut no_dumps
+        )?
+        let logits = res.1
+        let t: u64 = 0
+        while t < end - off {
+            let global_t = off + t
+            if global_t + 1 >= tokens.len() {
+                break
+            }
+            let max_l: f32 = std.f32.NEG_INFINITY
+            let j: u64 = 0
+            while j < vocab {
+                max_l = std.f32.max(max_l, logits[t * vocab + j])
+                j += 1
+            }
+            let sum_exp: f64 = 0.0
+            let j2: u64 = 0
+            while j2 < vocab {
+                sum_exp += std.f64.exp((logits[t * vocab + j2] - max_l).to_f64())
+                j2 += 1
+            }
+            let target = tokens[global_t + 1].to_u64()
+            let lp = (logits[t * vocab + target] - max_l).to_f64() - std.f64.ln(sum_exp)
+            total_nll -= lp
+            count += 1
+            t += 1
+        }
+        off = end
+    }
+    (total_nll / count.to_f64(), count)
+}
+
+/// B=1 decode step with in-kernel state commit.
+pub fn QwenEngine.decode_one(
+    mut e: QwenEngine,
+    token: u32,
+    sample_k: engine.sched.SampleTopK,
+) -> u32
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { EngineError }
+{
+    let no_dumps = Dumps.disabled()
+    let res = engine.qwen.forward.forward_chunk_with_head(
+        mut e,
+        [token],
+        engine.qwen.forward.HeadMode.LastRow { sample_k },
+        mut no_dumps
+    )?
+    if res.0.is_empty() {
+        fail EngineError.Message { message: "decode step scored no rows" }
+    }
+    res.0[0]
+}
+
+/// Batched decode: one row per slot, committed in-kernel, returning the argmax per row.
+pub fn QwenEngine.decode_rows(
+    mut e: QwenEngine,
+    rows: [Row],
+    sample_k: engine.sched.SampleTopK,
+) -> Vec<u32>
+    needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe, std.sys.Env }
+    fails { EngineError }
+{
+    let no_dumps = Dumps.disabled()
+    let res = engine.qwen.forward.forward_rows(
+        mut e,
+        rows,
+        engine.qwen.forward.HeadMode.AllRows { want_logits: false, sample_k },
+        engine.qwen.forward.ForwardControl { commit: true, capture_taps: false },
+        mut no_dumps
+    )?
+    let i: u64 = 0
+    while i < rows.len() {
+        e.slot_pos[rows[i].slot] += 1
+        i += 1
+    }
+    res.0
+}
+
+priv fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let left = std.f32.to_bits(a).to_i32()
+    let right = std.f32.to_bits(b).to_i32()
+    let left_key = left ^ ((left >> 31).to_u32() >> 1).to_i32()
+    let right_key = right ^ ((right >> 31).to_u32() >> 1).to_i32()
+    if left_key < right_key {
+        return .Less
+    }
+    if left_key > right_key {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Sample one token for `row` from the per-rank top-K candidates downloaded with the last
+/// scored forward (or a single-row GPU reduction when the last forward ran without pre-batched
+/// sampling).
+pub fn QwenEngine.sample_row_gpu(
+    e: view QwenEngine,
+    row: u64,
+    params: engine.sampler.SampleParams,
+    mut rng: engine.sampler.Rng,
+) -> Option<u32> needs { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } {
+    assert row < e.last_scored_rows
+    if params.top_k > SAMPLE_K_MAX {
+        return .None
+    }
+    let k_req = if params.top_k > 0 {
+        std.num.min(params.top_k, e.geom.vocab)
+    } else {
+        std.num.min(SAMPLE_K_MAX, e.geom.vocab)
+    }
+    if k_req == 0 {
+        return .None
+    }
+
+    let merged: Vec<(u32, f32)> = Vec.with_capacity(e.ranks.len() * k_req)
+    let shard_stats: Vec<(f64, f64)> = Vec.with_capacity(e.ranks.len())
+
+    let cache_ready = e.sample_cache.len() == e.ranks.len()
+    if cache_ready {
+        let i: u64 = 0
+        while i < e.ranks.len() {
+            let c: view RankTopK = e.sample_cache[i]
+            let r: view RankState = e.ranks[i]
+            let need_k = std.num.min(k_req, r.w.vocab_n)
+            if !(c.k_shard >= need_k
+                && (row + 1) * c.k_shard <= c.ids.len()
+                && (row + 1) * 2 <= c.stats.len())
+            {
+                cache_ready = false
+            }
+            i += 1
+        }
+    }
+
+    if cache_ready {
+        let i: u64 = 0
+        while i < e.sample_cache.len() {
+            let c: view RankTopK = e.sample_cache[i]
+            let k = c.k_shard
+            let j: u64 = 0
+            while j < k {
+                let id = c.ids[row * k + j]
+                if id >= 0 && id.to_u64() < e.geom.vocab {
+                    merged.push((id.to_u32(), c.vals[row * k + j]))
+                }
+                j += 1
+            }
+            shard_stats.push((c.stats[2 * row].to_f64(), c.stats[2 * row + 1].to_f64()))
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < e.ranks.len() {
+            let r: view RankState = e.ranks[i]
+            let k_shard = std.num.min(k_req, r.w.vocab_n)
+            engine.hip.set_device(r.dev)
+            let row_ptr = engine.hip.DevBuf.ptr(r.logits).add(row * r.w.vocab_n)
+            engine.hip.abi.KernelsAbi.fk_sample_topk_shard(
+                r.s,
+                oc(row_ptr),
+                r.w.vocab_n.to_i32(),
+                r.w.vocab0.to_i32(),
+                k_shard.to_i32(),
+                om(r.sample_part_i.ptr()),
+                om(r.sample_part_v.ptr()),
+                om(r.sample_part_stats.ptr()),
+                om(r.sample_out_i.ptr()),
+                om(r.sample_out_v.ptr()),
+                om(r.sample_out_stats.ptr()),
+                1
+            )
+            i += 1
+        }
+        let i2: u64 = 0
+        while i2 < e.ranks.len() {
+            let r: view RankState = e.ranks[i2]
+            let k_shard = std.num.min(k_req, r.w.vocab_n)
+            engine.hip.set_device(r.dev)
+            let ids: Vec<i32> = Vec.filled(k_shard, 0)
+            let vals: Vec<f32> = Vec.filled(k_shard, 0.0)
+            let stats: Vec<f32> = Vec.filled(2, 0.0)
+            engine.hip.DevBuf.download(r.sample_out_i, mut ids, r.s)
+            engine.hip.DevBuf.download(r.sample_out_v, mut vals, r.s)
+            engine.hip.DevBuf.download(r.sample_out_stats, mut stats, r.s)
+            engine.hip.sync(r.s)
+            shard_stats.push((stats[0].to_f64(), stats[1].to_f64()))
+            let j: u64 = 0
+            while j < k_shard {
+                let id = ids[j]
+                if id >= 0 && id.to_u64() < e.geom.vocab {
+                    merged.push((id.to_u32(), vals[j]))
+                }
+                j += 1
+            }
+            i2 += 1
+        }
+    }
+
+    merged.sort_by({ a, b => {
+        let c = f32_total_cmp(b.1, a.1)
+        if c is .Equal {
+            cmp_u32(a.0, b.0)
+        } else {
+            c
+        }
+    } })
+    merged.truncate(k_req)
+
+    let global_max: f64 = std.f64.NEG_INFINITY
+    for item in shard_stats {
+        if item.0 > global_max {
+            global_max = item.0
+        }
+    }
+    let global_sum_exp: f64 = 0.0
+    if std.f64.is_finite(global_max) {
+        for item in shard_stats {
+            if std.f64.is_finite(item.0) {
+                global_sum_exp += item.1 * std.f64.exp(item.0 - global_max)
+            }
+        }
+    }
+
+    engine.sampler.sample_from_top_candidates(
+        merged.view_of(),
+        global_max,
+        global_sum_exp,
+        params,
+        mut rng
+    )
+}

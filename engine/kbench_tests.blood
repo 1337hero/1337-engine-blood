@@ -1,0 +1,70 @@
+namespace engine.kbench
+
+// Port of the `#[cfg(test)]` block of 1337-engine's `src/kbench.rs`, plus one device-free parity
+// test over the deterministic routing that the Rust reference binary prints. The test bodies live
+// in the module's own namespace so the `priv report_control` oracle gate is reachable, and the
+// printing test wraps its work in `provide { std.sys.Host }` because a `test` cannot carry `needs`.
+
+/// `report_control(..).is_ok()`: did the control clear the oracle gate?
+priv fn control_is_ok(name: str, snr: f64, max_abs: f64) -> bool needs { std.sys.Stdio } {
+    match try report_control(name, snr, max_abs) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+test "a_control_that_clears_the_gate_is_a_failure" {
+    provide { std.sys.Host } {
+        assert control_is_ok("clean_weights", 60.0, 0.0) == false
+        assert control_is_ok("broken_weights", 12.0, 1.0)
+        assert control_is_ok("exploded", std.f64.NAN, std.f64.NAN)
+    }
+}
+
+/// The routing `scan_seeds` reports must match the Rust reference binary:
+/// `1337-engine kbench --scan-seeds 3` prints these rows, then the quantile summary. Pinning them
+/// keeps `make_routing`'s RNG draw order, swap pattern and stable expert sort honest without a
+/// GPU.
+test "make_routing_matches_the_rust_seed_scan" {
+    let rows: Vec<str> = Vec.new<str>()
+    let groups: Vec<u64> = Vec.new<u64>()
+    let seed: u64 = 0
+    while seed < 3 {
+        let r = make_routing(16, seed)
+        let hist: Vec<u64> = Vec.filled<u64>(3, 0)
+        for c in r.grp_cnt {
+            let idx = std.num.min((c - 1).to_u64(), 2)
+            hist[idx] = hist[idx] + 1
+        }
+        let max_cnt: u64 = 0
+        for c in r.grp_cnt {
+            if c.to_u64() > max_cnt {
+                max_cnt = c.to_u64()
+            }
+        }
+        let n_groups = r.n_groups
+        let c1 = hist[0]
+        let c2 = hist[1]
+        let c3 = hist[2]
+        rows.push("${seed}\t${n_groups}\t${c1}\t${c2}\t${c3}\t${max_cnt}")
+        groups.push(n_groups)
+        seed += 1
+    }
+    let expected: [str; 3] = [
+        "0\t96\t70\t20\t6\t3",
+        "1\t96\t70\t20\t6\t3",
+        "2\t98\t73\t20\t5\t3"
+    ]
+    let i: u64 = 0
+    while i < 3 {
+        assert rows[i] == expected[i]
+        i += 1
+    }
+    groups.sort_u64()
+    let p50 = quantile(groups.view_of(), 0.5)
+    let p75 = quantile(groups.view_of(), 0.75)
+    let p90 = quantile(groups.view_of(), 0.9)
+    let lo = groups[0]
+    let hi = groups[2]
+    assert "n_groups: min=${lo} p50=${p50} p75=${p75} p90=${p90} max=${hi}" == "n_groups: min=96 p50=96 p75=98 p90=98 max=98"
+}

@@ -1,0 +1,285 @@
+namespace engine.sampler
+
+// Host-side token sampling: top-k -> top-p -> min-p -> temperature, then a seeded draw.
+// Temperature 0 is greedy and never reaches this module (the argmax runs on the card).
+
+@derive(Copy)
+pub struct SampleParams {
+    pub temperature: f32
+    pub top_k: u64
+    pub top_p: f32
+    pub min_p: f32
+    pub seed: u64
+}
+
+pub fn SampleParams.greedy(p: SampleParams) -> bool {
+    p.temperature <= 0.0 || p.top_k == 1
+}
+
+/// SplitMix64: tiny, seedable, good enough for sampling.
+@derive(Copy)
+pub struct Rng {
+    state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+// Rust's `Rng::next_f64` is module-private; a priv free function is reachable from the sibling
+// test file (a priv companion is file-local).
+priv fn next_f64(mut r: Rng) -> f64 {
+    r.state = std.u64.wrapping_add(r.state, 0x9E37_79B9_7F4A_7C15)
+    let z0 = r.state
+    let z1 = std.u64.wrapping_mul(z0 ^ (z0 >> 30), 0xBF58_476D_1CE4_E5B9)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27), 0x94D0_49BB_1331_11EB)
+    let bits = (z2 ^ (z2 >> 31)) >> 11
+    let one: u64 = 1
+    bits.to_f64() / (one << 53).to_f64()
+}
+
+/// Rust's `f32::total_cmp`: -0.0 < +0.0 and every NaN past the infinities.
+priv fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let left = std.f32.to_bits(a).to_i32()
+    let right = std.f32.to_bits(b).to_i32()
+    let left_key = left ^ ((left >> 31).to_u32() >> 1).to_i32()
+    let right_key = right ^ ((right >> 31).to_u32() >> 1).to_i32()
+    if left_key < right_key {
+        return .Less
+    }
+    if left_key > right_key {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Descending logit, then ascending token id: the comparator both sampling paths sort with.
+priv fn candidate_order(a: (u32, f32), b: (u32, f32)) -> Ordering {
+    f32_total_cmp(b.1, a.1).then(a.0.cmp(b.0))
+}
+
+priv fn softmax(cand: [(u32, f32)], t: f32) -> Vec<f64> {
+    let max = cand[0].1.to_f64()
+    let weights: Vec<f64> = []
+    for item in cand {
+        weights.push(std.f64.exp((item.1.to_f64() - max) / t.to_f64()))
+    }
+    let total: f64 = 0.0
+    for w in weights {
+        total += w
+    }
+    let probs: Vec<f64> = []
+    for w in weights {
+        probs.push(w / total)
+    }
+    probs
+}
+
+// How many leading candidates survive top-p then min-p, from their temperature-1 probabilities.
+priv fn keep_count(probs: [f64], total: u64, top_p: f32, min_p: f32) -> u64 {
+    let keep = total
+    if top_p < 1.0 {
+        let cum: f64 = 0.0
+        let i: u64 = 0
+        while i < probs.len() {
+            cum += probs[i]
+            if cum >= top_p.to_f64() {
+                keep = i + 1
+                break
+            }
+            i += 1
+        }
+    }
+    if min_p > 0.0 {
+        let floor_w = probs[0] * min_p.to_f64()
+        let n: u64 = 0
+        while n < probs.len() && probs[n] >= floor_w {
+            n += 1
+        }
+        keep = std.num.min(keep, if n < 1 { 1 } else { n })
+    }
+    keep
+}
+
+pub fn sample(logits: [f32], p: SampleParams, mut rng: Rng) -> u32 {
+    let k = if p.top_k == 0 { logits.len() } else { std.num.min(p.top_k, logits.len()) }
+    let cand: Vec<(u32, f32)> = []
+    let i: u64 = 0
+    while i < logits.len() {
+        cand.push((i.to_u32(), logits[i]))
+        i += 1
+    }
+    // Rust runs select_nth_unstable_by(k - 1) then truncate(k) before sorting the survivors;
+    // the comparator is a strict total order, so sorting everything and truncating keeps the
+    // same k candidates.
+    cand.sort_by { a, b => candidate_order(a, b) }
+    cand.truncate(k)
+
+    let probs = softmax(cand.view_of(), 1.0)
+    let keep = keep_count(probs.view_of(), cand.len(), p.top_p, p.min_p)
+    cand.truncate(keep)
+
+    probs = softmax(cand.view_of(), p.temperature)
+    let r = next_f64(mut rng)
+    let cum: f64 = 0.0
+    let j: u64 = 0
+    while j < cand.len() {
+        cum += probs[j]
+        if r < cum {
+            return cand[j].0
+        }
+        j += 1
+    }
+    cand[cand.len() - 1].0
+}
+
+/// Sample from descending top-`K` `(token_id, logit)` candidates plus exact full-vocabulary
+/// `(global_max, global_sum_exp)` computed on GPU. Returns `None` without advancing `rng` if
+/// `top_k == 0` and neither `top_p` nor `min_p` finishes inside `cand`, letting the caller fall
+/// back cleanly to full-vocabulary sampling.
+pub fn sample_from_top_candidates(
+    cand: [(u32, f32)],
+    global_max: f64,
+    global_sum_exp: f64,
+    p: SampleParams,
+    mut rng: Rng,
+) -> Option<u32> {
+    if cand.len() == 0 {
+        return .None
+    }
+    if p.greedy() {
+        return .Some(cand[0].0)
+    }
+
+    let keep: u64 = if p.top_k > 0 {
+        let kk = std.num.min(p.top_k, cand.len())
+        let probs = softmax(cand[0..kk], 1.0)
+        keep_count(probs.view_of(), kk, p.top_p, p.min_p)
+    } else {
+        if !std.f64.is_finite(global_sum_exp) || !(global_sum_exp > 0.0) {
+            return .None
+        }
+        let probs: Vec<f64> = []
+        for item in cand {
+            probs.push(std.f64.exp(item.1.to_f64() - global_max) / global_sum_exp)
+        }
+
+        let keep_p: Option<u64> = .None
+        if p.top_p < 1.0 {
+            let cum: f64 = 0.0
+            let i: u64 = 0
+            while i < probs.len() {
+                cum += probs[i]
+                if cum >= p.top_p.to_f64() {
+                    keep_p = .Some(i + 1)
+                    break
+                }
+                i += 1
+            }
+        }
+        let keep_m: Option<u64> = .None
+        if p.min_p > 0.0 {
+            let floor_w = probs[0] * p.min_p.to_f64()
+            if probs[probs.len() - 1] < floor_w {
+                let n: u64 = 0
+                while n < probs.len() && probs[n] >= floor_w {
+                    n += 1
+                }
+                keep_m = .Some(if n < 1 { 1 } else { n })
+            }
+        }
+        match (keep_p, keep_m) {
+            (.Some(a), .Some(b)) => std.num.min(a, b)
+            (.Some(a), .None) => a
+            (.None, .Some(b)) => b
+            (.None, .None) => return .None
+        }
+    }
+
+    let kept = cand[0..keep]
+    let max = kept[0].1.to_f64()
+    let t = p.temperature.to_f64()
+    let weights: Vec<f64> = []
+    for item in kept {
+        weights.push(std.f64.exp((item.1.to_f64() - max) / t))
+    }
+    let total: f64 = 0.0
+    for w in weights {
+        total += w
+    }
+    let r = next_f64(mut rng)
+    let cum: f64 = 0.0
+    let i: u64 = 0
+    while i < kept.len() {
+        cum += weights[i] / total
+        if r < cum {
+            return .Some(kept[i].0)
+        }
+        i += 1
+    }
+    .Some(kept[kept.len() - 1].0)
+}
+
+/// A generated token's log-probability under the model's own distribution (temperature 1,
+/// nothing truncated), with the most likely alternatives in descending order.
+@derive(Eq)
+pub struct TokenLogprob {
+    pub token: u32
+    pub logprob: f32
+    pub top: Vec<(u32, f32)>
+}
+
+priv fn logprob_of(v: f32, log_z: f64) -> f32 {
+    (v.to_f64() - log_z).to_f32()
+}
+
+/// Score `token` against the full-vocabulary `logits` it was chosen from and list the `top_n`
+/// most likely tokens. Equal logits keep vocabulary order.
+pub fn token_logprob(logits: [f32], token: u32, top_n: u64) -> TokenLogprob {
+    let max: f32 = std.f32.NEG_INFINITY
+    for v in logits {
+        max = std.f32.max(max, v)
+    }
+    let max_f = max.to_f64()
+    let sum: f64 = 0.0
+    for v in logits {
+        sum += std.f64.exp(v.to_f64() - max_f)
+    }
+    let log_z = max_f + std.f64.ln(sum)
+
+    // Rust reserves top_n + 1 slots; the wrapping add matches its release-mode arithmetic.
+    let top: Vec<(u32, f32)> = Vec.with_capacity(std.u64.wrapping_add(top_n, 1))
+    if top_n > 0 {
+        let i: u64 = 0
+        while i < logits.len() {
+            let v = logits[i]
+            let beats_last = top.len() > 0 && v > top[top.len() - 1].1
+            if top.len() < top_n || beats_last {
+                let at: u64 = 0
+                while at < top.len() && top[at].1 >= v {
+                    at += 1
+                }
+                // Insert without Vec.insert's NotFound failure: append a slot, shift the tail
+                // right, then write the new entry.
+                top.push((i.to_u32(), v))
+                let j = top.len() - 1
+                while j > at {
+                    top[j] = top[j - 1]
+                    j -= 1
+                }
+                top[at] = (i.to_u32(), v)
+                top.truncate(top_n)
+            }
+            i += 1
+        }
+    }
+    let scored: Vec<(u32, f32)> = []
+    for item in top {
+        scored.push((item.0, logprob_of(item.1, log_z)))
+    }
+    TokenLogprob {
+        token,
+        logprob: logprob_of(logits[token.to_u64()], log_z),
+        top: scored,
+    }
+}

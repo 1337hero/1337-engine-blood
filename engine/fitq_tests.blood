@@ -1,0 +1,396 @@
+namespace engine.fitq
+
+priv const VALID_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"x":{"kind":"exact","dtype":"U8","layer":-1,"role":"meta","shape":[4],"parts":{"data":[0,4]}}}}"#
+priv const BAD_SPAN_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"x":{"kind":"exact","dtype":"U8","layer":-1,"role":"meta","shape":[4],"parts":{"data":[64,4]}}}}"#
+priv const JSON_VERSION_HEADER: str = r#"{"format":"FITQ","version":2,"meta":{},"tensors":{}}"#
+priv const PAYLOAD_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"exact":{"kind":"exact","dtype":"U8","layer":0,"role":"weight","shape":[4],"parts":{"data":[0,4]}},"signs":{"kind":"signs","n":32,"block":1,"layer":0,"role":"weight","shape":[32],"parts":{"bits":[0,4]}}}}"#
+priv const SHORT_SIGNS_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"signs":{"kind":"signs","n":64,"block":1,"layer":0,"role":"weight","shape":[64],"parts":{"bits":[0,4]}}}}"#
+priv const I64_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"numbers":{"kind":"exact","dtype":"I64","layer":0,"role":"weight","shape":[1],"parts":{"data":[0,8]}}}}"#
+priv const INT8_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"table":{"kind":"int8row","layer":0,"role":"weight","shape":[1,2],"parts":{"scale":[0,2],"u8":[0,2]}}}}"#
+priv const PACKEDROW_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"packed":{"kind":"packedrow","code":"t2","unit":0.5,"layer":0,"role":"weight","shape":[1,4],"parts":{"scale":[0,2],"streams":[64,4]}}}}"#
+priv const PLAIN8_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"plain":{"kind":"plain8","rot_in":1,"rot_out":1,"layer":0,"role":"weight","shape":[1,2],"parts":{"s_row":[0,2],"u8":[64,2]}}}}"#
+priv const PACKED_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"packed":{"kind":"packed","code":"t2","unit":0.5,"rot_in":1,"rot_out":1,"layer":0,"role":"weight","shape":[16,16],"parts":{"s_row":[0,32],"streams":[64,64]}}}}"#
+priv const ROT_PLAIN8_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"plain":{"kind":"plain8","rot_in":2,"rot_out":1,"sign_in":"signs","layer":0,"role":"weight","shape":[2,2],"parts":{"s_row":[0,4],"u8":[64,4]}},"signs":{"kind":"signs","n":2,"block":1,"layer":0,"role":"weight","shape":[2],"parts":{"bits":[128,1]}}}}"#
+priv const TABLE8_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"table":{"kind":"int8row","layer":0,"role":"weight","shape":[2,2],"parts":{"scale":[0,4],"u8":[64,4]}}}}"#
+priv const PACKEDROW_TABLE_HEADER: str = r#"{"format":"FITQ","version":1,"meta":{},"tensors":{"table":{"kind":"packedrow","code":"t2","unit":0.5,"layer":0,"role":"weight","shape":[2,4],"parts":{"scale":[0,4],"streams":[64,8]}}}}"#
+
+priv const EXPECTED_E4M3: [u32; 256] = [
+    0x00000000, 0x3b000000, 0x3b800000, 0x3bc00000, 0x3c000000, 0x3c200000, 0x3c400000, 0x3c600000,
+    0x3c800000, 0x3c900000, 0x3ca00000, 0x3cb00000, 0x3cc00000, 0x3cd00000, 0x3ce00000, 0x3cf00000,
+    0x3d000000, 0x3d100000, 0x3d200000, 0x3d300000, 0x3d400000, 0x3d500000, 0x3d600000, 0x3d700000,
+    0x3d800000, 0x3d900000, 0x3da00000, 0x3db00000, 0x3dc00000, 0x3dd00000, 0x3de00000, 0x3df00000,
+    0x3e000000, 0x3e100000, 0x3e200000, 0x3e300000, 0x3e400000, 0x3e500000, 0x3e600000, 0x3e700000,
+    0x3e800000, 0x3e900000, 0x3ea00000, 0x3eb00000, 0x3ec00000, 0x3ed00000, 0x3ee00000, 0x3ef00000,
+    0x3f000000, 0x3f100000, 0x3f200000, 0x3f300000, 0x3f400000, 0x3f500000, 0x3f600000, 0x3f700000,
+    0x3f800000, 0x3f900000, 0x3fa00000, 0x3fb00000, 0x3fc00000, 0x3fd00000, 0x3fe00000, 0x3ff00000,
+    0x40000000, 0x40100000, 0x40200000, 0x40300000, 0x40400000, 0x40500000, 0x40600000, 0x40700000,
+    0x40800000, 0x40900000, 0x40a00000, 0x40b00000, 0x40c00000, 0x40d00000, 0x40e00000, 0x40f00000,
+    0x41000000, 0x41100000, 0x41200000, 0x41300000, 0x41400000, 0x41500000, 0x41600000, 0x41700000,
+    0x41800000, 0x41900000, 0x41a00000, 0x41b00000, 0x41c00000, 0x41d00000, 0x41e00000, 0x41f00000,
+    0x42000000, 0x42100000, 0x42200000, 0x42300000, 0x42400000, 0x42500000, 0x42600000, 0x42700000,
+    0x42800000, 0x42900000, 0x42a00000, 0x42b00000, 0x42c00000, 0x42d00000, 0x42e00000, 0x42f00000,
+    0x43000000, 0x43100000, 0x43200000, 0x43300000, 0x43400000, 0x43500000, 0x43600000, 0x43700000,
+    0x43800000, 0x43900000, 0x43a00000, 0x43b00000, 0x43c00000, 0x43d00000, 0x43e00000, 0x7fc00000,
+    0x80000000, 0xbb000000, 0xbb800000, 0xbbc00000, 0xbc000000, 0xbc200000, 0xbc400000, 0xbc600000,
+    0xbc800000, 0xbc900000, 0xbca00000, 0xbcb00000, 0xbcc00000, 0xbcd00000, 0xbce00000, 0xbcf00000,
+    0xbd000000, 0xbd100000, 0xbd200000, 0xbd300000, 0xbd400000, 0xbd500000, 0xbd600000, 0xbd700000,
+    0xbd800000, 0xbd900000, 0xbda00000, 0xbdb00000, 0xbdc00000, 0xbdd00000, 0xbde00000, 0xbdf00000,
+    0xbe000000, 0xbe100000, 0xbe200000, 0xbe300000, 0xbe400000, 0xbe500000, 0xbe600000, 0xbe700000,
+    0xbe800000, 0xbe900000, 0xbea00000, 0xbeb00000, 0xbec00000, 0xbed00000, 0xbee00000, 0xbef00000,
+    0xbf000000, 0xbf100000, 0xbf200000, 0xbf300000, 0xbf400000, 0xbf500000, 0xbf600000, 0xbf700000,
+    0xbf800000, 0xbf900000, 0xbfa00000, 0xbfb00000, 0xbfc00000, 0xbfd00000, 0xbfe00000, 0xbff00000,
+    0xc0000000, 0xc0100000, 0xc0200000, 0xc0300000, 0xc0400000, 0xc0500000, 0xc0600000, 0xc0700000,
+    0xc0800000, 0xc0900000, 0xc0a00000, 0xc0b00000, 0xc0c00000, 0xc0d00000, 0xc0e00000, 0xc0f00000,
+    0xc1000000, 0xc1100000, 0xc1200000, 0xc1300000, 0xc1400000, 0xc1500000, 0xc1600000, 0xc1700000,
+    0xc1800000, 0xc1900000, 0xc1a00000, 0xc1b00000, 0xc1c00000, 0xc1d00000, 0xc1e00000, 0xc1f00000,
+    0xc2000000, 0xc2100000, 0xc2200000, 0xc2300000, 0xc2400000, 0xc2500000, 0xc2600000, 0xc2700000,
+    0xc2800000, 0xc2900000, 0xc2a00000, 0xc2b00000, 0xc2c00000, 0xc2d00000, 0xc2e00000, 0xc2f00000,
+    0xc3000000, 0xc3100000, 0xc3200000, 0xc3300000, 0xc3400000, 0xc3500000, 0xc3600000, 0xc3700000,
+    0xc3800000, 0xc3900000, 0xc3a00000, 0xc3b00000, 0xc3c00000, 0xc3d00000, 0xc3e00000, 0x7fc00000
+]
+priv const EXPECTED_E5M2: [u32; 256] = [
+    0x00000000, 0x37800000, 0x38000000, 0x38400000, 0x38800000, 0x38a00000, 0x38c00000, 0x38e00000,
+    0x39000000, 0x39200000, 0x39400000, 0x39600000, 0x39800000, 0x39a00000, 0x39c00000, 0x39e00000,
+    0x3a000000, 0x3a200000, 0x3a400000, 0x3a600000, 0x3a800000, 0x3aa00000, 0x3ac00000, 0x3ae00000,
+    0x3b000000, 0x3b200000, 0x3b400000, 0x3b600000, 0x3b800000, 0x3ba00000, 0x3bc00000, 0x3be00000,
+    0x3c000000, 0x3c200000, 0x3c400000, 0x3c600000, 0x3c800000, 0x3ca00000, 0x3cc00000, 0x3ce00000,
+    0x3d000000, 0x3d200000, 0x3d400000, 0x3d600000, 0x3d800000, 0x3da00000, 0x3dc00000, 0x3de00000,
+    0x3e000000, 0x3e200000, 0x3e400000, 0x3e600000, 0x3e800000, 0x3ea00000, 0x3ec00000, 0x3ee00000,
+    0x3f000000, 0x3f200000, 0x3f400000, 0x3f600000, 0x3f800000, 0x3fa00000, 0x3fc00000, 0x3fe00000,
+    0x40000000, 0x40200000, 0x40400000, 0x40600000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000,
+    0x41000000, 0x41200000, 0x41400000, 0x41600000, 0x41800000, 0x41a00000, 0x41c00000, 0x41e00000,
+    0x42000000, 0x42200000, 0x42400000, 0x42600000, 0x42800000, 0x42a00000, 0x42c00000, 0x42e00000,
+    0x43000000, 0x43200000, 0x43400000, 0x43600000, 0x43800000, 0x43a00000, 0x43c00000, 0x43e00000,
+    0x44000000, 0x44200000, 0x44400000, 0x44600000, 0x44800000, 0x44a00000, 0x44c00000, 0x44e00000,
+    0x45000000, 0x45200000, 0x45400000, 0x45600000, 0x45800000, 0x45a00000, 0x45c00000, 0x45e00000,
+    0x46000000, 0x46200000, 0x46400000, 0x46600000, 0x46800000, 0x46a00000, 0x46c00000, 0x46e00000,
+    0x47000000, 0x47200000, 0x47400000, 0x47600000, 0x7f800000, 0x7fc00000, 0x7fc00000, 0x7fc00000,
+    0x80000000, 0xb7800000, 0xb8000000, 0xb8400000, 0xb8800000, 0xb8a00000, 0xb8c00000, 0xb8e00000,
+    0xb9000000, 0xb9200000, 0xb9400000, 0xb9600000, 0xb9800000, 0xb9a00000, 0xb9c00000, 0xb9e00000,
+    0xba000000, 0xba200000, 0xba400000, 0xba600000, 0xba800000, 0xbaa00000, 0xbac00000, 0xbae00000,
+    0xbb000000, 0xbb200000, 0xbb400000, 0xbb600000, 0xbb800000, 0xbba00000, 0xbbc00000, 0xbbe00000,
+    0xbc000000, 0xbc200000, 0xbc400000, 0xbc600000, 0xbc800000, 0xbca00000, 0xbcc00000, 0xbce00000,
+    0xbd000000, 0xbd200000, 0xbd400000, 0xbd600000, 0xbd800000, 0xbda00000, 0xbdc00000, 0xbde00000,
+    0xbe000000, 0xbe200000, 0xbe400000, 0xbe600000, 0xbe800000, 0xbea00000, 0xbec00000, 0xbee00000,
+    0xbf000000, 0xbf200000, 0xbf400000, 0xbf600000, 0xbf800000, 0xbfa00000, 0xbfc00000, 0xbfe00000,
+    0xc0000000, 0xc0200000, 0xc0400000, 0xc0600000, 0xc0800000, 0xc0a00000, 0xc0c00000, 0xc0e00000,
+    0xc1000000, 0xc1200000, 0xc1400000, 0xc1600000, 0xc1800000, 0xc1a00000, 0xc1c00000, 0xc1e00000,
+    0xc2000000, 0xc2200000, 0xc2400000, 0xc2600000, 0xc2800000, 0xc2a00000, 0xc2c00000, 0xc2e00000,
+    0xc3000000, 0xc3200000, 0xc3400000, 0xc3600000, 0xc3800000, 0xc3a00000, 0xc3c00000, 0xc3e00000,
+    0xc4000000, 0xc4200000, 0xc4400000, 0xc4600000, 0xc4800000, 0xc4a00000, 0xc4c00000, 0xc4e00000,
+    0xc5000000, 0xc5200000, 0xc5400000, 0xc5600000, 0xc5800000, 0xc5a00000, 0xc5c00000, 0xc5e00000,
+    0xc6000000, 0xc6200000, 0xc6400000, 0xc6600000, 0xc6800000, 0xc6a00000, 0xc6c00000, 0xc6e00000,
+    0xc7000000, 0xc7200000, 0xc7400000, 0xc7600000, 0xff800000, 0x7fc00000, 0x7fc00000, 0x7fc00000
+]
+
+priv fn fixture_payload(header: str, payload: [u8]) -> Vec<u8> {
+    let raw_len = header.len()
+    let used = 16 + raw_len
+    let remainder = used % 64
+    let payload_offset = if remainder == 0 { used } else { used + (64 - remainder) }
+    let h_len = payload_offset - 16
+    let out = std.bytes.Bytes.with_capacity(payload_offset + payload.len())
+    out.push_bytes(b"FITQ")
+    out.push_u32_le(1)
+    out.push_u64_le(h_len)
+    out.push_str(header)
+    for _ in raw_len..h_len {
+        out.push_byte(' ')
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fixture(header: str) -> Vec<u8> {
+    fixture_payload(header, [1, 2, 3, 4])
+}
+
+test "valid FITQ file and single-file directory inspect" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-valid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model = tmp.join("model.fitq")?
+        std.sys.Fs.write(model, fixture(VALID_HEADER))?
+        let fq = Fitq.open(model)?
+        assert fq.tensors.len() == 1
+        let direct = inspect(model)?
+        assert direct.contains("1 tensors")
+        assert direct.contains("exact")
+        std.sys.Fs.write(tmp.join("notes.txt")?, std.bytes.of_str("not a checkpoint"))?
+        let directory = inspect(tmp.path())?
+        assert directory.contains("1 tensors")
+        assert directory.contains("exact")
+    }
+}
+
+test "bad FITQ magic and container version return errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-header")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad_magic = fixture(VALID_HEADER)
+        bad_magic[0] = 'X'
+        let magic_path = tmp.join("bad-magic.fitq")?
+        std.sys.Fs.write(magic_path, bad_magic)?
+        match try Fitq.open(magic_path) {
+            .Err(e) => assert e is .BadMagic
+            .Ok(_) => assert false
+        }
+
+        let bad_version = fixture(VALID_HEADER)
+        bad_version[4] = 2
+        let version_path = tmp.join("bad-version.fitq")?
+        std.sys.Fs.write(version_path, bad_version)?
+        match try Fitq.open(version_path) {
+            .Err(e) => assert e is .UnsupportedVersion
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "malformed JSON and JSON version return errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-json")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let malformed_path = tmp.join("malformed.fitq")?
+        std.sys.Fs.write(malformed_path, fixture("{not json"))?
+        match try Fitq.open(malformed_path) {
+            .Err(e) => assert e is .InvalidJson
+            .Ok(_) => assert false
+        }
+        let version_path = tmp.join("json-version.fitq")?
+        std.sys.Fs.write(version_path, fixture(JSON_VERSION_HEADER))?
+        match try Fitq.open(version_path) {
+            .Err(e) => assert e is .UnexpectedFormatVersion
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "payload spans and signs decode use FITQ bit order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-payload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model = tmp.join("model.fitq")?
+        std.sys.Fs.write(model, fixture(PAYLOAD_HEADER))?
+        let fq = Fitq.open(model)?
+        let raw = read_span(fq, Span { offset: 0, len: 4 })?
+        assert raw.len() == 4
+        assert raw[0] == 1 && raw[1] == 2 && raw[2] == 3 && raw[3] == 4
+        let dst = [0u8, 0, 0, 0]
+        read_span_into(fq, Span { offset: 0, len: 4 }, mut dst)?
+        assert dst[0] == 1 && dst[1] == 2 && dst[2] == 3 && dst[3] == 4
+        let signs = decode_signs(fq, "signs")?
+        assert signs.len() == 32
+        let expected = [1u8, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..8 {
+            assert signs[i] == expected[i]
+        }
+        assert signs[8] == 0 && signs[9] == 1 && signs[31] == 0
+        let (rotated, original) = decode_f32(fq, "signs")?
+        assert rotated[0] == -1.0 && rotated[1] == 1.0
+        assert original[0] == -1.0 && original[1] == 1.0
+        match try decode_signs(fq, "exact") {
+            .Err(e) => assert e is .InvalidRecord
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "exact dtypes decode to f32" {
+    let f32_values = exact_to_f32("F32", [0x00u8, 0, 0x80, 0x3f])?
+    assert f32_values.len() == 1 && f32_values[0] == 1.0
+    let f16_values = exact_to_f32("F16", [0x00u8, 0x3c])?
+    assert f16_values.len() == 1 && f16_values[0] == 1.0
+    let bf16_values = exact_to_f32("BF16", [0x80u8, 0x3f])?
+    assert bf16_values.len() == 1 && bf16_values[0] == 1.0
+    let i8_values = exact_to_f32("I8", [0xffu8])?
+    assert i8_values.len() == 1 && i8_values[0] == -1.0
+    let f8_values = exact_to_f32("F8_E4M3", [0x00u8])?
+    assert f8_values.len() == 1 && f8_values[0] == 0.0
+}
+
+test "I64 payload decodes little-endian signed values" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-i64")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model = tmp.join("model.fitq")?
+        let bytes = fixture(I64_HEADER)
+        bytes.push_bytes([0u8, 0, 0, 0])
+        let payload_start = bytes.len() - 8
+        for i in 0..8 {
+            bytes[payload_start + i] = 255
+        }
+        std.sys.Fs.write(model, bytes)?
+        let fq = Fitq.open(model)?
+        let values = decode_i64(fq, "numbers")?
+        assert values.len() == 1
+        assert values[0] == -1
+        let (rotated, original) = decode_f32(fq, "numbers")?
+        assert rotated[0] == -1.0 && original[0] == -1.0
+        let unrotated = decode_unrotated_f32(fq, "numbers")?
+        assert unrotated[0] == -1.0
+    }
+}
+
+test "int8row payload decodes scale and quantized values" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-int8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model = tmp.join("model.fitq")?
+        std.sys.Fs.write(model, fixture(INT8_HEADER))?
+        let fq = Fitq.open(model)?
+        let (rotated, original) = decode_f32(fq, "table")?
+        let scales = exact_to_f32("F16", [1u8, 2])?
+        assert rotated.len() == 2 && original.len() == 2
+        assert rotated[0] == scales[0] * (1.0 - 128.0)
+        assert rotated[1] == scales[0] * (2.0 - 128.0)
+        assert original[0] == rotated[0] && original[1] == rotated[1]
+    }
+}
+
+test "truncated signs payload returns an error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-short-signs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model = tmp.join("model.fitq")?
+        std.sys.Fs.write(model, fixture(SHORT_SIGNS_HEADER))?
+        let fq = Fitq.open(model)?
+        match try decode_signs(fq, "signs") {
+            .Err(e) => assert e is .InvalidRecord
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "out of bounds FITQ record span returns an error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-span")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("bad-span.fitq")?
+        std.sys.Fs.write(path, fixture(BAD_SPAN_HEADER))?
+        let result = try Fitq.open(path)
+        assert result.is_err()
+        match result {
+            .Err(e) => assert e is .SpanOutOfBounds
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "packed and plain8 decode paths return rotated and original values" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-packed-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let payload: Vec<u8> = Vec.filled(128, 0)
+        for r in 0..16 {
+            payload[r * 2 + 1] = 0x3c
+        }
+
+        let packedrow_path = tmp.join("packedrow.fitq")?
+        std.sys.Fs.write(packedrow_path, fixture_payload(PACKEDROW_HEADER, payload.view_of()))?
+        let packedrow = Fitq.open(packedrow_path)?
+        let (rotated, original) = decode_f32(packedrow, "packed")?
+        let centre: f32 = 32347.0 / 256.0
+        assert rotated.len() == 4 && original.len() == 4
+        for i in 0..4 {
+            assert rotated[i] == (0.0 - centre) * 0.5
+            assert original[i] == rotated[i]
+        }
+        let unpacked = decode_unrotated_f32(packedrow, "packed")?
+        assert unpacked.len() == 4 && unpacked[0] == rotated[0]
+
+        let plain_path = tmp.join("plain.fitq")?
+        std.sys.Fs.write(plain_path, fixture_payload(PLAIN8_HEADER, payload.view_of()))?
+        let plain = Fitq.open(plain_path)?
+        let (rotated, original) = decode_f32(plain, "plain")?
+        assert rotated.len() == 2 && original.len() == 2
+        assert rotated[0] == -128.0 && rotated[1] == -128.0
+        assert original[0] == rotated[0] && original[1] == rotated[1]
+        let unpacked = decode_unrotated_f32(plain, "plain")?
+        assert unpacked[0] == -128.0 && unpacked[1] == -128.0
+
+        let packed_path = tmp.join("packed.fitq")?
+        std.sys.Fs.write(packed_path, fixture_payload(PACKED_HEADER, payload.view_of()))?
+        let packed = Fitq.open(packed_path)?
+        let (rotated, original) = decode_f32(packed, "packed")?
+        assert rotated.len() == 256 && original.len() == 256
+        for i in 0..256 {
+            assert rotated[i] == (0.0 - centre) * 0.5
+            assert original[i] == rotated[i]
+        }
+        let unpacked = decode_unrotated_f32(packed, "packed")?
+        assert unpacked.len() == 256 && unpacked[0] == rotated[0]
+    }
+}
+
+test "table rows decode selected int8row and packedrow rows in request order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-table-rows")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let int8_payload: Vec<u8> = Vec.filled(68, 0)
+        int8_payload[1] = 0x3c
+        int8_payload[3] = 0x3c
+        int8_payload[64] = 0
+        int8_payload[65] = 128
+        int8_payload[66] = 255
+        int8_payload[67] = 1
+        let int8_path = tmp.join("table8.fitq")?
+        std.sys.Fs.write(int8_path, fixture_payload(TABLE8_HEADER, int8_payload.view_of()))?
+        let int8 = Fitq.open(int8_path)?
+        let values = decode_table_rows(int8, "table", [1, 0])?
+        assert values.len() == 4
+        assert values[0] == 127.0 && values[1] == -127.0
+        assert values[2] == -128.0 && values[3] == 0.0
+        match try decode_table_rows(int8, "table", [2]) {
+            .Err(e) => assert e is .InvalidRecord
+            .Ok(_) => assert false
+        }
+
+        let packed_payload: Vec<u8> = Vec.filled(72, 0)
+        packed_payload[1] = 0x3c
+        packed_payload[3] = 0x3c
+        let packed_path = tmp.join("packedrow-table.fitq")?
+        std.sys.Fs.write(packed_path, fixture_payload(PACKEDROW_TABLE_HEADER, packed_payload.view_of()))?
+        let packed = Fitq.open(packed_path)?
+        let values = decode_table_rows(packed, "table", [1, 0])?
+        let centre: f32 = 32347.0 / 256.0
+        assert values.len() == 8
+        for i in 0..8 {
+            assert values[i] == (0.0 - centre) * 0.5
+        }
+    }
+}
+
+test "plain8 input rotation preserves rotated output and unrotates a clone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-rotate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let payload: Vec<u8> = Vec.filled(129, 0)
+        payload[1] = 0x3c
+        payload[3] = 0x3c
+        payload[128] = 1
+        let path = tmp.join("rotate.fitq")?
+        std.sys.Fs.write(path, fixture_payload(ROT_PLAIN8_HEADER, payload.view_of()))?
+        let fq = Fitq.open(path)?
+        let (rotated, original) = decode_f32(fq, "plain")?
+        assert rotated.len() == 4 && original.len() == 4
+        let root = std.f64.sqrt(2.0)
+        let expected = (256.0 / root).to_f32()
+        for r in 0..2 {
+            assert rotated[r * 2] == -128.0 && rotated[r * 2 + 1] == -128.0
+            assert original[r * 2] == expected && original[r * 2 + 1] == 0.0
+        }
+        let unrotated = decode_unrotated_f32(fq, "plain")?
+        assert unrotated[0] == expected && unrotated[1] == 0.0
+    }
+}
+
+test "F8 conversion matches Rust reference bits for every byte" {
+    for v in 0..256 {
+        let e4 = f8_to_f32(v.to_u8(), 4, 3, 7, true)
+        let e5 = f8_to_f32(v.to_u8(), 5, 2, 15, false)
+        assert std.f32.to_bits(e4) == EXPECTED_E4M3[v]
+        assert std.f32.to_bits(e5) == EXPECTED_E5M2[v]
+    }
+}

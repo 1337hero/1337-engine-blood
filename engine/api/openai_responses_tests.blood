@@ -1,0 +1,581 @@
+/// Differential checks for `engine/api/openai_responses.blood`: every expected JSON body, error body and
+/// SSE frame below is the exact bytes the Rust reference adapter writes (captured with a fixed
+/// wall clock, so generated ids end in `-0` / `_0` and timestamps are 0).
+namespace engine.api.openai_responses
+
+fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn empty_kwargs() -> std.json.Value {
+    engine.api.internal.json_object([])
+}
+
+fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+fn done_stop() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+fn done_big() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "length"
+        prompt_tokens: 7
+        cached_tokens: 2
+        completion_tokens: 3
+        prefill_s: 0.25
+        decode_s: 0.5
+        drafted: 4
+        accepted: 2
+    }
+}
+
+fn scored(token: u32) -> engine.sched.Event {
+    let top: Vec<(u32, f32)> = [(token, -0.5f32), (token + 1, std.f32.NEG_INFINITY)]
+    let list: Vec<engine.sampler.TokenLogprob> = [
+        engine.sampler.TokenLogprob { token, logprob: -0.5, top }
+    ]
+    engine.sched.Event.Logprobs(list)
+}
+
+fn events_scored() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        engine.sched.Event.Text("A"),
+        scored(66),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+const WIRE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+fn check_frames(frames: Vec<str>, expected: Vec<str>) {
+    assert frames.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert frames[i] == expected[i]
+        i += 1
+    }
+}
+
+fn special_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab_with_added([
+        ("<|im_start|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<|im_end|>", engine.tokenizer.TokenKind.SilentControl),
+        ("</think>", engine.tokenizer.TokenKind.Special),
+        ("<tool_call>", engine.tokenizer.TokenKind.Special),
+        ("</tool_call>", engine.tokenizer.TokenKind.Special),
+    ])
+}
+
+fn one_tool() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.Some(j(r#"[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}]"#)))
+}
+
+fn text_parser() -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(engine.chat.ChatProtocol.Qwen4, byte_tok(), engine.api.internal.Thinking.Disabled, move engine.api.toolcall.ToolSchemas.new(.None))
+}
+
+fn tool_parser(tok: engine.tokenizer.Tokenizer) -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(engine.chat.ChatProtocol.Qwen4, tok, engine.api.internal.Thinking.Enabled, move one_tool())
+}
+
+fn events_tool(tok: engine.tokenizer.Tokenizer) -> Vec<engine.sched.Event> {
+    let think_close = tok.special_id("</think>") ?? 0
+    let tool_open = tok.special_id("<tool_call>") ?? 0
+    let tool_close = tok.special_id("</tool_call>") ?? 0
+    let pasted = "Example:\n</parameter>\n</function>\n</tool_call>"
+    let body = "\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=content>\n$pasted\n</parameter>\n</function>\n"
+    let events: Vec<engine.sched.Event> = [
+        engine.sched.Event.Text("Mention </think> inside reasoning.\n"),
+        engine.sched.Event.Special { id: think_close, text: "</think>" },
+        engine.sched.Event.Text("\n\n"),
+        engine.sched.Event.Special { id: tool_open, text: "<tool_call>" },
+        engine.sched.Event.Text(body),
+        engine.sched.Event.Special { id: tool_close, text: "</tool_call>" },
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+
+test "responses_sync_tool" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let events = events_tool(st)
+        let parser = tool_parser(st)
+        let got = engine.api.openai_responses.handle_sync(events, "test", mut parser)?
+        assert std.json.Value.encode(got) == r#"{"id":"resp_0","object":"response","created_at":0,"status":"completed","model":"test","output":[{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"Mention </think> inside reasoning."}]},{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_0","name":"write_file","arguments":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}"#
+    }
+}
+
+test "responses_sync_text" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Text("Hello"), engine.sched.Event.Done(done_stop())]
+        let parser = text_parser()
+        let got = engine.api.openai_responses.handle_sync(events, "test", mut parser)?
+        assert std.json.Value.encode(got) == r#"{"id":"resp_0","object":"response","created_at":0,"status":"completed","model":"test","output":[{"type":"message","id":"msg_0","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"parallel_tool_calls":true,"tool_choice":"auto","tools":[]}"#
+    }
+}
+
+test "responses_stream_tool" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let events = events_tool(st)
+        let parser = tool_parser(st)
+        let frames = engine.api.openai_responses.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.created","sequence_number":0}"#
+        expected.push("event: response.created\ndata: ${f0}\n\n")
+        let f1 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.in_progress","sequence_number":1}"#
+        expected.push("event: response.in_progress\ndata: ${f1}\n\n")
+        let f2 = r#"{"output_index":0,"item":{"type":"reasoning","id":"rs_0","summary":[]},"type":"response.output_item.added","sequence_number":2}"#
+        expected.push("event: response.output_item.added\ndata: ${f2}\n\n")
+        let f3 = r#"{"output_index":0,"item":{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"Mention </think> inside reasoning."}]},"type":"response.output_item.done","sequence_number":3}"#
+        expected.push("event: response.output_item.done\ndata: ${f3}\n\n")
+        let f4 = r#"{"output_index":1,"item":{"type":"function_call","id":"fc_1","status":"in_progress","call_id":"call_0","name":"write_file","arguments":""},"type":"response.output_item.added","sequence_number":4}"#
+        expected.push("event: response.output_item.added\ndata: ${f4}\n\n")
+        let f5 = r#"{"item_id":"fc_1","output_index":1,"delta":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}","type":"response.function_call_arguments.delta","sequence_number":5}"#
+        expected.push("event: response.function_call_arguments.delta\ndata: ${f5}\n\n")
+        let f6 = r#"{"item_id":"fc_1","output_index":1,"name":"write_file","arguments":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}","type":"response.function_call_arguments.done","sequence_number":6}"#
+        expected.push("event: response.function_call_arguments.done\ndata: ${f6}\n\n")
+        let f7 = r#"{"output_index":1,"item":{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_0","name":"write_file","arguments":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}"},"type":"response.output_item.done","sequence_number":7}"#
+        expected.push("event: response.output_item.done\ndata: ${f7}\n\n")
+        let f8 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"completed","model":"test","output":[{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"Mention </think> inside reasoning."}]},{"type":"function_call","id":"fc_1","status":"completed","call_id":"call_0","name":"write_file","arguments":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.completed","sequence_number":8}"#
+        expected.push("event: response.completed\ndata: ${f8}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "responses_stream_text" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Text("Hi"), engine.sched.Event.Text("!"), engine.sched.Event.Done(done_stop())]
+        let parser = text_parser()
+        let frames = engine.api.openai_responses.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.created","sequence_number":0}"#
+        expected.push("event: response.created\ndata: ${f0}\n\n")
+        let f1 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.in_progress","sequence_number":1}"#
+        expected.push("event: response.in_progress\ndata: ${f1}\n\n")
+        let f2 = r#"{"output_index":0,"item":{"type":"message","id":"msg_0","role":"assistant","status":"in_progress","content":[]},"type":"response.output_item.added","sequence_number":2}"#
+        expected.push("event: response.output_item.added\ndata: ${f2}\n\n")
+        let f3 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"type":"response.content_part.added","sequence_number":3}"#
+        expected.push("event: response.content_part.added\ndata: ${f3}\n\n")
+        let f4 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"delta":"Hi","logprobs":[],"type":"response.output_text.delta","sequence_number":4}"#
+        expected.push("event: response.output_text.delta\ndata: ${f4}\n\n")
+        let f5 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"delta":"!","logprobs":[],"type":"response.output_text.delta","sequence_number":5}"#
+        expected.push("event: response.output_text.delta\ndata: ${f5}\n\n")
+        let f6 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"text":"Hi!","logprobs":[],"type":"response.output_text.done","sequence_number":6}"#
+        expected.push("event: response.output_text.done\ndata: ${f6}\n\n")
+        let f7 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Hi!","annotations":[]},"type":"response.content_part.done","sequence_number":7}"#
+        expected.push("event: response.content_part.done\ndata: ${f7}\n\n")
+        let f8 = r#"{"output_index":0,"item":{"type":"message","id":"msg_0","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hi!","annotations":[]}]},"type":"response.output_item.done","sequence_number":8}"#
+        expected.push("event: response.output_item.done\ndata: ${f8}\n\n")
+        let f9 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"completed","model":"test","output":[{"type":"message","id":"msg_0","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hi!","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.completed","sequence_number":9}"#
+        expected.push("event: response.completed\ndata: ${f9}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "responses_stream_empty" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Done(done_stop())]
+        let parser = text_parser()
+        let frames = engine.api.openai_responses.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.created","sequence_number":0}"#
+        expected.push("event: response.created\ndata: ${f0}\n\n")
+        let f1 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.in_progress","sequence_number":1}"#
+        expected.push("event: response.in_progress\ndata: ${f1}\n\n")
+        let f2 = r#"{"output_index":0,"item":{"type":"message","id":"msg_0","role":"assistant","status":"in_progress","content":[]},"type":"response.output_item.added","sequence_number":2}"#
+        expected.push("event: response.output_item.added\ndata: ${f2}\n\n")
+        let f3 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"type":"response.content_part.added","sequence_number":3}"#
+        expected.push("event: response.content_part.added\ndata: ${f3}\n\n")
+        let f4 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"text":"","logprobs":[],"type":"response.output_text.done","sequence_number":4}"#
+        expected.push("event: response.output_text.done\ndata: ${f4}\n\n")
+        let f5 = r#"{"item_id":"msg_0","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"type":"response.content_part.done","sequence_number":5}"#
+        expected.push("event: response.content_part.done\ndata: ${f5}\n\n")
+        let f6 = r#"{"output_index":0,"item":{"type":"message","id":"msg_0","role":"assistant","status":"completed","content":[{"type":"output_text","text":"","annotations":[]}]},"type":"response.output_item.done","sequence_number":6}"#
+        expected.push("event: response.output_item.done\ndata: ${f6}\n\n")
+        let f7 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"completed","model":"test","output":[{"type":"message","id":"msg_0","role":"assistant","status":"completed","content":[{"type":"output_text","text":"","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.completed","sequence_number":7}"#
+        expected.push("event: response.completed\ndata: ${f7}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "responses_stream_error" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Error(engine.sched.SchedError.Stopped)]
+        let parser = text_parser()
+        let frames = engine.api.openai_responses.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.created","sequence_number":0}"#
+        expected.push("event: response.created\ndata: ${f0}\n\n")
+        let f1 = r#"{"response":{"id":"resp_0","object":"response","created_at":0,"status":"in_progress","model":"test","output":[],"usage":null,"parallel_tool_calls":true,"tool_choice":"auto","tools":[]},"type":"response.in_progress","sequence_number":1}"#
+        expected.push("event: response.in_progress\ndata: ${f1}\n\n")
+        let f2 = r#"{"code":"server_error","message":"engine stopped","param":null,"type":"error","sequence_number":2}"#
+        expected.push("event: error\ndata: ${f2}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "parse_str_input" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_instructions" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"instructions":"be nice","input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 98u32, 101u32, 32u32, 110u32, 105u32, 99u32, 101u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_items" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"},{"type":"input_text","text":"!"}]}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 104u32, 105u32, 33u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_message_str_content" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"message","role":"user","content":"plain"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 112u32, 108u32, 97u32, 105u32, 110u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_message_default_role" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"message","content":"plain"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 112u32, 108u32, 97u32, 105u32, 110u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_message_empty" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"message"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_function_call" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"message","role":"user","content":"go"},{"type":"function_call","call_id":"c1","name":"write_file","arguments":"{\"path\":\"a\"}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 103u32, 111u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32, 259u32, 10u32, 60u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 61u32, 119u32, 114u32, 105u32, 116u32, 101u32, 95u32, 102u32, 105u32, 108u32, 101u32, 62u32, 10u32, 60u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 61u32, 112u32, 97u32, 116u32, 104u32, 62u32, 10u32, 97u32, 10u32, 60u32, 47u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 62u32, 10u32, 60u32, 47u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 62u32, 10u32, 260u32, 257u32, 10u32, 256u32, 116u32, 111u32, 111u32, 108u32, 10u32, 111u32, 107u32, 10u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_function_call_defaults" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"function_call"},{"type":"function_call_output"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32, 259u32, 10u32, 60u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 61u32, 62u32, 10u32, 60u32, 47u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 62u32, 10u32, 260u32, 257u32, 10u32, 256u32, 116u32, 111u32, 111u32, 108u32, 10u32, 10u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_unknown_item" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"reasoning"},{"type":"message","role":"user","content":"x"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 120u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_image_item" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"input_image"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"image input is not supported; this model is text-only","type":"invalid_request_error","param":"input"}}"#
+    }
+}
+
+test "parse_image_part" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"input":[{"type":"message","content":[{"type":"input_image"}]}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"image input is not supported; this model is text-only","type":"invalid_request_error","param":"input"}}"#
+    }
+}
+
+test "parse_missing_input" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"missing input","type":"invalid_request_error","param":"input"}}"#
+    }
+}
+
+test "parse_bad_input" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"input":5}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"invalid input format","type":"invalid_request_error","param":"input"}}"#
+    }
+}
+
+test "parse_prev_id" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"previous_response_id":"r","input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"previous_response_id is not supported; this is a stateless endpoint","type":"invalid_request_error","param":"previous_response_id"}}"#
+    }
+}
+
+test "parse_prev_id_null" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"previous_response_id":null,"input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"previous_response_id is not supported; this is a stateless endpoint","type":"invalid_request_error","param":"previous_response_id"}}"#
+    }
+}
+
+test "parse_store_true" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"store":true,"input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"store: true is not supported; responses are not persisted","type":"invalid_request_error","param":"store"}}"#
+    }
+}
+
+test "parse_store_false" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"store":false,"input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_text_format" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"text":{"format":{"type":"text"},"verbosity":"low"},"input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_text_format_bad" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_responses.parse_request(j(r#"{"text":{"format":{"type":"json_schema"}},"input":"A"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only text output is supported, got {\"type\":\"json_schema\"}","type":"invalid_request_error","param":"text"}}"#
+    }
+}
+
+test "parse_tools" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":"A","tools":[{"name":"f","description":"d","parameters":{"type":"object"}},{"name":"g"},{"description":"no name"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 10u32, 10u32, 35u32, 32u32, 84u32, 111u32, 111u32, 108u32, 115u32, 10u32, 10u32, 89u32, 111u32, 117u32, 32u32, 109u32, 97u32, 121u32, 32u32, 99u32, 97u32, 108u32, 108u32, 32u32, 111u32, 110u32, 101u32, 32u32, 111u32, 114u32, 32u32, 109u32, 111u32, 114u32, 101u32, 32u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 115u32, 32u32, 116u32, 111u32, 32u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 32u32, 119u32, 105u32, 116u32, 104u32, 32u32, 116u32, 104u32, 101u32, 32u32, 117u32, 115u32, 101u32, 114u32, 32u32, 113u32, 117u32, 101u32, 114u32, 121u32, 46u32, 10u32, 10u32, 89u32, 111u32, 117u32, 32u32, 97u32, 114u32, 101u32, 32u32, 112u32, 114u32, 111u32, 118u32, 105u32, 100u32, 101u32, 100u32, 32u32, 119u32, 105u32, 116u32, 104u32, 32u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 32u32, 115u32, 105u32, 103u32, 110u32, 97u32, 116u32, 117u32, 114u32, 101u32, 115u32, 32u32, 119u32, 105u32, 116u32, 104u32, 105u32, 110u32, 32u32, 60u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 60u32, 47u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 32u32, 88u32, 77u32, 76u32, 32u32, 116u32, 97u32, 103u32, 115u32, 58u32, 10u32, 60u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 10u32, 123u32, 34u32, 116u32, 121u32, 112u32, 101u32, 34u32, 58u32, 32u32, 34u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 34u32, 44u32, 32u32, 34u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 34u32, 58u32, 32u32, 123u32, 34u32, 110u32, 97u32, 109u32, 101u32, 34u32, 58u32, 32u32, 34u32, 102u32, 34u32, 44u32, 32u32, 34u32, 100u32, 101u32, 115u32, 99u32, 114u32, 105u32, 112u32, 116u32, 105u32, 111u32, 110u32, 34u32, 58u32, 32u32, 34u32, 100u32, 34u32, 44u32, 32u32, 34u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 115u32, 34u32, 58u32, 32u32, 123u32, 34u32, 116u32, 121u32, 112u32, 101u32, 34u32, 58u32, 32u32, 34u32, 111u32, 98u32, 106u32, 101u32, 99u32, 116u32, 34u32, 125u32, 125u32, 125u32, 10u32, 123u32, 34u32, 116u32, 121u32, 112u32, 101u32, 34u32, 58u32, 32u32, 34u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 34u32, 44u32, 32u32, 34u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 34u32, 58u32, 32u32, 123u32, 34u32, 110u32, 97u32, 109u32, 101u32, 34u32, 58u32, 32u32, 34u32, 103u32, 34u32, 44u32, 32u32, 34u32, 100u32, 101u32, 115u32, 99u32, 114u32, 105u32, 112u32, 116u32, 105u32, 111u32, 110u32, 34u32, 58u32, 32u32, 34u32, 34u32, 44u32, 32u32, 34u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 115u32, 34u32, 58u32, 32u32, 123u32, 34u32, 116u32, 121u32, 112u32, 101u32, 34u32, 58u32, 32u32, 34u32, 111u32, 98u32, 106u32, 101u32, 99u32, 116u32, 34u32, 125u32, 125u32, 125u32, 10u32, 60u32, 47u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 10u32, 10u32, 73u32, 102u32, 32u32, 121u32, 111u32, 117u32, 32u32, 99u32, 104u32, 111u32, 111u32, 115u32, 101u32, 32u32, 116u32, 111u32, 32u32, 99u32, 97u32, 108u32, 108u32, 32u32, 97u32, 32u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 44u32, 32u32, 117u32, 115u32, 101u32, 32u32, 101u32, 120u32, 97u32, 99u32, 116u32, 108u32, 121u32, 32u32, 116u32, 104u32, 105u32, 115u32, 32u32, 102u32, 111u32, 114u32, 109u32, 97u32, 116u32, 58u32, 10u32, 259u32, 10u32, 60u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 61u32, 123u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 45u32, 110u32, 97u32, 109u32, 101u32, 125u32, 62u32, 10u32, 60u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 61u32, 123u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 45u32, 110u32, 97u32, 109u32, 101u32, 125u32, 62u32, 10u32, 123u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 45u32, 118u32, 97u32, 108u32, 117u32, 101u32, 125u32, 10u32, 60u32, 47u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 62u32, 10u32, 60u32, 47u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 62u32, 10u32, 260u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_tools_not_array" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":"A","tools":"x"}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_max_output" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_responses.parse_request(j(r#"{"input":"A","max_output_tokens":33,"stream":true,"stop_sequences":["Z"]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "33"
+        assert r.stop.len() == 1
+        assert r.stop[0] == r#"Z"#
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == true
+        assert r.logprobs.is_none()
+    }
+}

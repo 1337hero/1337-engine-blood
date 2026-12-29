@@ -1,0 +1,1226 @@
+namespace engine.qwen.geom
+
+/// Identity of the target checkpoint a drafter is anchored to. FITQ records the same pair in a
+/// drafter's `meta.drafter.target`, so loading a drafter can prove it was built for the target it
+/// is about to speculate for.
+pub struct TargetAnchor {
+    pub model_type: str
+    pub config_sha256: str
+}
+
+/// The `model_type` a drafter's anchor records: the checkpoint's own top-level declaration
+/// (`qwen4_moe`), which is what a converter writes, not the text sub-config's `qwen4_moe_text`
+/// that `from_config` builds the geometry from. Falls back to `derived` for a config that has no
+/// container wrapper.
+pub fn anchor_model_type(cfg: std.json.Value, derived: str) -> str {
+    match json_get(cfg, "model_type") {
+        .Some(v) => match std.json.Value.as_str(v) {
+            .Some(s) => s
+            .None => derived.clone()
+        }
+        .None => derived.clone()
+    }
+}
+
+/// Read a checkpoint anchor from `meta` at `path` (e.g. `["drafter", "target"]`).
+pub fn declared_anchor(
+    meta: std.json.Value,
+    path: [str],
+    origin: str,
+) -> TargetAnchor fails { GeomError } {
+    let model_type = anchor_field(meta, path, origin, "model_type")?
+    let config_sha256 = anchor_field(meta, path, origin, "config_sha256")?
+    TargetAnchor { model_type, config_sha256 }
+}
+
+/// Reject a standalone block whose declared anchor names a different checkpoint than the target.
+pub fn require_matching_anchor(
+    role: str,
+    declared: TargetAnchor,
+    target: TargetAnchor,
+) -> () fails { GeomError } {
+    if declared.model_type != target.model_type {
+        fail GeomError.AnchorModelType {
+            role: role.clone()
+            declared: declared.model_type.clone()
+            target: target.model_type.clone()
+        }
+    }
+    if !eq_ignore_ascii_case(declared.config_sha256, target.config_sha256) {
+        fail GeomError.AnchorConfigSha {
+            role: role.clone()
+            declared: declared.config_sha256.clone()
+            target: target.config_sha256.clone()
+        }
+    }
+}
+
+/// Shape contract of the HIP kernels. The kernels trade generality for fixed
+/// shared-memory tiles and warp-wide reductions, so a geometry outside these
+/// limits cannot execute correctly; `validate_kernel_contract` rejects it up front.
+pub const QSA_HEAD_DIM: u64 = 256
+pub const QSA_MAX_ROTARY: u64 = 128
+pub const GDN_HEAD_DIM: u64 = 128
+pub const IDX_HEADS: u64 = 4
+pub const IDX_DIM: u64 = 128
+pub const IDX_GROUP: u64 = 4
+/// `k_fitq_qsa_idx_topk` and `k_fitq_qsa_attn_sparse` address `sel[b * IDX_SEL_STRIDE + i]`.
+pub const IDX_SEL_STRIDE: u64 = 512
+pub const IDX_ROPE_THETA: f32 = 1e7
+/// `k_fitq_moe_route` holds one partial per 32-thread wave: 16 waves per block.
+pub const MOE_MAX_EXPERTS: u64 = 512
+/// `k_fitq_moe_route` selects into 16-slot shared arrays.
+pub const MOE_MAX_TOP_K: u64 = 16
+/// `k_fitq_moe_swiglu_had_quant` stages `2 * inter_local` floats in `sh[2048]`.
+pub const MOE_MAX_INTER_LOCAL: u64 = 1024
+/// `k_fitq_hc_lora_act_quant` and `k_fitq_hc_up_combine` stage `hc_rank` in `sh[512]`.
+pub const HC_MAX_RANK: u64 = 512
+/// Every kernel reduces along 128-aligned hidden rows (`k_fitq_moe_down_unrot_reduce` grid).
+pub const HIDDEN_ALIGN: u64 = 128
+
+pub enum GeomError {
+    MissingModelType
+    MissingOrNonInteger { key: str }
+    UnsupportedModelType { model_type: str }
+    InvalidGdnHeads { hk: u64, hv: u64 }
+    UnsupportedOutputGateType { value: str }
+    InvalidAttentionHeads { hq: u64, hkv: u64 }
+    LayerTypesLen { len: u64, n_layers: u64 }
+    UnknownLayerType { value: Option<str> }
+    ReadConfig { path: str, message: str }
+    ParseConfig { path: str, message: str }
+    MissingEmbedTokens
+    MissingTensor { name: str }
+    AnchorFieldMissing { origin: str, path: str, key: str }
+    AnchorModelType { role: str, declared: str, target: str }
+    AnchorConfigSha { role: str, declared: str, target: str }
+    HeadDimMismatch { got: u64, want: u64 }
+    RotaryDimRange { got: u64, max: u64 }
+    HiddenAlign { hidden: u64, align: u64 }
+    GdnHeadDimMismatch { got: u64, want: u64 }
+    HcLowrankTooBig { rank: u64, max: u64 }
+    IndexerShape { idx_hq: u64, idx_dim: u64, idx_group: u64 }
+    IndexerRopeTheta { got: f32 }
+    IndexerBudgetTooBig { budget: u64, groups: u64 }
+    TooManyExperts { n_experts: u64 }
+    TopKTooBig { top_k: u64 }
+    MoeInterTooBig { moe_inter: u64 }
+    MoeInterAlign { moe_inter: u64 }
+    SharedInterAlign { shared_inter: u64 }
+    EmbedShape { shape: Vec<u64>, vocab: u64, hidden: u64 }
+    LmHeadShape { shape: Vec<u64>, vocab: u64, hidden: u64 }
+    UnsupportedTp { tp: u64 }
+    ColumnCutCrossesRotation { name: str, tp: u64, c0: u64, c1: u64, rot_in: u64 }
+    RowCutCrossesRotation { name: str, tp: u64, r0: u64, r1: u64, rot_out: u64 }
+    ShardUnsupportedTp { tp: u64 }
+    RankOutOfRange { rank: u64, tp: u64 }
+    HeadsNotDivisibleByTp { hq: u64, tp: u64 }
+}
+
+pub fn GeomError.format(move e: GeomError) -> str {
+    match e {
+        .MissingModelType => "config.json: missing model_type"
+        .MissingOrNonInteger { key } => "config.json: missing or non-integer \"$key\""
+        .UnsupportedModelType { model_type } => "unsupported model_type \"$model_type\""
+        .InvalidGdnHeads { hk, hv } => "invalid GDN heads: hv=$hv not divisible by hk=$hk"
+        .UnsupportedOutputGateType { value } => "unsupported output_gate_type \"$value\""
+        .InvalidAttentionHeads { hq, hkv } =>
+            "invalid attention heads: hq=$hq not divisible by hkv=$hkv"
+        .LayerTypesLen { len, n_layers } =>
+            "layer_types len $len != num_hidden_layers $n_layers"
+        .UnknownLayerType { value } => match value {
+            .Some(v) => "unknown layer_type Some(\"$v\")"
+            .None => "unknown layer_type None"
+        }
+        .ReadConfig { path, message } => "read $path: $message"
+        .ParseConfig { path, message } => "parse $path: $message"
+        .MissingEmbedTokens => "FITQ missing embed_tokens.weight"
+        .MissingTensor { name } => "missing FITQ tensor \"$name\""
+        .AnchorFieldMissing { origin, path, key } =>
+            "$origin: meta.$path.$key is missing or not a string"
+        .AnchorModelType { role, declared, target } =>
+            "$role is anchored to model_type \"$declared\", target is \"$target\": wrong $role for this checkpoint"
+        .AnchorConfigSha { role, declared, target } =>
+            "$role is anchored to target config.json sha256 $declared, this checkpoint's config.json is $target: $role and target were not built together"
+        .HeadDimMismatch { got, want } =>
+            "head_dim $got != $want: QSA kernels stride heads by $want"
+        .RotaryDimRange { got, max } => "rotary_dim $got must be even and in 2..=$max"
+        .HiddenAlign { hidden, align } => "hidden $hidden must be a multiple of $align"
+        .GdnHeadDimMismatch { got, want } =>
+            "linear_value_head_dim $got != $want: GDN kernels reduce over $want"
+        .HcLowrankTooBig { rank, max } => "hc_lowrank $rank > $max (shared-memory tile)"
+        .IndexerShape { idx_hq, idx_dim, idx_group } =>
+            "indexer ${idx_hq}x${idx_dim} over ${idx_group}-token groups: kernels require 4x128 over 4"
+        .IndexerRopeTheta { got } =>
+            "rope_theta $got != 10000000: the indexer rotation is hardcoded"
+        .IndexerBudgetTooBig { budget, groups } =>
+            "indexer budget $budget gives $groups groups > 512 selection slots"
+        .TooManyExperts { n_experts } =>
+            "num_experts $n_experts > 512 (routing block wave bound)"
+        .TopKTooBig { top_k } => "num_experts_per_tok $top_k > 16"
+        .MoeInterTooBig { moe_inter } =>
+            "moe_intermediate_size $moe_inter > 1024 (shared-memory tile)"
+        .MoeInterAlign { moe_inter } =>
+            "moe_intermediate_size $moe_inter must be a multiple of 128"
+        .SharedInterAlign { shared_inter } =>
+            "shared_expert_intermediate_size $shared_inter must be a multiple of 128"
+        .EmbedShape { shape, vocab, hidden } =>
+            "embed_tokens shape ${shape_debug(shape)} != [$vocab, $hidden]"
+        .LmHeadShape { shape, vocab, hidden } =>
+            "lm_head shape ${shape_debug(shape)} != [$vocab, $hidden]"
+        .UnsupportedTp { tp } => "unsupported TP=$tp (must be 1, 2, or 3)"
+        .ColumnCutCrossesRotation { name, tp, c0, c1, rot_in } =>
+            "$name: TP=$tp column cut [${c0}..${c1}] crosses FITQ rot_in=$rot_in boundary"
+        .RowCutCrossesRotation { name, tp, r0, r1, rot_out } =>
+            "$name: TP=$tp row cut [${r0}..${r1}] crosses FITQ rot_out=$rot_out boundary"
+        .ShardUnsupportedTp { tp } => "TP=$tp unsupported (expected 1, 2, or 3)"
+        .RankOutOfRange { rank, tp } => "rank $rank out of range for TP=$tp"
+        .HeadsNotDivisibleByTp { hq, tp } =>
+            "attention heads ($hq) not divisible by TP=$tp"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ResidualKind {
+    HyperConn4 { rank: u64 }
+    RmsNorm
+}
+
+@derive(Copy, Eq)
+pub enum AttnKind {
+    Qsa { budget: u64, idx_hq: u64, idx_dim: u64, idx_group: u64 }
+    DenseGqa
+}
+
+/// Indexer groups a token budget selects. The kernels size every selection row to
+/// this many slots, so the CPU oracle must round the same way.
+pub fn idx_budget_groups(budget: u64, group: u64) -> u64 {
+    div_ceil_u64(budget, group)
+}
+
+priv fn div_ceil_u64(x: u64, d: u64) -> u64 {
+    let q = x / d
+    let r = x % d
+    if r != 0 {
+        q + 1
+    } else {
+        q
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FfnKind {
+    Moe { n_experts: u64, top_k: u64, moe_inter: u64, shared_inter: u64 }
+    DenseSwiGlu { inter: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum GdnGateAct {
+    Sigmoid
+    Silu
+}
+
+@derive(Copy, Eq)
+pub enum MoeShardMode {
+    IntraExpert
+    OwnedExperts
+}
+
+@derive(Copy, Eq)
+pub enum PlePlacement {
+    Vram
+    HostMapped
+}
+
+@derive(Copy, Eq)
+pub struct PleConfig {
+    pub layer: u64
+    pub embed_dim: u64
+    pub n_heads: u64
+    pub n_shards: u64
+    pub shard_rows: u64
+    pub placement: PlePlacement
+}
+
+pub struct QwenGeom {
+    /// The on-disk target this geometry was loaded from. `None` for a geometry parsed from a
+    /// synthetic config, which has no checkpoint to anchor a drafter to.
+    pub target_anchor: Option<TargetAnchor>
+    pub model_type: str
+    pub tensor_prefix: str
+    pub n_layers: u64
+    pub hidden: u64
+    pub vocab: u64
+    pub rms_norm_eps: f32
+    pub eos_token_id: u32
+    pub residual: ResidualKind
+    pub layer_is_full_attn: Vec<bool>
+    pub attn: AttnKind
+    pub hq: u64
+    pub hkv: u64
+    pub head_dim: u64
+    pub rotary_dim: u64
+    pub rope_theta: f32
+    pub gdn_hk: u64
+    pub gdn_hv: u64
+    pub gdn_d: u64
+    pub gdn_conv_k: u64
+    pub gdn_gate_act: GdnGateAct
+    pub ffn: FfnKind
+    pub ple: Option<PleConfig>
+}
+
+@derive(Eq)
+pub struct ShardPlan {
+    pub tp: u64
+    pub rank: u64
+    pub vocab_start: u64
+    pub vocab_end: u64
+    pub hq_start: u64
+    pub hq_local: u64
+    pub hkv_start: u64
+    pub hkv_local: u64
+    pub kv_group_size: u64
+    pub gdn_hk_start: u64
+    pub gdn_hk_local: u64
+    pub gdn_hv_start: u64
+    pub gdn_hv_local: u64
+    pub moe_mode: MoeShardMode
+    pub expert_start: u64
+    pub expert_end: u64
+    pub dense_inter_start: u64
+    pub dense_inter_end: u64
+    pub ple_shard_start: u64
+    pub ple_shard_end: u64
+}
+
+pub fn block_range(total: u64, pad: u64, tp: u64, rank: u64) -> (u64, u64) {
+    assert tp >= 1 && rank < tp
+    let unit = std.num.max(pad, 1)
+    let blocks = div_ceil_u64(total, unit)
+    let base = blocks / tp
+    let rem = blocks % tp
+    let extra: u64 = if rank < rem { 1 } else { 0 }
+    let here = base + extra
+    let pad_rank: u64 = if rank < rem { rank } else { rem }
+    let start = (base * rank + pad_rank) * unit
+    let end = if rank + 1 == tp { total } else { start + here * unit }
+    (start, end)
+}
+
+pub fn group_range(total: u64, tp: u64, rank: u64) -> (u64, u64) {
+    assert tp >= 1 && rank < tp
+    let base = total / tp
+    let rem = total % tp
+    let extra: u64 = if rank < rem { 1 } else { 0 }
+    let pad_rank: u64 = if rank < rem { rank } else { rem }
+    let start = base * rank + pad_rank
+    let end = start + base + extra
+    (start, end)
+}
+
+pub fn QwenGeom.from_config(
+    cfg: std.json.Value,
+    ple_placement: PlePlacement,
+) -> QwenGeom fails { GeomError } {
+    let t: std.json.Value = match json_get(cfg, "text_config") {
+        .Some(v) => v
+        .None => cfg.clone()
+    }
+    let model_type: str = match json_get(t, "model_type") {
+        .Some(v) => match std.json.Value.as_str(v) {
+            .Some(s) => s
+            .None => match json_get(cfg, "model_type") {
+                .Some(x) => match std.json.Value.as_str(x) {
+                    .Some(s) => s
+                    .None => fail GeomError.MissingModelType
+                }
+                .None => fail GeomError.MissingModelType
+            }
+        }
+        .None => match json_get(cfg, "model_type") {
+            .Some(x) => match std.json.Value.as_str(x) {
+                .Some(s) => s
+                .None => fail GeomError.MissingModelType
+            }
+            .None => fail GeomError.MissingModelType
+        }
+    }
+
+    let is_qwen4 = model_type == "qwen4_moe"
+        || model_type == "qwen4_moe_text"
+        || model_type == "qwen4_exp"
+        || model_type == "qwen4_exp_text"
+    let is_qwen35 = model_type == "qwen3_5"
+        || model_type == "qwen3_5_text"
+        || model_type == "qwen3_5_moe"
+        || model_type == "qwen3_5_moe_text"
+    if !is_qwen4 && !is_qwen35 {
+        fail GeomError.UnsupportedModelType { model_type: model_type.clone() }
+    }
+
+    let hidden = req_usize(t, "hidden_size")?
+    let n_layers = req_usize(t, "num_hidden_layers")?
+    let vocab = req_usize(t, "vocab_size")?
+    let rms_norm_eps: f32 = match json_get(t, "rms_norm_eps") {
+        .Some(v) => match std.json.Value.as_f64(v) {
+            .Some(x) => x.to_f32()
+            .None => 1e-6
+        }
+        .None => 1e-6
+    }
+    let eos_token_id: u32 = match json_get(t, "eos_token_id") {
+        .Some(v) => (json_u64_or_first(v) ?? 248046).to_u32()
+        .None => (248046u64).to_u32()
+    }
+
+    let residual = if is_qwen4 {
+        ResidualKind.HyperConn4 { rank: req_usize(t, "hc_lowrank")? }
+    } else {
+        ResidualKind.RmsNorm
+    }
+
+    let gdn_hk = req_usize(t, "linear_num_key_heads")?
+    let gdn_hv = req_usize(t, "linear_num_value_heads")?
+    let gdn_d = req_usize(t, "linear_value_head_dim")?
+    let gdn_conv_k = req_usize(t, "linear_conv_kernel_dim")?
+    if gdn_hk == 0 || gdn_hv % gdn_hk != 0 {
+        fail GeomError.InvalidGdnHeads { hk: gdn_hk, hv: gdn_hv }
+    }
+    let gate_str: Option<str> = match json_get(t, "output_gate_type") {
+        .Some(v) => std.json.Value.as_str(v)
+        .None => .None
+    }
+    let gdn_gate_act = match gate_str {
+        .Some(s) => {
+            if s == "sigmoid" {
+                GdnGateAct.Sigmoid
+            } else if s == "silu" || s == "swish" {
+                GdnGateAct.Silu
+            } else {
+                fail GeomError.UnsupportedOutputGateType { value: s }
+            }
+        }
+        .None => if is_qwen35 { GdnGateAct.Silu } else { GdnGateAct.Sigmoid }
+    }
+
+    let hq = req_usize(t, "num_attention_heads")?
+    let hkv = req_usize(t, "num_key_value_heads")?
+    let head_dim = req_usize(t, "head_dim")?
+    if hkv == 0 || hq % hkv != 0 {
+        fail GeomError.InvalidAttentionHeads { hq, hkv }
+    }
+
+    let attn = if is_qwen4 {
+        let budget = optional_u64_or(t, "indexer_budget", 2048)
+        let idx_hq = req_usize(t, "indexer_n_heads")?
+        let idx_dim = req_usize(t, "indexer_head_dim")?
+        let idx_group = optional_u64_or(t, "indexer_compress_ratio", 4)
+        AttnKind.Qsa { budget, idx_hq, idx_dim, idx_group }
+    } else {
+        AttnKind.DenseGqa
+    }
+
+    let full_interval = optional_u64_or(t, "full_attention_interval", 4)
+    let layer_is_full_attn: Vec<bool> = []
+    let has_layer_types = match json_get(t, "layer_types") {
+        .Some(v) => std.json.Value.is_array(v)
+        .None => false
+    }
+    if has_layer_types {
+        let arr = json_get(t, "layer_types") ?? t.clone()
+        let len = std.json.Value.len(arr)
+        if len != n_layers {
+            fail GeomError.LayerTypesLen { len, n_layers }
+        }
+        for i in 0..len {
+            let entry_str: Option<str> = match json_at(arr, i) {
+                .Some(x) => std.json.Value.as_str(x)
+                .None => .None
+            }
+            match entry_str {
+                .Some(s) => {
+                    if s == "full_attention" {
+                        layer_is_full_attn.push(true)
+                    } else if s == "linear_attention" {
+                        layer_is_full_attn.push(false)
+                    } else {
+                        fail GeomError.UnknownLayerType { value: .Some(s) }
+                    }
+                }
+                .None => fail GeomError.UnknownLayerType { value: .None }
+            }
+        }
+    } else {
+        for l in 0..n_layers {
+            let full = full_interval > 0 && (l + 1) % full_interval == 0
+            layer_is_full_attn.push(full)
+        }
+    }
+
+    let n_experts_opt: Option<u64> = match json_get(t, "num_experts") {
+        .Some(v) => std.json.Value.as_u64(v)
+        .None => .None
+    }
+    let ffn = match n_experts_opt {
+        .Some(e) => {
+            if e > 0 {
+                FfnKind.Moe {
+                    n_experts: e
+                    top_k: req_usize(t, "num_experts_per_tok")?
+                    moe_inter: req_usize(t, "moe_intermediate_size")?
+                    shared_inter: req_usize(t, "shared_expert_intermediate_size")?
+                }
+            } else {
+                FfnKind.DenseSwiGlu { inter: req_usize(t, "intermediate_size")? }
+            }
+        }
+        .None => FfnKind.DenseSwiGlu { inter: req_usize(t, "intermediate_size")? }
+    }
+
+    let ple: Option<PleConfig> = if is_qwen4 {
+        let ple_layer: u64 = match json_get(t, "ple_layer_ids") {
+            .Some(v) => {
+                if std.json.Value.is_array(v) && std.json.Value.len(v) > 0 {
+                    match json_at(v, 0) {
+                        .Some(first) => match std.json.Value.as_u64(first) {
+                            .Some(id) => std.u64.saturating_sub(id, 1)
+                            .None => 1
+                        }
+                        .None => 1
+                    }
+                } else {
+                    1
+                }
+            }
+            .None => 1
+        }
+        let embed_dim = optional_u64_or(t, "ple_embed_dim", hidden)
+        let heads_per_ngram = optional_u64_or(t, "heads_per_ngram", 8)
+        let ngram_size = optional_u64_or(t, "ngram_size", 3)
+        let n_shards = optional_u64_or(t, "split_ngram_parts", 128)
+        let n_heads = heads_per_ngram * std.num.max(std.u64.saturating_sub(ngram_size, 1), 1)
+        .Some(PleConfig {
+            layer: ple_layer
+            embed_dim
+            n_heads
+            n_shards
+            shard_rows: 1250028
+            placement: ple_placement
+        })
+    } else {
+        .None
+    }
+
+    let rope: std.json.Value = match json_get(t, "rope_parameters") {
+        .Some(v) => v
+        .None => t.clone()
+    }
+    let rope_theta: f32 = match json_get(rope, "rope_theta") {
+        .Some(v) => match std.json.Value.as_f64(v) {
+            .Some(x) => x.to_f32()
+            .None => 1e7
+        }
+        .None => 1e7
+    }
+    let partial_rotary: f64 = match json_get(rope, "partial_rotary_factor") {
+        .Some(v) => match std.json.Value.as_f64(v) {
+            .Some(x) => x
+            .None => 0.25
+        }
+        .None => match json_get(t, "partial_rotary_factor") {
+            .Some(v) => match std.json.Value.as_f64(v) {
+                .Some(x) => x
+                .None => 0.25
+            }
+            .None => 0.25
+        }
+    }
+    let rotary_dim = (head_dim.to_f64() * partial_rotary).round().to_u64()
+
+    QwenGeom {
+        target_anchor: .None
+        model_type
+        tensor_prefix: "model.language_model."
+        n_layers
+        hidden
+        vocab
+        rms_norm_eps
+        eos_token_id
+        residual
+        layer_is_full_attn
+        attn
+        hq
+        hkv
+        head_dim
+        rotary_dim
+        rope_theta
+        gdn_hk
+        gdn_hv
+        gdn_d
+        gdn_conv_k
+        gdn_gate_act
+        ffn
+        ple
+    }
+}
+
+pub fn QwenGeom.from_config_and_fitq(
+    dir: str,
+    fitq: engine.fitq.Fitq,
+    ple_placement: PlePlacement,
+) -> QwenGeom needs { std.sys.Fs } fails { GeomError } {
+    let path = std.path.join(dir, "config.json")
+    let text = read_text_geom(path)?
+    let cfg = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(e) => fail GeomError.ParseConfig { path: path.clone(), message: e.format() }
+    }
+    let geom = QwenGeom.from_config(cfg, ple_placement)?
+    let anchor = anchor_model_type(cfg, geom.model_type)
+    let config_bytes = std.bytes.of_str(text)
+    let config_sha256 = sha256_hex(config_bytes)
+    geom.target_anchor = .Some(TargetAnchor { model_type: anchor, config_sha256 })
+
+    let gen_path = std.path.join(dir, "generation_config.json")
+    let gen_text: Option<str> = match try read_text_geom(gen_path) {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+    if gen_text is .Some(gt) {
+        let gen_cfg: Option<std.json.Value> = match try std.json.Value.parse(gt) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+        if gen_cfg is .Some(gc) {
+            let eos: Option<u64> = match json_get(gc, "eos_token_id") {
+                .Some(v) => json_u64_or_first(v)
+                .None => .None
+            }
+            if eos is .Some(id) {
+                geom.eos_token_id = id.to_u32()
+            }
+        }
+    }
+
+    if fitq_has(fitq, "model.language_model.embed_tokens.weight") {
+        geom.tensor_prefix = "model.language_model."
+    } else if fitq_has(fitq, "model.embed_tokens.weight") {
+        geom.tensor_prefix = "model."
+    } else {
+        fail GeomError.MissingEmbedTokens
+    }
+
+    let ple_opt = geom.ple
+    if ple_opt is .Some(start_ple) {
+        let ple = start_ple
+        match find_ple_layer(fitq, geom.n_layers, geom.tensor_prefix) {
+            .Some(l) => ple.layer = l
+            .None => {}
+        }
+        let sh0 = "${geom.tensor_prefix}layers.${ple.layer}.ple.ple_embedding.ngram_embedding.shard_0.weight"
+        match fitq_get_opt(fitq, sh0) {
+            .Some(rec) => ple.shard_rows = rec.shape[0]
+            .None => {}
+        }
+        geom.ple = .Some(ple)
+    }
+
+    geom.validate(fitq)?
+    geom
+}
+
+pub fn QwenGeom.hc_streams(geom: QwenGeom) -> u64 {
+    match geom.residual {
+        .HyperConn4 { .. } => 4
+        .RmsNorm => 1
+    }
+}
+
+pub fn QwenGeom.hc_dim(geom: QwenGeom) -> u64 {
+    geom.hc_streams() * geom.hidden
+}
+
+pub fn QwenGeom.hc_rank(geom: QwenGeom) -> u64 {
+    match geom.residual {
+        .HyperConn4 { rank } => rank
+        .RmsNorm => 0
+    }
+}
+
+pub fn QwenGeom.is_full_attn(geom: QwenGeom, l: u64) -> bool {
+    geom.layer_is_full_attn.get_cloned(l) ?? false
+}
+
+pub fn QwenGeom.gdn_v_per_k(geom: QwenGeom) -> u64 {
+    geom.gdn_hv / geom.gdn_hk
+}
+
+pub fn QwenGeom.moe_mode(geom: QwenGeom, tp: u64) -> MoeShardMode {
+    let moe = match geom.ffn {
+        .Moe { moe_inter, shared_inter, .. } => (moe_inter, shared_inter)
+        _ => return MoeShardMode.IntraExpert
+    }
+    let moe_inter = moe.0
+    let shared_inter = moe.1
+    if tp == 1 || (moe_inter % (128 * tp) == 0 && shared_inter % (4 * tp) == 0) {
+        MoeShardMode.IntraExpert
+    } else {
+        MoeShardMode.OwnedExperts
+    }
+}
+
+/// Reject geometries the HIP kernels cannot execute: their shape limits are
+/// compile-time constants, not runtime parameters.
+pub fn QwenGeom.validate_kernel_contract(geom: QwenGeom) -> () fails { GeomError } {
+    if geom.head_dim != QSA_HEAD_DIM {
+        fail GeomError.HeadDimMismatch { got: geom.head_dim, want: QSA_HEAD_DIM }
+    }
+    if geom.rotary_dim == 0 || geom.rotary_dim > QSA_MAX_ROTARY || geom.rotary_dim % 2 != 0 {
+        fail GeomError.RotaryDimRange { got: geom.rotary_dim, max: QSA_MAX_ROTARY }
+    }
+    if geom.hidden % HIDDEN_ALIGN != 0 {
+        fail GeomError.HiddenAlign { hidden: geom.hidden, align: HIDDEN_ALIGN }
+    }
+    if geom.gdn_d != GDN_HEAD_DIM {
+        fail GeomError.GdnHeadDimMismatch { got: geom.gdn_d, want: GDN_HEAD_DIM }
+    }
+    match geom.residual {
+        .HyperConn4 { rank } => {
+            if rank > HC_MAX_RANK {
+                fail GeomError.HcLowrankTooBig { rank, max: HC_MAX_RANK }
+            }
+        }
+        .RmsNorm => {}
+    }
+    match geom.attn {
+        .Qsa { budget, idx_hq, idx_dim, idx_group } => {
+            if idx_hq != IDX_HEADS || idx_dim != IDX_DIM || idx_group != IDX_GROUP {
+                fail GeomError.IndexerShape { idx_hq, idx_dim, idx_group }
+            }
+            if geom.rope_theta != IDX_ROPE_THETA {
+                fail GeomError.IndexerRopeTheta { got: geom.rope_theta }
+            }
+            let groups = idx_budget_groups(budget, idx_group)
+            if groups > IDX_SEL_STRIDE {
+                fail GeomError.IndexerBudgetTooBig { budget, groups }
+            }
+        }
+        .DenseGqa => {}
+    }
+    match geom.ffn {
+        .Moe { n_experts, top_k, moe_inter, shared_inter } => {
+            if n_experts > MOE_MAX_EXPERTS {
+                fail GeomError.TooManyExperts { n_experts }
+            }
+            if top_k > MOE_MAX_TOP_K {
+                fail GeomError.TopKTooBig { top_k }
+            }
+            if moe_inter > MOE_MAX_INTER_LOCAL {
+                fail GeomError.MoeInterTooBig { moe_inter }
+            }
+            if moe_inter % HIDDEN_ALIGN != 0 {
+                fail GeomError.MoeInterAlign { moe_inter }
+            }
+            if shared_inter % HIDDEN_ALIGN != 0 {
+                fail GeomError.SharedInterAlign { shared_inter }
+            }
+        }
+        .DenseSwiGlu { .. } => {}
+    }
+}
+
+pub fn QwenGeom.validate(
+    geom: QwenGeom,
+    fitq: engine.fitq.Fitq,
+) -> () fails { GeomError } {
+    geom.validate_kernel_contract()?
+    let emb = fitq_get(fitq, "${geom.tensor_prefix}embed_tokens.weight")?
+    if emb.shape.len() != 2 || emb.shape[0] != geom.vocab || emb.shape[1] != geom.hidden {
+        fail GeomError.EmbedShape {
+            shape: emb.shape.clone()
+            vocab: geom.vocab
+            hidden: geom.hidden
+        }
+    }
+    let lm = fitq_get(fitq, "lm_head.weight")?
+    if lm.shape.len() != 2 || lm.shape[0] != geom.vocab || lm.shape[1] != geom.hidden {
+        fail GeomError.LmHeadShape {
+            shape: lm.shape.clone()
+            vocab: geom.vocab
+            hidden: geom.hidden
+        }
+    }
+
+    for l in 0..geom.n_layers {
+        let lp = "${geom.tensor_prefix}layers.$l."
+        match geom.residual {
+            .HyperConn4 { .. } => {
+                fitq_get(fitq, "${lp}attn_hyper_connection.hc_norm.weight")?
+                fitq_get(fitq, "${lp}mlp_hyper_connection.hc_norm.weight")?
+            }
+            .RmsNorm => {
+                fitq_get(fitq, "${lp}input_layernorm.weight")?
+                fitq_get(fitq, "${lp}post_attention_layernorm.weight")?
+            }
+        }
+        if geom.is_full_attn(l) {
+            fitq_get(fitq, "${lp}self_attn.q_proj.weight")?
+            fitq_get(fitq, "${lp}self_attn.o_proj.weight")?
+        } else {
+            fitq_get(fitq, "${lp}linear_attn.in_proj_qkv.weight")?
+            fitq_get(fitq, "${lp}linear_attn.out_proj.weight")?
+        }
+        match geom.ffn {
+            .Moe { .. } => {
+                fitq_get(fitq, "${lp}mlp.gate.weight")?
+            }
+            .DenseSwiGlu { .. } => {
+                fitq_get(fitq, "${lp}mlp.gate_proj.weight")?
+                fitq_get(fitq, "${lp}mlp.up_proj.weight")?
+                fitq_get(fitq, "${lp}mlp.down_proj.weight")?
+            }
+        }
+    }
+}
+
+pub fn QwenGeom.validate_tp(
+    geom: QwenGeom,
+    fitq: engine.fitq.Fitq,
+    tp: u64,
+    plans: [ShardPlan],
+) -> () fails { GeomError } {
+    if tp < 1 || tp > 3 || plans.len() != tp {
+        fail GeomError.UnsupportedTp { tp }
+    }
+    let first_gdn = find_layer(geom, false)
+    let first_full = find_layer(geom, true)
+    for plan in plans {
+        if first_gdn is .Some(l) {
+            let v0 = plan.gdn_hv_start * geom.gdn_d
+            let v1 = v0 + plan.gdn_hv_local * geom.gdn_d
+            check_col_cut(
+                fitq
+                tp
+                "${geom.tensor_prefix}layers.$l.linear_attn.out_proj.weight"
+                v0
+                v1
+            )?
+        }
+        if first_full is .Some(l) {
+            let kv0 = plan.hkv_start * geom.head_dim
+            let kv1 = kv0 + plan.hkv_local * geom.head_dim
+            check_row_cut(
+                fitq
+                tp
+                "${geom.tensor_prefix}layers.$l.self_attn.k_proj.weight"
+                kv0
+                kv1
+            )?
+            check_row_cut(
+                fitq
+                tp
+                "${geom.tensor_prefix}layers.$l.self_attn.v_proj.weight"
+                kv0
+                kv1
+            )?
+            let o0 = plan.hq_start * geom.head_dim
+            let o1 = o0 + plan.hq_local * geom.head_dim
+            check_col_cut(
+                fitq
+                tp
+                "${geom.tensor_prefix}layers.$l.self_attn.o_proj.weight"
+                o0
+                o1
+            )?
+        }
+        match geom.ffn {
+            .Moe { moe_inter, .. } => {
+                if plan.moe_mode == MoeShardMode.IntraExpert {
+                    let i_loc = moe_inter / tp
+                    let i0 = plan.rank * i_loc
+                    check_col_cut(
+                        fitq
+                        tp
+                        "${geom.tensor_prefix}layers.0.mlp.experts.0.down"
+                        i0
+                        i0 + i_loc
+                    )?
+                }
+            }
+            .DenseSwiGlu { .. } => {
+                check_col_cut(
+                    fitq
+                    tp
+                    "${geom.tensor_prefix}layers.0.mlp.down_proj.weight"
+                    plan.dense_inter_start
+                    plan.dense_inter_end
+                )?
+            }
+        }
+    }
+}
+
+pub fn ShardPlan.new(
+    geom: QwenGeom,
+    tp: u64,
+    rank: u64,
+) -> ShardPlan fails { GeomError } {
+    ShardPlan.with_moe_mode(geom, tp, rank, geom.moe_mode(tp))?
+}
+
+pub fn ShardPlan.with_moe_mode(
+    geom: QwenGeom,
+    tp: u64,
+    rank: u64,
+    moe_mode: MoeShardMode,
+) -> ShardPlan fails { GeomError } {
+    if tp < 1 || tp > 3 {
+        fail GeomError.ShardUnsupportedTp { tp }
+    }
+    if rank >= tp {
+        fail GeomError.RankOutOfRange { rank, tp }
+    }
+    if geom.hq % tp != 0 {
+        fail GeomError.HeadsNotDivisibleByTp { hq: geom.hq, tp }
+    }
+
+    let (vocab_start, vocab_end) = block_range(geom.vocab, 128, tp, rank)
+    let hq_local = geom.hq / tp
+    let hq_start = rank * hq_local
+    let kv_group_size = geom.hq / geom.hkv
+    let hkv_start: u64 = 0
+    let hkv_end: u64 = geom.hkv
+    if geom.hkv % tp == 0 {
+        let (s, e) = group_range(geom.hkv, tp, rank)
+        hkv_start = s
+        hkv_end = e
+    }
+
+    let (gk0, gk1) = group_range(geom.gdn_hk, tp, rank)
+    let v_per_k = geom.gdn_v_per_k()
+
+    let expert_start: u64 = 0
+    let expert_end: u64 = 0
+    match geom.ffn {
+        .Moe { n_experts, .. } => {
+            match moe_mode {
+                .IntraExpert => {
+                    expert_start = 0
+                    expert_end = n_experts
+                }
+                .OwnedExperts => {
+                    let (s, e) = group_range(n_experts, tp, rank)
+                    expert_start = s
+                    expert_end = e
+                }
+            }
+        }
+        .DenseSwiGlu { .. } => {}
+    }
+
+    let dense_inter_start: u64 = 0
+    let dense_inter_end: u64 = 0
+    match geom.ffn {
+        .DenseSwiGlu { inter } => {
+            let (s, e) = block_range(inter, 128, tp, rank)
+            dense_inter_start = s
+            dense_inter_end = e
+        }
+        .Moe { .. } => {}
+    }
+
+    let ple_shard_start: u64 = 0
+    let ple_shard_end: u64 = 0
+    match geom.ple {
+        .Some(ple) => match ple.placement {
+            .Vram => {
+                let (s, e) = group_range(ple.n_shards, tp, rank)
+                ple_shard_start = s
+                ple_shard_end = e
+            }
+            .HostMapped => {
+                ple_shard_start = 0
+                ple_shard_end = ple.n_shards
+            }
+        }
+        .None => {}
+    }
+
+    ShardPlan {
+        tp
+        rank
+        vocab_start
+        vocab_end
+        hq_start
+        hq_local
+        hkv_start
+        hkv_local: hkv_end - hkv_start
+        kv_group_size
+        gdn_hk_start: gk0
+        gdn_hk_local: gk1 - gk0
+        gdn_hv_start: gk0 * v_per_k
+        gdn_hv_local: (gk1 - gk0) * v_per_k
+        moe_mode
+        expert_start
+        expert_end
+        dense_inter_start
+        dense_inter_end
+        ple_shard_start
+        ple_shard_end
+    }
+}
+
+pub fn ShardPlan.vocab_len(plan: ShardPlan) -> u64 {
+    plan.vocab_end - plan.vocab_start
+}
+
+pub fn ShardPlan.dense_inter_len(plan: ShardPlan) -> u64 {
+    plan.dense_inter_end - plan.dense_inter_start
+}
+
+pub fn ShardPlan.gdn_conv_dim(plan: ShardPlan, geom: QwenGeom) -> u64 {
+    (2 * plan.gdn_hk_local + plan.gdn_hv_local) * geom.gdn_d
+}
+
+pub fn ShardPlan.gdn_qkvz_dim(plan: ShardPlan, geom: QwenGeom) -> u64 {
+    plan.gdn_conv_dim(geom) + plan.gdn_hv_local * geom.gdn_d
+}
+
+priv fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try std.json.Value.get(value, key) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+priv fn json_at(value: std.json.Value, index: u64) -> Option<std.json.Value> {
+    match try std.json.Value.at(value, index) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+priv fn json_u64_or_first(v: std.json.Value) -> Option<u64> {
+    match std.json.Value.as_u64(v) {
+        .Some(n) => .Some(n)
+        .None => {
+            if !std.json.Value.is_array(v) || std.json.Value.len(v) == 0 {
+                return .None
+            }
+            match json_at(v, 0) {
+                .Some(first) => std.json.Value.as_u64(first)
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn optional_u64_or(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match json_get(v, key) {
+        .Some(x) => match std.json.Value.as_u64(x) {
+            .Some(n) => n
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn read_text_geom(path: str) -> str needs { std.sys.Fs } fails { GeomError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail GeomError.ReadConfig { path: path.clone(), message: "I/O error" }
+        std.Malformed { .. } =>
+            fail GeomError.ReadConfig { path: path.clone(), message: "invalid UTF-8" }
+    }
+}
+
+priv fn req_usize(v: std.json.Value, key: str) -> u64 fails { GeomError } {
+    match json_get(v, key) {
+        .Some(x) => match std.json.Value.as_u64(x) {
+            .Some(n) => n
+            .None => fail GeomError.MissingOrNonInteger { key: key.clone() }
+        }
+        .None => fail GeomError.MissingOrNonInteger { key: key.clone() }
+    }
+}
+
+priv fn anchor_field(
+    meta: std.json.Value,
+    path: [str],
+    origin: str,
+    key: str,
+) -> str fails { GeomError } {
+    let cur = meta.clone()
+    for part in path {
+        let next = json_get(cur, part)
+        let .Some(found) = next else {
+            fail GeomError.AnchorFieldMissing {
+                origin: origin.clone()
+                path: join_dotted(path)
+                key: key.clone()
+            }
+        }
+        cur = found
+    }
+    match json_get(cur, key) {
+        .Some(t) => match std.json.Value.as_str(t) {
+            .Some(s) => s
+            .None => fail GeomError.AnchorFieldMissing {
+                origin: origin.clone()
+                path: join_dotted(path)
+                key: key.clone()
+            }
+        }
+        .None => fail GeomError.AnchorFieldMissing {
+            origin: origin.clone()
+            path: join_dotted(path)
+            key: key.clone()
+        }
+    }
+}
+
+priv fn join_dotted(path: [str]) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        if i > 0 {
+            out.push(".")
+        }
+        out.push(path[i])
+    }
+    out
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn shape_debug(shape: [u64]) -> str {
+    let out = "["
+    for i in 0..shape.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push_u64(shape[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+priv fn fitq_has(fitq: engine.fitq.Fitq, name: str) -> bool {
+    for t in fitq.tensors {
+        if t.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fitq_get_opt(fitq: engine.fitq.Fitq, name: str) -> Option<engine.fitq.TensorRec> {
+    for t in fitq.tensors {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn fitq_get(fitq: engine.fitq.Fitq, name: str) -> engine.fitq.TensorRec fails { GeomError } {
+    match fitq_get_opt(fitq, name) {
+        .Some(t) => t
+        .None => fail GeomError.MissingTensor { name: name.clone() }
+    }
+}
+
+priv fn find_ple_layer(
+    fitq: engine.fitq.Fitq,
+    n_layers: u64,
+    prefix: str,
+) -> Option<u64> {
+    for l in 0..n_layers {
+        let key = "${prefix}layers.$l.ple.conv1d.weight"
+        if fitq_has(fitq, key) {
+            return .Some(l)
+        }
+    }
+    .None
+}
+
+priv fn find_layer(geom: QwenGeom, full: bool) -> Option<u64> {
+    for l in 0..geom.n_layers {
+        if geom.is_full_attn(l) == full {
+            return .Some(l)
+        }
+    }
+    .None
+}
+
+priv fn check_col_cut(
+    fitq: engine.fitq.Fitq,
+    tp: u64,
+    name: str,
+    c0: u64,
+    c1: u64,
+) -> () fails { GeomError } {
+    let rec = fitq_get(fitq, name)?
+    let rot_in: u64 = match rec.kind {
+        .Plain8 { rot_in, .. } => rot_in
+        .Packed { rot_in, .. } => rot_in
+        _ => return
+    }
+    if rot_in > 1 && (c0 % rot_in != 0 || (c1 - c0) % rot_in != 0) {
+        fail GeomError.ColumnCutCrossesRotation {
+            name: name.clone()
+            tp
+            c0
+            c1
+            rot_in
+        }
+    }
+}
+
+priv fn check_row_cut(
+    fitq: engine.fitq.Fitq,
+    tp: u64,
+    name: str,
+    r0: u64,
+    r1: u64,
+) -> () fails { GeomError } {
+    let rec = fitq_get(fitq, name)?
+    let rot_out: u64 = match rec.kind {
+        .Plain8 { rot_out, .. } => rot_out
+        .Packed { rot_out, .. } => rot_out
+        _ => return
+    }
+    if rot_out > 1 && (r0 % rot_out != 0 || (r1 - r0) % rot_out != 0) {
+        fail GeomError.RowCutCrossesRotation {
+            name: name.clone()
+            tp
+            r0
+            r1
+            rot_out
+        }
+    }
+}

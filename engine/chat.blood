@@ -1,0 +1,1874 @@
+namespace engine.chat
+
+const IM_START: str = "<|im_start|>"
+const IM_END: str = "<|im_end|>"
+const TOOL_CALL_O: str = "<tool_call>"
+const TOOL_CALL_C: str = "</tool_call>"
+const THINK_O: str = "<think>"
+const THINK_C: str = "</think>"
+const VISION_START: str = "<|vision_start|>"
+const VISION_END: str = "<|vision_end|>"
+const IMAGE_PAD: str = "<|image_pad|>"
+const VIDEO_PAD: str = "<|video_pad|>"
+const AUDIO_START: str = "<|audio_start|>"
+const AUDIO_END: str = "<|audio_end|>"
+const AUDIO_PAD: str = "<|audio_pad|>"
+
+const QWEN38_XHIGH_INSTRUCTIONS: str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+const QWEN38_LOW_INSTRUCTIONS: str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+const QWEN38_TOOLS_HEADER: str = "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+const QWEN38_TOOL_EXAMPLE: str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"
+
+@derive(Copy, Eq)
+pub enum ChatProtocol {
+    Qwen4
+    Qwen38
+}
+
+@derive(Copy, Eq)
+pub struct ChatTemplate {
+    protocol: ChatProtocol
+}
+
+@derive(Eq)
+pub struct EncodeSegment {
+    pub text: str
+    pub allow_special: bool
+}
+
+pub enum ChatError {
+    Message { message: str }
+}
+
+pub fn ChatError.format(move e: ChatError) -> str {
+    match e {
+        .Message { message } => message
+    }
+}
+
+fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try std.json.Value.get(value, key) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+fn json_at(value: std.json.Value, index: u64) -> Option<std.json.Value> {
+    match try std.json.Value.at(value, index) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+fn json_len(value: std.json.Value) -> u64 {
+    std.json.Value.len(value)
+}
+
+fn json_string(value: std.json.Value) -> Option<str> {
+    std.json.Value.as_str(value)
+}
+
+fn json_array(items: Vec<std.json.Value>) -> std.json.Value {
+    let values = std.buf.new<std.json.Value>()
+    for item in items {
+        values.push(item.clone())
+    }
+    std.json.Value.List { items: values }
+}
+
+fn json_object(entries: [(str, std.json.Value)]) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for entry in entries {
+        keys.push(entry.0.clone())
+        values.push(entry.1.clone())
+    }
+    std.json.Value.Object { keys, values }
+}
+
+fn empty_array() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+fn object_parts(value: std.json.Value) -> Option<(Vec<str>, Vec<std.json.Value>)> {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = Vec.new()
+            let out_values: Vec<std.json.Value> = Vec.new()
+            let i: u64 = 0
+            while i < keys.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+                i += 1
+            }
+            .Some((out_keys, out_values))
+        }
+        _ => .None
+    }
+}
+
+fn array_items(value: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+fn object_get(keys: Vec<str>, values: Vec<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return .Some(values[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn object_has(keys: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn object_set(
+    mut keys: Vec<str>,
+    mut values: Vec<std.json.Value>,
+    key: str,
+    value: std.json.Value,
+) {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+        i += 1
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+fn object_remove(
+    mut keys: Vec<str>,
+    mut values: Vec<std.json.Value>,
+    key: str,
+) -> Option<std.json.Value> {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            let removed = values[i].clone()
+            let j = i
+            while j + 1 < keys.len() {
+                keys[j] = keys[j + 1].clone()
+                values[j] = values[j + 1].clone()
+                j += 1
+            }
+            keys.truncate(keys.len() - 1)
+            values.truncate(values.len() - 1)
+            return .Some(removed)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn make_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let out_keys = std.buf.new<str>()
+    let out_values = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < keys.len() {
+        out_keys.push(keys[i].clone())
+        out_values.push(values[i].clone())
+        i += 1
+    }
+    std.json.Value.Object { keys: out_keys, values: out_values }
+}
+
+fn parse_u64_opt(text: str) -> Option<u64> {
+    let failed = false
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => {
+            failed = true
+            0
+        }
+        std.Overflow { .. } => {
+            failed = true
+            0
+        }
+    }
+    if failed {
+        return .None
+    }
+    .Some(value)
+}
+
+fn parse_i64_opt(text: str) -> Option<i64> {
+    let failed = false
+    let value = try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => {
+            failed = true
+            0
+        }
+        std.Overflow { .. } => {
+            failed = true
+            0
+        }
+    }
+    if failed {
+        return .None
+    }
+    .Some(value)
+}
+
+fn expand_scientific(mantissa: str, exponent: i64) -> str {
+    let negative = mantissa.starts_with("-")
+    let unsigned = if negative { mantissa[1..].clone() } else { mantissa.clone() }
+    let dot = std.text.find_sub_in(unsigned, 0, unsigned.len(), ".") ?? unsigned.len()
+    let int_part = unsigned[0..dot].clone()
+    let frac_part = if dot < unsigned.len() { unsigned[dot + 1..].clone() } else { "" }
+    let digits = std.text.concat(int_part, frac_part)
+    let position = int_part.len().to_i64() + exponent
+    let body = if position <= 0 {
+        let zeros = std.text.repeat("0", (0 - position).to_u64())
+        "0.$zeros$digits"
+    } else if position.to_u64() >= digits.len() {
+        let zeros = std.text.repeat("0", position.to_u64() - digits.len())
+        "$digits$zeros"
+    } else {
+        let split = position.to_u64()
+        let left = digits[0..split].clone()
+        let right = digits[split..].clone()
+        "$left.$right"
+    }
+    if negative { "-$body" } else { body }
+}
+
+fn saturate_i32(value: i64) -> i64 {
+    if value > 2147483647 {
+        return 2147483647
+    }
+    if value < -2147483648 {
+        return -2147483648
+    }
+    value
+}
+
+fn f64_from_parts(positive: bool, significand: u64, exponent: i64) -> f64 {
+    let f = significand.to_f64()
+    let exp = exponent
+    loop {
+        let abs_exp = if exp < 0 { -exp } else { exp }
+        match pow10(abs_exp) {
+            .Some(power) => {
+                if exp >= 0 {
+                    f *= power
+                    if std.f64.is_infinite(f) {
+                        return f
+                    }
+                } else {
+                    f /= power
+                }
+                break
+            }
+            .None => {
+                if f == 0.0 {
+                    break
+                }
+                if exp >= 0 {
+                    return f
+                }
+                f /= 1e308
+                exp += 308
+            }
+        }
+    }
+    if positive { f } else { -f }
+}
+
+fn parse_exponent_at(
+    bytes: [u8],
+    at: u64,
+    positive: bool,
+    significand: u64,
+    starting_exp: i64,
+) -> f64 {
+    let i = at
+    let positive_exp = true
+    if i < bytes.len() && bytes[i] == '+' {
+        i += 1
+    } else if i < bytes.len() && bytes[i] == '-' {
+        positive_exp = false
+        i += 1
+    }
+    let exp: i64 = 0
+    let overflow = false
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        let digit = (bytes[i] - '0').to_i64()
+        if exp * 10 + digit > 2147483647 {
+            overflow = true
+            break
+        }
+        exp = exp * 10 + digit
+        i += 1
+    }
+    if overflow {
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            i += 1
+        }
+        if significand != 0 && positive_exp {
+            return std.f64.from_bits(0x7FF0000000000000)
+        }
+        return if positive { 0.0 } else { -0.0 }
+    }
+    let final_exp = if positive_exp {
+        saturate_i32(starting_exp + exp)
+    } else {
+        saturate_i32(starting_exp - exp)
+    }
+    f64_from_parts(positive, significand, final_exp)
+}
+
+fn parse_decimal_at(
+    bytes: [u8],
+    at: u64,
+    positive: bool,
+    significand: u64,
+    exponent_before: i64,
+) -> f64 {
+    let i = at + 1
+    let mantissa = significand
+    let exponent_after: i64 = 0
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        let digit = (bytes[i] - '0').to_u64()
+        if mantissa > (std.u64.MAX - digit) / 10 {
+            while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+                i += 1
+            }
+            let exponent = exponent_before + exponent_after
+            if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+                return parse_exponent_at(bytes, i + 1, positive, mantissa, exponent)
+            }
+            return f64_from_parts(positive, mantissa, exponent)
+        }
+        mantissa = mantissa * 10 + digit
+        exponent_after -= 1
+        i += 1
+    }
+    let exponent = exponent_before + exponent_after
+    if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+        return parse_exponent_at(bytes, i + 1, positive, mantissa, exponent)
+    }
+    f64_from_parts(positive, mantissa, exponent)
+}
+
+fn parse_long_integer_at(
+    bytes: [u8],
+    at: u64,
+    positive: bool,
+    significand: u64,
+) -> f64 {
+    let i = at
+    let exponent: i64 = 0
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        exponent += 1
+        i += 1
+    }
+    if i < bytes.len() && bytes[i] == '.' {
+        return parse_decimal_at(bytes, i, positive, significand, exponent)
+    }
+    if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+        return parse_exponent_at(bytes, i + 1, positive, significand, exponent)
+    }
+    f64_from_parts(positive, significand, exponent)
+}
+
+fn serde_f64_from_parts(text: str) -> f64 {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    let positive = true
+    if i < bytes.len() && bytes[i] == '-' {
+        positive = false
+        i += 1
+    }
+    let significand: u64 = 0
+    if i < bytes.len() && bytes[i] == '0' {
+        i += 1
+    } else {
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            let digit = (bytes[i] - '0').to_u64()
+            if significand > (std.u64.MAX - digit) / 10 {
+                return parse_long_integer_at(bytes, i, positive, significand)
+            }
+            significand = significand * 10 + digit
+            i += 1
+        }
+    }
+    if i < bytes.len() && bytes[i] == '.' {
+        return parse_decimal_at(bytes, i, positive, significand, 0)
+    }
+    if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+        return parse_exponent_at(bytes, i + 1, positive, significand, 0)
+    }
+    f64_from_parts(positive, significand, 0)
+}
+
+fn normalize_float_string(raw: str) -> str {
+    let epos = std.text.find_sub_in(raw, 0, raw.len(), "e")
+    match epos {
+        .None => raw.clone()
+        .Some(at) => {
+            let mantissa = raw[0..at].clone()
+            let exp_text = raw[at + 1..].clone()
+            let exponent = parse_i64_opt(exp_text) ?? 0
+            if exponent == -5 {
+                expand_scientific(mantissa, exponent)
+            } else if exponent > 0 {
+                "${mantissa}e+${exp_text}"
+            } else {
+                raw.clone()
+            }
+        }
+    }
+}
+
+fn format_float_text(text: str) -> str {
+    let value = serde_f64_from_parts(text)
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, value)
+    normalize_float_string(raw)
+}
+
+fn format_number(text: str) -> str {
+    if text == "-0" {
+        return "-0.0"
+    }
+    let bytes = std.bytes.of_str(text)
+    let is_float = false
+    for b in bytes {
+        if b == '.' || b == 'e' || b == 'E' {
+            is_float = true
+        }
+    }
+    if !is_float {
+        if text.starts_with("-") {
+            if parse_i64_opt(text) is .Some(_) {
+                return text.clone()
+            }
+        } else if parse_u64_opt(text) is .Some(_) {
+            return text.clone()
+        }
+    }
+    format_float_text(text)
+}
+
+fn json_quote_string(text: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: text.clone() })
+}
+
+fn compact_json(value: std.json.Value) -> str {
+    match value {
+        .Null => "null"
+        .Bool { value: flag } => if flag { "true" } else { "false" }
+        .Number { value: number } => format_number(number.text)
+        .Str { value: text } => json_quote_string(text)
+        .List { items } => {
+            let out = "["
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(compact_json(items[i].clone()))
+                i += 1
+            }
+            out.push("]")
+            out
+        }
+        .Object { keys, values } => {
+            let out = "{"
+            let i: u64 = 0
+            while i < keys.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(json_quote_string(keys[i].clone()))
+                out.push(":")
+                out.push(compact_json(values[i].clone()))
+                i += 1
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+fn py_json_dumps(value: std.json.Value) -> str {
+    let out = ""
+    write_py_json(value, mut out)
+    out
+}
+
+fn write_py_json(value: std.json.Value, mut out: str) {
+    match value {
+        .Null => out.push("null")
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" })
+        .Number { .. } => out.push(compact_json(value))
+        .Str { .. } => out.push(compact_json(value))
+        .List { items } => {
+            out.push("[")
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                write_py_json(items[i].clone(), mut out)
+                i += 1
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            let i: u64 = 0
+            while i < keys.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(compact_json(std.json.Value.Str { value: keys[i].clone() }))
+                out.push(": ")
+                write_py_json(values[i].clone(), mut out)
+                i += 1
+            }
+            out.push("}")
+        }
+    }
+}
+
+fn as_text(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone()
+        other => py_json_dumps(other)
+    }
+}
+
+fn reasoning_to_text(reasoning: Option<std.json.Value>) -> str {
+    match reasoning {
+        .None => ""
+        .Some(value) => match value {
+            .Null => ""
+            .Str { value } => value.clone()
+            .List { items } => {
+                let out = ""
+                let i: u64 = 0
+                while i < items.len() {
+                    let part = items[i].clone()
+                    if part.is_str() {
+                        out.push(std.json.Value.as_str(part) ?? "")
+                    } else if part.is_object() {
+                        let type_ok = match json_get(part, "type") {
+                            .None => true
+                            .Some(t) => match std.json.Value.as_str(t) {
+                                .Some(name) => name == "text"
+                                .None => false
+                            }
+                        }
+                        if type_ok {
+                            match json_get(part, "text") {
+                                .Some(t) => {
+                                    out.push(std.json.Value.as_str(t) ?? "")
+                                }
+                                .None => {}
+                            }
+                        } else {
+                            out.push(as_text(part))
+                        }
+                    } else {
+                        out.push(as_text(part))
+                    }
+                    i += 1
+                }
+                out
+            }
+            other => as_text(other)
+        }
+    }
+}
+
+fn push_seg(mut segs: Vec<EncodeSegment>, text: str, allow_special: bool) {
+    if !text.is_empty() {
+        segs.push(EncodeSegment { text: text.clone(), allow_special })
+    }
+}
+
+fn merge_adjacent_segments(segs: Vec<EncodeSegment>) -> Vec<EncodeSegment> {
+    let out: Vec<EncodeSegment> = Vec.new()
+    for seg in segs {
+        if out.len() > 0 && out[out.len() - 1].allow_special == seg.allow_special {
+            out[out.len() - 1].text.push(seg.text)
+        } else {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+fn debug_opt_bool(value: Option<bool>) -> str {
+    match value {
+        .None => "None"
+        .Some(true) => "Some(true)"
+        .Some(false) => "Some(false)"
+    }
+}
+
+fn debug_opt_str(value: Option<str>) -> str {
+    match value {
+        .None => "None"
+        .Some(text) => "Some(${engine.tokenizer.rust_debug_string(text)})"
+    }
+}
+
+fn qwen4_effective_effort(kwargs: std.json.Value) -> Result<str, ChatError> {
+    let enable_thinking: Option<bool> = match json_get(kwargs, "enable_thinking") {
+        .None => .None
+        .Some(value) => {
+            if value.is_null() {
+                .None
+            } else if value.is_bool() {
+                std.json.Value.as_bool(value)
+            } else {
+                return .Err(ChatError.Message {
+                    message: "unsupported enable_thinking value: ${compact_json(value)}, expected true, false, or null"
+                })
+            }
+        }
+    }
+    let reasoning_effort: Option<str> = match json_get(kwargs, "reasoning_effort") {
+        .None => .None
+        .Some(value) => {
+            if value.is_null() {
+                .None
+            } else if value.is_str() {
+                match std.json.Value.as_str(value) {
+                    .Some(name) => {
+                        if name == "xhigh" || name == "high" || name == "low" || name == "off" {
+                            .Some(name)
+                        } else {
+                            return .Err(ChatError.Message {
+                                message: "unsupported reasoning_effort value: ${compact_json(std.json.Value.Str { value: name })}, expected one of xhigh, high, low, off"
+                            })
+                        }
+                    }
+                    .None => .None
+                }
+            } else {
+                return .Err(ChatError.Message {
+                    message: "unsupported reasoning_effort value: ${compact_json(value)}, expected string or null"
+                })
+            }
+        }
+    }
+
+    let enable_debug = debug_opt_bool(enable_thinking)
+    let effort_debug = debug_opt_str(reasoning_effort)
+    match (enable_thinking, reasoning_effort) {
+        (.None, .None) => .Ok("high")
+        (.Some(true), .None) => .Ok("high")
+        (.None, .Some(effort)) => .Ok(effort)
+        (.Some(false), .None) => .Ok("off")
+        (.Some(false), .Some(effort)) => {
+            if effort == "off" {
+                .Ok("off")
+            } else {
+                .Err(ChatError.Message {
+                    message: "conflicting thinking settings: enable_thinking=$enable_debug, reasoning_effort=$effort_debug"
+                })
+            }
+        }
+        (.Some(true), .Some(effort)) => {
+            if effort != "off" {
+                .Ok(effort)
+            } else {
+                .Err(ChatError.Message {
+                    message: "conflicting thinking settings: enable_thinking=$enable_debug, reasoning_effort=$effort_debug"
+                })
+            }
+        }
+    }
+}
+
+fn normalize_qwen4_messages(
+    raw_messages: std.json.Value,
+    preserve_thinking: bool,
+) -> Vec<std.json.Value> fails { ChatError } {
+    let raw = match array_items(raw_messages) {
+        .Some(items) => items
+        .None => fail ChatError.Message { message: "messages must be a JSON array" }
+    }
+    let msgs: Vec<std.json.Value> = Vec.new()
+    for raw_message in raw {
+        let (keys, values) = match object_parts(raw_message) {
+            .Some(parts) => parts
+            .None => fail ChatError.Message { message: "each message must be a JSON object" }
+        }
+        let role = match object_get(keys, values, "role") {
+            .Some(value) => match std.json.Value.as_str(value) {
+                .Some(name) => name
+                .None => fail ChatError.Message { message: "message missing string role" }
+            }
+            .None => fail ChatError.Message { message: "message missing string role" }
+        }
+        if role == "developer" {
+            object_set(mut keys, mut values, "role", std.json.Value.Str { value: "system" })
+        } else if role != "system" && role != "user" && role != "assistant" && role != "tool" {
+            fail ChatError.Message {
+                message: "unsupported message role: ${engine.tokenizer.rust_debug_string(role)}, expected system, user, assistant, or tool"
+            }
+        }
+        if !object_has(keys, "reasoning_content") {
+            match object_remove(mut keys, mut values, "reasoning") {
+                .Some(reasoning) => object_set(mut keys, mut values, "reasoning_content", reasoning)
+                .None => {}
+            }
+        }
+        msgs.push(make_object(keys, values))
+    }
+
+    if !preserve_thinking {
+        let last_user: u64 = 0
+        let found_user = false
+        let i: u64 = 0
+        while i < msgs.len() {
+            let role = match json_get(msgs[i].clone(), "role") {
+                .Some(value) => std.json.Value.as_str(value) ?? ""
+                .None => ""
+            }
+            if role == "user" {
+                last_user = i
+                found_user = true
+            }
+            i += 1
+        }
+        if found_user {
+            let j: u64 = 0
+            while j < last_user {
+                let role = match json_get(msgs[j].clone(), "role") {
+                    .Some(value) => std.json.Value.as_str(value) ?? ""
+                    .None => ""
+                }
+                if role == "assistant" {
+                    match object_parts(msgs[j].clone()) {
+                        .Some((keys, values)) => {
+                            object_set(mut keys, mut values, "reasoning_content", empty_array())
+                            msgs[j] = make_object(keys, values)
+                        }
+                        .None => {}
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+
+    reorder_tool_results(msgs)
+}
+
+fn value_to_id_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone()
+        other => compact_json(other)
+    }
+}
+
+fn tool_call_id_index(tool_calls: Option<std.json.Value>) -> std.Map<str, u64> {
+    let index: std.Map<str, u64> = std.Map.new()
+    let calls = match tool_calls {
+        .Some(value) => array_items(value) ?? []
+        .None => []
+    }
+    let pos: u64 = 0
+    while pos < calls.len() {
+        if calls[pos].is_object() {
+            match json_get(calls[pos].clone(), "id") {
+                .Some(id_value) => {
+                    if !id_value.is_null() {
+                        let key = value_to_id_string(id_value)
+                        if !index.contains(key.clone()) {
+                            index.insert(key, pos + 1)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        pos += 1
+    }
+    index
+}
+
+struct ToolRun {
+    matched: Option<u64>
+    offset: u64
+    message: std.json.Value
+}
+
+fn reorder_tool_results(msgs: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.with_capacity(msgs.len())
+    let id_index: std.Map<str, u64> = std.Map.new()
+    let i: u64 = 0
+    let n = msgs.len()
+    while i < n {
+        let role = match json_get(msgs[i].clone(), "role") {
+            .Some(value) => std.json.Value.as_str(value) ?? ""
+            .None => ""
+        }
+        if role == "assistant" {
+            id_index = tool_call_id_index(json_get(msgs[i].clone(), "tool_calls"))
+            out.push(msgs[i].clone())
+            i += 1
+            continue
+        }
+        if role != "tool" {
+            out.push(msgs[i].clone())
+            i += 1
+            continue
+        }
+
+        let run: Vec<ToolRun> = Vec.new()
+        let unresolved = false
+        let offset: u64 = 0
+        while i < n {
+            let tool_role = match json_get(msgs[i].clone(), "role") {
+                .Some(value) => std.json.Value.as_str(value) ?? ""
+                .None => ""
+            }
+            if tool_role != "tool" {
+                break
+            }
+            let message = msgs[i].clone()
+            let cid: Option<std.json.Value> = match json_get(message, "tool_call_id") {
+                .Some(value) => .Some(value)
+                .None => json_get(message, "id")
+            }
+            let matched: Option<u64> = match cid {
+                .Some(value) => {
+                    if value.is_null() {
+                        .None
+                    } else {
+                        id_index.get_cloned(value_to_id_string(value))
+                    }
+                }
+                .None => .None
+            }
+            if matched.is_none() {
+                unresolved = true
+            }
+            run.push(ToolRun { matched, offset, message })
+            offset += 1
+            i += 1
+        }
+        if !unresolved {
+            let a: u64 = 1
+            while a < run.len() {
+                let item = run[a].clone()
+                let item_pos = item.matched ?? std.u64.MAX
+                let b = a
+                while b > 0 {
+                    let prev_pos = run[b - 1].matched ?? std.u64.MAX
+                    if prev_pos <= item_pos {
+                        break
+                    }
+                    run[b] = run[b - 1].clone()
+                    b -= 1
+                }
+                run[b] = item
+                a += 1
+            }
+        }
+        for item in move run {
+            out.push(item.message)
+        }
+    }
+    out
+}
+
+fn normalize_tool_specs(tools: Option<std.json.Value>) -> Vec<std.json.Value> fails { ChatError } {
+    let arr = match tools {
+        .Some(value) => array_items(value) ?? []
+        .None => []
+    }
+    let out: Vec<std.json.Value> = Vec.with_capacity(arr.len())
+    for tool in arr {
+        if !tool.is_object() {
+            fail ChatError.Message { message: "tool spec must be a JSON object" }
+        }
+        let type_is_function = match json_get(tool, "type") {
+            .Some(value) => (std.json.Value.as_str(value) ?? "") == "function"
+            .None => false
+        }
+        let has_function = json_get(tool, "function").is_some()
+        if type_is_function && has_function {
+            out.push(tool.clone())
+        } else if has_function {
+            let function = json_get(tool, "function") ?? std.json.Value.Null
+            out.push(json_object([
+                ("type", std.json.Value.Str { value: "function" }),
+                ("function", function),
+            ]))
+        } else {
+            out.push(json_object([
+                ("type", std.json.Value.Str { value: "function" }),
+                ("function", tool.clone()),
+            ]))
+        }
+    }
+    out
+}
+
+fn render_qwen4_content(
+    mut segs: Vec<EncodeSegment>,
+    content: Option<std.json.Value>,
+) fails { ChatError } {
+    let value = match content {
+        .Some(value) => value
+        .None => return
+    }
+    if value.is_null() {
+        return
+    }
+    if value.is_str() {
+        push_seg(mut segs, std.json.Value.as_str(value) ?? "", false)
+        return
+    }
+    if value.is_array() {
+        let parts = array_items(value) ?? []
+        for part in parts {
+            if part.is_str() {
+                push_seg(mut segs, std.json.Value.as_str(part) ?? "", false)
+                continue
+            }
+            let ptype: Option<str> = match json_get(part, "type") {
+                .Some(value) => std.json.Value.as_str(value)
+                .None => .None
+            }
+            match ptype {
+                .Some(name) => {
+                    if name == "text" {
+                        match json_get(part, "text") {
+                            .Some(text) => {
+                                push_seg(mut segs, std.json.Value.as_str(text) ?? "", false)
+                            }
+                            .None => {}
+                        }
+                    } else if name == "image" || name == "image_url" {
+                        push_seg(mut segs, "$VISION_START$IMAGE_PAD$VISION_END", true)
+                    } else if name == "video" || name == "video_url" {
+                        push_seg(mut segs, "$VISION_START$VIDEO_PAD$VISION_END", true)
+                    } else if name == "audio" || name == "audio_url" {
+                        push_seg(mut segs, "$AUDIO_START$AUDIO_PAD$AUDIO_END", true)
+                    } else {
+                        fail ChatError.Message {
+                            message: "unsupported content part type: ${debug_opt_str(.Some(name))}"
+                        }
+                    }
+                }
+                .None => fail ChatError.Message {
+                    message: "unsupported content part type: None"
+                }
+            }
+        }
+        return
+    }
+    push_seg(mut segs, as_text(value), false)
+}
+
+fn render_qwen4_tools_block(mut segs: Vec<EncodeSegment>, tools: Vec<std.json.Value>) {
+    push_seg(
+        mut segs,
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        true
+    )
+    for tool in tools {
+        push_seg(mut segs, py_json_dumps(tool), false)
+        push_seg(mut segs, "\n", true)
+    }
+    push_seg(
+        mut segs,
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+        true
+    )
+    push_seg(mut segs, "$TOOL_CALL_O\n", true)
+    push_seg(
+        mut segs,
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+        false
+    )
+    push_seg(mut segs, TOOL_CALL_C, true)
+}
+
+fn render_qwen4_system(
+    mut segs: Vec<EncodeSegment>,
+    message: std.json.Value,
+    tools: Option<Vec<std.json.Value>>,
+) fails { ChatError } {
+    push_seg(mut segs, "${IM_START}system\n", true)
+    let content_segs: Vec<EncodeSegment> = Vec.new()
+    render_qwen4_content(mut content_segs, json_get(message, "content"))?
+    let has_content = false
+    for seg in content_segs {
+        if !seg.text.is_empty() {
+            has_content = true
+        }
+    }
+    for seg in content_segs {
+        segs.push(seg.clone())
+    }
+    if tools is .Some(tool_list) {
+        if !tool_list.is_empty() {
+            if has_content {
+                push_seg(mut segs, "\n\n", true)
+            }
+            render_qwen4_tools_block(mut segs, tool_list)
+        }
+    }
+    push_seg(mut segs, "$IM_END\n", true)
+}
+
+fn render_qwen4_user(mut segs: Vec<EncodeSegment>, message: std.json.Value) fails { ChatError } {
+    push_seg(mut segs, "${IM_START}user\n", true)
+    render_qwen4_content(mut segs, json_get(message, "content"))?
+    push_seg(mut segs, "$IM_END\n", true)
+}
+
+fn render_qwen4_tool(mut segs: Vec<EncodeSegment>, message: std.json.Value) fails { ChatError } {
+    push_seg(mut segs, "${IM_START}tool\n", true)
+    render_qwen4_content(mut segs, json_get(message, "content"))?
+    push_seg(mut segs, "\n$IM_END\n", true)
+}
+
+fn normalize_qwen4_arguments(
+    args: Option<std.json.Value>,
+) -> Vec<(str, std.json.Value)> fails { ChatError } {
+    let value = match args {
+        .Some(value) => value
+        .None => return []
+    }
+    if value.is_null() {
+        return []
+    }
+    let effective = if value.is_str() {
+        let text = std.json.Value.as_str(value) ?? ""
+        let trimmed = engine.tokenizer.trim_whitespace(text)
+        if trimmed.is_empty() {
+            return []
+        }
+        match try std.json.Value.parse(trimmed) {
+            .Ok(parsed) => parsed
+            .Err(_) => fail ChatError.Message {
+                message: "tool arguments not valid JSON: ${engine.tokenizer.rust_debug_string(text)}"
+            }
+        }
+    } else {
+        value
+    }
+
+    if effective.is_object() {
+        let (keys, values) = object_parts(effective) ?? ([], [])
+        let out: Vec<(str, std.json.Value)> = Vec.new()
+        let i: u64 = 0
+        while i < keys.len() {
+            out.push((keys[i].clone(), values[i].clone()))
+            i += 1
+        }
+        return out
+    }
+    if effective.is_array() {
+        let items = array_items(effective) ?? []
+        let out: Vec<(str, std.json.Value)> = Vec.new()
+        for item in items {
+            if !item.is_object() {
+                fail ChatError.Message {
+                    message: "list argument element must be object, got ${compact_json(item)}"
+                }
+            }
+            let (keys, values) = object_parts(item) ?? ([], [])
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1
+            }
+        }
+        return out
+    }
+    fail ChatError.Message {
+        message: "unsupported arguments type: ${compact_json(effective)}"
+    }
+}
+
+fn render_qwen4_tool_call(
+    mut segs: Vec<EncodeSegment>,
+    tool_call: std.json.Value,
+) fails { ChatError } {
+    let name: str = ""
+    let args: Option<std.json.Value> = .None
+    match json_get(tool_call, "function") {
+        .Some(function) => {
+            if function.is_object() {
+                name = match json_get(function, "name") {
+                    .Some(value) => std.json.Value.as_str(value) ?? ""
+                    .None => ""
+                }
+                args = json_get(function, "arguments")
+            } else {
+                name = match json_get(tool_call, "name") {
+                    .Some(value) => std.json.Value.as_str(value) ?? ""
+                    .None => ""
+                }
+                args = json_get(tool_call, "arguments")
+            }
+        }
+        .None => {
+            name = match json_get(tool_call, "name") {
+                .Some(value) => std.json.Value.as_str(value) ?? ""
+                .None => ""
+            }
+            args = json_get(tool_call, "arguments")
+        }
+    }
+
+    let pairs = normalize_qwen4_arguments(args)?
+    let body = "<function=$name>\n"
+    for pair in pairs {
+        body.push("<parameter=${pair.0}>\n")
+        body.push(as_text(pair.1))
+        body.push("\n</parameter>\n")
+    }
+    body.push("</function>\n")
+    push_seg(mut segs, "$TOOL_CALL_O\n", true)
+    push_seg(mut segs, body, false)
+    push_seg(mut segs, TOOL_CALL_C, true)
+}
+
+fn render_qwen4_assistant(
+    mut segs: Vec<EncodeSegment>,
+    message: std.json.Value,
+) fails { ChatError } {
+    push_seg(mut segs, "${IM_START}assistant\n", true)
+
+    let content_block: Vec<EncodeSegment> = Vec.new()
+    render_qwen4_content(mut content_block, json_get(message, "content"))?
+
+    let i: u64 = 0
+    while i < content_block.len() {
+        if content_block[i].text.is_empty() {
+            i += 1
+            continue
+        }
+        if content_block[i].allow_special {
+            break
+        }
+        content_block[i].text = engine.tokenizer.trim_whitespace_start(content_block[i].text.clone())
+        if !content_block[i].text.is_empty() {
+            break
+        }
+        i += 1
+    }
+    let j = content_block.len()
+    while j > 0 {
+        j -= 1
+        if content_block[j].text.is_empty() {
+            continue
+        }
+        if content_block[j].allow_special {
+            break
+        }
+        content_block[j].text = engine.tokenizer.trim_whitespace_end(content_block[j].text.clone())
+        if !content_block[j].text.is_empty() {
+            break
+        }
+    }
+
+    let reasoning_text = engine.tokenizer.trim_whitespace(reasoning_to_text(json_get(message, "reasoning_content")))
+    push_seg(mut segs, THINK_O, true)
+    push_seg(mut segs, reasoning_text, false)
+    push_seg(mut segs, THINK_C, true)
+
+    for seg in content_block {
+        push_seg(mut segs, seg.text, seg.allow_special)
+    }
+
+    match json_get(message, "tool_calls") {
+        .Some(calls) => {
+            if calls.is_array() {
+                let items = array_items(calls) ?? []
+                for call in items {
+                    render_qwen4_tool_call(mut segs, call)?
+                }
+            }
+        }
+        .None => {}
+    }
+
+    push_seg(mut segs, IM_END, true)
+    push_seg(mut segs, "\n", true)
+}
+
+pub fn qwen4_encode_segments(
+    messages: std.json.Value,
+    tools: Option<std.json.Value>,
+    kwargs: std.json.Value,
+    add_generation_prompt: bool,
+) -> Vec<EncodeSegment> fails { ChatError } {
+    let effort = match qwen4_effective_effort(kwargs) {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+    let preserve_thinking = match json_get(kwargs, "preserve_thinking") {
+        .None => true
+        .Some(value) => {
+            if value.is_null() {
+                true
+            } else if value.is_bool() {
+                std.json.Value.as_bool(value) ?? true
+            } else {
+                fail ChatError.Message {
+                    message: "unsupported preserve_thinking value: ${compact_json(value)}, expected true, false, or null"
+                }
+            }
+        }
+    }
+
+    let normalized = normalize_qwen4_messages(messages, preserve_thinking)?
+    let tools_norm = normalize_tool_specs(tools)?
+    let system = json_object([
+        ("role", std.json.Value.Str { value: "system" }),
+        ("content", std.json.Value.Str { value: "Reasoning effort is set to $effort." }),
+    ])
+    let msgs: Vec<std.json.Value> = [system]
+    for message in move normalized {
+        msgs.push(message)
+    }
+
+    let tools_target: Option<u64> = if tools_norm.is_empty() { .None } else { .Some(0) }
+    let segs: Vec<EncodeSegment> = Vec.new()
+    let i: u64 = 0
+    while i < msgs.len() {
+        let role = match json_get(msgs[i].clone(), "role") {
+            .Some(value) => std.json.Value.as_str(value) ?? ""
+            .None => ""
+        }
+        if role == "system" {
+            let tools_for_system: Option<Vec<std.json.Value>> = match tools_target {
+                .Some(target) => {
+                    if target == i {
+                        .Some(tools_norm.clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            render_qwen4_system(mut segs, msgs[i].clone(), tools_for_system)?
+        } else if role == "user" {
+            render_qwen4_user(mut segs, msgs[i].clone())?
+        } else if role == "assistant" {
+            render_qwen4_assistant(mut segs, msgs[i].clone())?
+        } else if role == "tool" {
+            render_qwen4_tool(mut segs, msgs[i].clone())?
+        } else {
+            fail ChatError.Message {
+                message: "unsupported message role: ${engine.tokenizer.rust_debug_string(role)}, expected system, user, assistant, or tool"
+            }
+        }
+        i += 1
+    }
+
+    if add_generation_prompt {
+        push_seg(mut segs, "${IM_START}assistant\n", true)
+        push_seg(mut segs, THINK_O, true)
+        if effort == "off" {
+            push_seg(mut segs, THINK_C, true)
+        }
+    }
+    segs
+}
+
+fn qwen38_enable_thinking(kwargs: std.json.Value) -> Result<bool, ChatError> {
+    match json_get(kwargs, "enable_thinking") {
+        .None => .Ok(true)
+        .Some(value) => {
+            if value.is_null() {
+                .Ok(true)
+            } else if value.is_bool() {
+                match std.json.Value.as_bool(value) {
+                    .Some(enabled) => .Ok(enabled)
+                    .None => .Ok(true)
+                }
+            } else {
+                .Err(ChatError.Message {
+                    message: "unsupported enable_thinking value: ${compact_json(value)}, expected true, false, or null"
+                })
+            }
+        }
+    }
+}
+
+fn qwen38_render_content(
+    mut segs: Vec<EncodeSegment>,
+    content: Option<std.json.Value>,
+    is_system: bool,
+) fails { ChatError } {
+    let value = match content {
+        .Some(value) => value
+        .None => return
+    }
+    if value.is_null() {
+        return
+    }
+    if value.is_str() {
+        push_seg(mut segs, std.json.Value.as_str(value) ?? "", false)
+        return
+    }
+    if value.is_array() {
+        let items = array_items(value) ?? []
+        for item in items {
+            let item_type: Option<str> = match json_get(item, "type") {
+                .Some(value) => std.json.Value.as_str(value)
+                .None => .None
+            }
+            let has_image = json_get(item, "image").is_some()
+                || json_get(item, "image_url").is_some()
+                || (item_type.clone() ?? "") == "image"
+            let has_video = json_get(item, "video").is_some()
+                || (item_type.clone() ?? "") == "video"
+            if has_image {
+                if is_system {
+                    fail ChatError.Message { message: "System message cannot contain images." }
+                }
+                push_seg(mut segs, "$VISION_START$IMAGE_PAD$VISION_END", true)
+            } else if has_video {
+                if is_system {
+                    fail ChatError.Message { message: "System message cannot contain videos." }
+                }
+                push_seg(mut segs, "$VISION_START$VIDEO_PAD$VISION_END", true)
+            } else {
+                match json_get(item, "text") {
+                    .Some(text) => {
+                        if !text.is_null() {
+                            push_seg(mut segs, as_text(text), false)
+                        }
+                    }
+                    .None => {
+                        if item.is_str() {
+                            push_seg(mut segs, std.json.Value.as_str(item) ?? "", false)
+                        } else {
+                            fail ChatError.Message { message: "Unexpected item type in content." }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    fail ChatError.Message {
+        message: "Unexpected content type: ${compact_json(value)}"
+    }
+}
+
+fn qwen38_trim_content(move segs: Vec<EncodeSegment>) -> Vec<EncodeSegment> {
+    while segs.len() > 0 {
+        let trimmed = engine.tokenizer.trim_whitespace_start(segs[0].text.clone())
+        if trimmed.is_empty() {
+            let _removed = segs.try_remove(0)
+        } else {
+            if trimmed.len() != segs[0].text.len() {
+                segs[0].text = trimmed
+            }
+            break
+        }
+    }
+    while segs.len() > 0 {
+        let last = segs.len() - 1
+        let trimmed = engine.tokenizer.trim_whitespace_end(segs[last].text.clone())
+        if trimmed.is_empty() {
+            let _removed = segs.try_remove(last)
+        } else {
+            if trimmed.len() != segs[last].text.len() {
+                segs[last].text = trimmed
+            }
+            break
+        }
+    }
+    segs
+}
+
+priv fn qwen38_render_tool_call(
+    mut segs: Vec<EncodeSegment>,
+    call: std.json.Value,
+    first: bool,
+    content_nonempty: bool,
+) fails { ChatError } {
+    let function = match json_get(call, "function") {
+        .Some(value) => value
+        .None => call
+    }
+    let name = match json_get(function, "name") {
+        .Some(value) => match std.json.Value.as_str(value) {
+            .Some(name) => name
+            .None => fail ChatError.Message { message: "tool_call missing name" }
+        }
+        .None => fail ChatError.Message { message: "tool_call missing name" }
+    }
+    let prefix = if first {
+        if content_nonempty { "\n\n<tool_call>\n" } else { "<tool_call>\n" }
+    } else {
+        "\n<tool_call>\n"
+    }
+    push_seg(mut segs, prefix, true)
+    push_seg(mut segs, "<function=$name>\n", false)
+    match json_get(function, "arguments") {
+        .None => {}
+        .Some(args) => {
+            if args.is_null() {
+                // No arguments.
+            } else if args.is_str() {
+                let text = std.json.Value.as_str(args) ?? ""
+                if !text.is_empty() {
+                    let parsed = match try std.json.Value.parse(text) {
+                        .Ok(value) => value
+                        .Err(_) => fail ChatError.Message {
+                            message: "tool_call arguments are not valid JSON"
+                        }
+                    }
+                    qwen38_render_arguments(mut segs, parsed)?
+                }
+            } else if args.is_object() {
+                qwen38_render_arguments(mut segs, args)?
+            } else {
+                fail ChatError.Message {
+                    message: "tool_call arguments must be a string or object, got ${compact_json(args)}"
+                }
+            }
+        }
+    }
+    push_seg(mut segs, "</function>\n</tool_call>", true)
+}
+
+fn qwen38_render_arguments(
+    mut segs: Vec<EncodeSegment>,
+    args: std.json.Value,
+) fails { ChatError } {
+    let (keys, values) = match object_parts(args) {
+        .Some(parts) => parts
+        .None => fail ChatError.Message { message: "tool_call arguments must be a JSON object" }
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        push_seg(mut segs, "<parameter=${keys[i]}>\n", false)
+        if values[i].is_str() {
+            push_seg(mut segs, std.json.Value.as_str(values[i].clone()) ?? "", false)
+        } else {
+            push_seg(mut segs, py_json_dumps(values[i].clone()), false)
+        }
+        push_seg(mut segs, "\n</parameter>\n", false)
+        i += 1
+    }
+}
+
+fn qwen38_encode_segments(
+    messages: std.json.Value,
+    tools: Option<std.json.Value>,
+    kwargs: std.json.Value,
+    add_generation_prompt: bool,
+) -> Vec<EncodeSegment> fails { ChatError } {
+    let msgs = match array_items(messages) {
+        .Some(items) => items
+        .None => fail ChatError.Message { message: "messages must be a JSON array" }
+    }
+    if msgs.is_empty() {
+        fail ChatError.Message { message: "No messages provided." }
+    }
+    let thinking_on = match qwen38_enable_thinking(kwargs) {
+        .Ok(value) => value
+        .Err(e) => fail e
+    }
+    let instructions: Option<str> = if thinking_on {
+        let effort = match json_get(kwargs, "reasoning_effort") {
+            .None => "xhigh"
+            .Some(value) => {
+                if value.is_null() {
+                    "xhigh"
+                } else if value.is_str() {
+                    std.json.Value.as_str(value) ?? ""
+                } else {
+                    fail ChatError.Message {
+                        message: "unsupported reasoning_effort value: ${compact_json(value)}, expected string or null"
+                    }
+                }
+            }
+        }
+        if effort == "xhigh" {
+            .Some(QWEN38_XHIGH_INSTRUCTIONS)
+        } else if effort == "medium" {
+            .None
+        } else if effort == "low" {
+            .Some(QWEN38_LOW_INSTRUCTIONS)
+        } else {
+            fail ChatError.Message {
+                message: "Unexpected reasoning effort ${effort}. Supported types are xhigh (default), medium, and low."
+            }
+        }
+    } else {
+        .None
+    }
+    let preserve_thinking = match json_get(kwargs, "preserve_thinking") {
+        .None => true
+        .Some(value) => {
+            if value.is_null() {
+                true
+            } else if value.is_bool() {
+                std.json.Value.as_bool(value) ?? true
+            } else {
+                fail ChatError.Message {
+                    message: "unsupported preserve_thinking value: ${compact_json(value)}, expected true, false, or null"
+                }
+            }
+        }
+    }
+    let tools_norm = normalize_tool_specs(tools)?
+
+    let segs: Vec<EncodeSegment> = Vec.new()
+    let first_is_system = match json_get(msgs[0].clone(), "role") {
+        .Some(value) => (std.json.Value.as_str(value) ?? "") == "system"
+        .None => false
+    }
+
+    if !tools_norm.is_empty() {
+        push_seg(mut segs, "${IM_START}system\n", true)
+        if instructions is .Some(instr) {
+            push_seg(mut segs, "$instr\n\n", true)
+        }
+        push_seg(mut segs, QWEN38_TOOLS_HEADER, true)
+        for tool in tools_norm {
+            push_seg(mut segs, "\n", true)
+            push_seg(mut segs, py_json_dumps(tool), false)
+        }
+        push_seg(mut segs, "\n</tools>", true)
+        push_seg(mut segs, QWEN38_TOOL_EXAMPLE, true)
+        if first_is_system {
+            let content: Vec<EncodeSegment> = Vec.new()
+            qwen38_render_content(mut content, json_get(msgs[0].clone(), "content"), true)?
+            let content = qwen38_trim_content(move content)
+            if !content.is_empty() {
+                push_seg(mut segs, "\n\n", true)
+                for seg in content {
+                    segs.push(seg.clone())
+                }
+            }
+        }
+        push_seg(mut segs, "$IM_END\n", true)
+    } else if first_is_system {
+        let content: Vec<EncodeSegment> = Vec.new()
+        qwen38_render_content(mut content, json_get(msgs[0].clone(), "content"), true)?
+        let content = qwen38_trim_content(move content)
+        if !content.is_empty() {
+            push_seg(mut segs, "${IM_START}system\n", true)
+            if instructions is .Some(instr) {
+                push_seg(mut segs, "$instr\n\n", true)
+            }
+            for seg in content {
+                segs.push(seg.clone())
+            }
+            push_seg(mut segs, "$IM_END\n", true)
+        } else if instructions is .Some(instr) {
+            push_seg(mut segs, "${IM_START}system\n$instr$IM_END\n", true)
+        }
+    } else if instructions is .Some(instr) {
+        push_seg(mut segs, "${IM_START}system\n$instr$IM_END\n", true)
+    }
+
+    let last_query_index = msgs.len() - 1
+    let found_query = false
+    let index = msgs.len()
+    while index > 0 {
+        index -= 1
+        let role = match json_get(msgs[index].clone(), "role") {
+            .Some(value) => std.json.Value.as_str(value) ?? ""
+            .None => ""
+        }
+        if role != "user" {
+            continue
+        }
+        let content: Vec<EncodeSegment> = Vec.new()
+        qwen38_render_content(mut content, json_get(msgs[index].clone(), "content"), false)?
+        let text = ""
+        for seg in content {
+            text.push(seg.text)
+        }
+        let trimmed = engine.tokenizer.trim_whitespace(text)
+        let wrapped = trimmed.starts_with("<tool_response>") && trimmed.ends_with("</tool_response>")
+        if !wrapped {
+            last_query_index = index
+            found_query = true
+            break
+        }
+    }
+    if !found_query {
+        fail ChatError.Message { message: "No user query found in messages." }
+    }
+
+    let index: u64 = 0
+    while index < msgs.len() {
+        let role: Option<str> = match json_get(msgs[index].clone(), "role") {
+            .Some(value) => std.json.Value.as_str(value)
+            .None => .None
+        }
+        match role {
+            .Some(name) => {
+                if name == "system" {
+                    if index != 0 {
+                        fail ChatError.Message { message: "System message must be at the beginning." }
+                    }
+                } else if name == "user" {
+                    push_seg(mut segs, "${IM_START}user\n", true)
+                    let content: Vec<EncodeSegment> = Vec.new()
+                    qwen38_render_content(mut content, json_get(msgs[index].clone(), "content"), false)?
+                    for seg in qwen38_trim_content(move content) {
+                        segs.push(seg.clone())
+                    }
+                    push_seg(mut segs, "$IM_END\n", true)
+                } else if name == "assistant" {
+                    push_seg(mut segs, "${IM_START}assistant\n", true)
+                    let content: Vec<EncodeSegment> = Vec.new()
+                    qwen38_render_content(mut content, json_get(msgs[index].clone(), "content"), false)?
+                    let content = qwen38_trim_content(move content)
+                    if preserve_thinking || index > last_query_index {
+                        push_seg(mut segs, "${THINK_O}\n", true)
+                        if json_get(msgs[index].clone(), "reasoning_content") is .Some(reasoning) {
+                            if reasoning.is_str() {
+                                let text = engine.tokenizer.trim_whitespace(std.json.Value.as_str(reasoning) ?? "")
+                                push_seg(mut segs, text, false)
+                            }
+                        }
+                        push_seg(mut segs, "\n${THINK_C}\n\n", true)
+                    }
+                    let content_nonempty = !content.is_empty()
+                    for seg in content {
+                        segs.push(seg.clone())
+                    }
+                    match json_get(msgs[index].clone(), "tool_calls") {
+                        .Some(calls) => {
+                            if calls.is_array() {
+                                let items = array_items(calls) ?? []
+                                let call_index: u64 = 0
+                                while call_index < items.len() {
+                                    qwen38_render_tool_call(
+                                        mut segs,
+                                        items[call_index].clone(),
+                                        call_index == 0,
+                                        content_nonempty
+                                    )?
+                                    call_index += 1
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    push_seg(mut segs, "$IM_END\n", true)
+                } else if name == "tool" {
+                    let prev_is_tool = index > 0 && match json_get(msgs[index - 1].clone(), "role") {
+                        .Some(value) => (std.json.Value.as_str(value) ?? "") == "tool"
+                        .None => false
+                    }
+                    if index == 0 || !prev_is_tool {
+                        push_seg(mut segs, "${IM_START}user", true)
+                    }
+                    push_seg(mut segs, "\n<tool_response>\n", true)
+                    let content: Vec<EncodeSegment> = Vec.new()
+                    qwen38_render_content(mut content, json_get(msgs[index].clone(), "content"), false)?
+                    for seg in qwen38_trim_content(move content) {
+                        segs.push(seg.clone())
+                    }
+                    push_seg(mut segs, "\n</tool_response>", true)
+                    let next_is_tool = index + 1 < msgs.len() && match json_get(msgs[index + 1].clone(), "role") {
+                        .Some(value) => (std.json.Value.as_str(value) ?? "") == "tool"
+                        .None => false
+                    }
+                    if !next_is_tool {
+                        push_seg(mut segs, "$IM_END\n", true)
+                    }
+                } else {
+                    fail ChatError.Message { message: "Unexpected message role: $name" }
+                }
+            }
+            .None => fail ChatError.Message { message: "message missing role" }
+        }
+        index += 1
+    }
+
+    if add_generation_prompt {
+        push_seg(mut segs, "${IM_START}assistant\n", true)
+        if !thinking_on {
+            push_seg(mut segs, "${THINK_O}\n\n${THINK_C}\n\n", true)
+        } else {
+            push_seg(mut segs, "${THINK_O}\n", true)
+        }
+    }
+    merge_adjacent_segments(segs)
+}
+
+pub fn ChatTemplate.qwen4() -> ChatTemplate {
+    ChatTemplate { protocol: ChatProtocol.Qwen4 }
+}
+
+pub fn ChatTemplate.qwen38() -> ChatTemplate {
+    ChatTemplate { protocol: ChatProtocol.Qwen38 }
+}
+
+pub fn ChatTemplate.protocol(tmpl: ChatTemplate) -> ChatProtocol {
+    tmpl.protocol
+}
+
+pub fn ChatTemplate.from_model_dir(
+    dir: str,
+) -> ChatTemplate needs { std.sys.Fs } fails { ChatError } {
+    let config_path = std.path.join(dir, "config.json")
+    let config_text = try {
+        std.sys.Fs.read_text(config_path)?
+    } catch {
+        std.sys.IoError { .. } => fail ChatError.Message { message: "read $config_path: I/O error" }
+        std.Malformed { .. } => fail ChatError.Message { message: "read $config_path: I/O error" }
+    }
+    let config = match try std.json.Value.parse(config_text) {
+        .Ok(value) => value
+        .Err(_) => fail ChatError.Message { message: "parse $config_path: invalid JSON" }
+    }
+    let model_type = match json_get(config, "model_type") {
+        .Some(value) => std.json.Value.as_str(value) ?? ""
+        .None => ""
+    }
+    if model_type == "qwen4_moe" || model_type == "qwen4_exp" {
+        return ChatTemplate.qwen4()
+    }
+    if model_type == "qwen3_5" {
+        let cfg_path = std.path.join(dir, "tokenizer_config.json")
+        let cfg_text = try {
+            std.sys.Fs.read_text(cfg_path)?
+        } catch {
+            std.sys.IoError { .. } => fail ChatError.Message { message: "read $cfg_path: I/O error" }
+            std.Malformed { .. } => fail ChatError.Message { message: "read $cfg_path: I/O error" }
+        }
+        let cfg = match try std.json.Value.parse(cfg_text) {
+            .Ok(value) => value
+            .Err(_) => fail ChatError.Message { message: "parse $cfg_path: invalid JSON" }
+        }
+        let template = match json_get(cfg, "chat_template") {
+            .Some(value) => std.json.Value.as_str(value) ?? ""
+            .None => ""
+        }
+        if !template.contains("Reasoning effort is set to xhigh") {
+            fail ChatError.Message {
+                message: "$dir: qwen3_5 model carries a chat template this engine does not implement"
+            }
+        }
+        return ChatTemplate.qwen38()
+    }
+    fail ChatError.Message {
+        message: "unsupported model_type ${engine.tokenizer.rust_debug_string(model_type)} in $config_path"
+    }
+}
+
+pub fn ChatTemplate.thinking_enabled(tmpl: ChatTemplate, kwargs: std.json.Value) -> bool {
+    match ChatTemplate.protocol(tmpl) {
+        .Qwen4 => match qwen4_effective_effort(kwargs) {
+            .Ok(effort) => effort != "off"
+            .Err(_) => true
+        }
+        .Qwen38 => match qwen38_enable_thinking(kwargs) {
+            .Ok(enabled) => enabled
+            .Err(_) => true
+        }
+    }
+}
+
+pub fn ChatTemplate.encode_segments(
+    tmpl: ChatTemplate,
+    messages: std.json.Value,
+    tools: Option<std.json.Value>,
+    kwargs: std.json.Value,
+    add_generation_prompt: bool,
+) -> Vec<EncodeSegment> fails { ChatError } {
+    match tmpl.protocol {
+        .Qwen4 => qwen4_encode_segments(messages, tools, kwargs, add_generation_prompt)?
+        .Qwen38 => qwen38_encode_segments(messages, tools, kwargs, add_generation_prompt)?
+    }
+}
+
+pub fn ChatTemplate.render(
+    tmpl: ChatTemplate,
+    messages: std.json.Value,
+    tools: Option<std.json.Value>,
+    kwargs: std.json.Value,
+) -> str fails { ChatError } {
+    let segs = ChatTemplate.encode_segments(tmpl, messages, tools, kwargs, true)?
+    let out = ""
+    for seg in segs {
+        out.push(seg.text)
+    }
+    out
+}
+
+pub fn ChatTemplate.encode(
+    tmpl: ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    messages: std.json.Value,
+    tools: Option<std.json.Value>,
+    kwargs: std.json.Value,
+) -> Vec<u32> fails { ChatError } {
+    let segs = ChatTemplate.encode_segments(tmpl, messages, tools, kwargs, true)?
+    let ids: Vec<u32> = Vec.new()
+    for seg in segs {
+        let encoded = tok.encode_segment(seg.text, seg.allow_special)
+        for id in encoded {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+pub fn object_value(entries: [(str, std.json.Value)]) -> std.json.Value {
+    json_object(entries)
+}
+
+pub fn empty_object() -> std.json.Value {
+    json_object([])
+}
+
+pub fn user_message(content: str) -> std.json.Value {
+    json_object([
+        ("role", std.json.Value.Str { value: "user" }),
+        ("content", std.json.Value.Str { value: content.clone() }),
+    ])
+}
+
+pub fn json_array_for_main(value: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(value.clone())
+    std.json.Value.List { items }
+}

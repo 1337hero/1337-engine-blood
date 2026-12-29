@@ -1,0 +1,444 @@
+/// Port of 1337-engine's `src/api/llama_native.rs`: the llama-server native API
+/// (`/completion`, `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots`).
+namespace engine.api.llama_native
+
+const SSE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+pub fn parse_completion_request(
+    req: std.json.Value,
+    tok: engine.tokenizer.Tokenizer,
+    defaults: engine.sampler.SampleParams,
+) -> engine.api.internal.GenRequest needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    engine.api.internal.reject_unsupported(req)?
+
+    let prompt = match engine.api.internal.json_get(req, "prompt") {
+        .Some(value) => {
+            if value.is_str() {
+                engine.api.internal.Prompt.Text(std.json.Value.as_str(value) ?? "")
+            } else if value.is_array() {
+                let arr: Vec<std.json.Value> = match value {
+                    .List { items } => {
+                        let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            out.push(items[i].clone())
+                            i += 1
+                        }
+                        out
+                    }
+                    other => [other.clone()]
+                }
+                let all_numbers = true
+                for item in arr {
+                    if !item.is_number() {
+                        all_numbers = false
+                    }
+                }
+                if all_numbers {
+                    let ids: Vec<u32> = Vec.with_capacity(arr.len())
+                    for item in arr {
+                        ids.push(engine.api.internal.token_id(item, tok)?)
+                    }
+                    engine.api.internal.Prompt.Ids(ids)
+                } else {
+                    let text = ""
+                    for item in arr {
+                        if item.is_str() {
+                            text.push(std.json.Value.as_str(item) ?? "")
+                        } else if item.is_number() {
+                            let id = engine.api.internal.token_id(item, tok)?
+                            let single: Vec<u32> = [id]
+                            text.push(tok.decode(single))
+                        } else {
+                            fail engine.sched.SchedError.Invalid {
+                                param: Option.Some("prompt")
+                                message: "prompt entries must be strings or token IDs"
+                            }
+                        }
+                    }
+                    engine.api.internal.Prompt.Text(text)
+                }
+            } else {
+                fail engine.sched.SchedError.Invalid {
+                    param: Option.Some("prompt")
+                    message: "missing prompt"
+                }
+            }
+        }
+        .None => fail engine.sched.SchedError.Invalid {
+            param: Option.Some("prompt")
+            message: "missing prompt"
+        }
+    }
+
+    let sampling = engine.api.internal.parse_sampling(req, defaults)?
+    let stop = engine.api.internal.parse_stop(req, "stop")?
+
+    let max_tokens: u64 = match engine.api.internal.json_get(req, "n_predict") {
+        .Some(value) => match value.as_i64() {
+            .Some(n) => {
+                if n >= 0 { n.to_u64() } else { std.u64.MAX }
+            }
+            .None => std.u64.MAX
+        }
+        .None => std.u64.MAX
+    }
+
+    let stream = engine.api.internal.json_bool_at(req, "stream") ?? false
+    let return_tokens = engine.api.internal.json_bool_at(req, "return_tokens") ?? false
+    // cache_prompt is accepted but we always cache.
+    // n_probs 0 is llama-server's "off".
+    let logprobs: Option<u64> = match engine.api.internal.top_logprobs(req, "n_probs")? {
+        .Some(n) => if n > 0 { Option.Some(n) } else { Option.None }
+        .None => .None
+    }
+
+    engine.api.internal.GenRequest {
+        prompt
+        max_tokens
+        sampling
+        stop
+        thinking: engine.api.internal.Thinking.Disabled
+        stream
+        stream_include_usage: false
+        echo: false
+        return_tokens
+        tools: engine.api.toolcall.ToolSchemas.new(.None)
+        logprobs
+    }
+}
+
+priv fn timings(d: engine.sched.Done) -> std.json.Value {
+    let prompt_n = d.prompt_tokens - d.cached_tokens
+    let prompt_per_second: f64 = if d.prefill_s > 0.0 {
+        prompt_n.to_f64() / d.prefill_s
+    } else {
+        0.0
+    }
+    let predicted_per_second: f64 = if d.decode_s > 0.0 {
+        std.u64.saturating_sub(d.completion_tokens, 1).to_f64() / d.decode_s
+    } else {
+        0.0
+    }
+    engine.api.internal.json_object([
+        ("prompt_n", engine.api.internal.json_u64(prompt_n)),
+        ("prompt_ms", engine.api.internal.json_f64(d.prefill_s * 1e3)),
+        ("prompt_per_second", engine.api.internal.json_f64(prompt_per_second)),
+        ("predicted_n", engine.api.internal.json_u64(d.completion_tokens)),
+        ("predicted_ms", engine.api.internal.json_f64(d.decode_s * 1e3)),
+        ("predicted_per_second", engine.api.internal.json_f64(predicted_per_second)),
+    ])
+}
+
+priv fn stop_type(finish_reason: str) -> str {
+    if finish_reason == "stop" {
+        "eos"
+    } else if finish_reason == "length" {
+        "limit"
+    } else {
+        "none"
+    }
+}
+
+/// Two optional callers can set: `return_tokens` asks for the generated ids back and `n_probs`
+/// asks for `completion_probabilities`.
+@derive(Copy)
+pub struct CompletionFlags {
+    pub return_tokens: bool
+    pub n_probs: bool
+}
+
+pub fn handle_completion_sync(
+    events: [engine.sched.Event],
+    model: str,
+    flags: CompletionFlags,
+    tok: engine.tokenizer.Tokenizer,
+) -> std.json.Value fails { engine.sched.SchedError } {
+    let return_tokens = flags.return_tokens
+    let n_probs = flags.n_probs
+    let content = ""
+    let tokens: Vec<u32> = Vec.new()
+    let scored: Vec<std.json.Value> = Vec.new()
+    let done_info: Option<engine.sched.Done> = .None
+
+    for ev in events {
+        match ev {
+            .Text(t) => content.push(t),
+            .Special { text: t, .. } => content.push(t),
+            .Logprobs(l) => {
+                for lp in l {
+                    scored.push(engine.api.internal.logprob_json(lp, tok))
+                }
+            }
+            .Done(d) => done_info = .Some(d.clone()),
+            .Error(e) => fail e.clone()
+        }
+    }
+
+    let d = match done_info {
+        .Some(done) => done
+        .None => fail engine.sched.SchedError.Stopped
+    }
+
+    // TODO (carried from Rust): exact return_tokens needs per-token ids from the driver;
+    // re-encoding the generated text is not perfectly accurate.
+    if return_tokens {
+        std.Vec.append_cloned(mut tokens, tok.encode(content, false))
+    }
+
+    let token_items: Vec<std.json.Value> = Vec.with_capacity(tokens.len())
+    if return_tokens {
+        for t in tokens {
+            token_items.push(engine.api.internal.json_u64(t.to_u64()))
+        }
+    }
+
+    let resp = engine.api.internal.json_object([
+        ("content", engine.api.internal.json_string(content)),
+        ("tokens", engine.api.internal.json_array(token_items)),
+        ("model", engine.api.internal.json_string(model)),
+        ("stop", engine.api.internal.json_bool(true)),
+        ("stop_type", engine.api.internal.json_string(stop_type(d.finish_reason))),
+        ("tokens_predicted", engine.api.internal.json_u64(d.completion_tokens)),
+        ("tokens_evaluated", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("tokens_cached", engine.api.internal.json_u64(d.cached_tokens)),
+        ("timings", timings(d)),
+    ])
+    if n_probs {
+        return engine.api.internal.json_set(
+            move resp,
+            "completion_probabilities",
+            engine.api.internal.json_array(scored)
+        )
+    }
+    resp
+}
+
+/// One `Event::Text` / `Event::Special` frame of a streaming completion.
+priv fn completion_text_chunk(
+    mut scored: Vec<std.json.Value>,
+    text: str,
+    return_tokens: bool,
+    n_probs: bool,
+) -> std.json.Value {
+    let chunk = engine.api.internal.json_object([
+        ("content", engine.api.internal.json_string(text)),
+        ("stop", engine.api.internal.json_bool(false)),
+    ])
+    let chunk = if n_probs {
+        let taken = std.mem.take(mut scored)
+        engine.api.internal.json_set(
+            move chunk,
+            "completion_probabilities",
+            engine.api.internal.json_array(taken)
+        )
+    } else {
+        chunk
+    }
+    // TODO (carried from Rust): return_tokens needs per-token ids from the driver.
+    if return_tokens {
+        return engine.api.internal.json_set(move chunk, "tokens", engine.api.internal.json_array([]))
+    }
+    chunk
+}
+
+/// The finishing `Event::Done` frame of a streaming completion.
+priv fn completion_done_chunk(
+    mut scored: Vec<std.json.Value>,
+    d: engine.sched.Done,
+    model: str,
+    n_probs: bool,
+) -> std.json.Value {
+    let last = engine.api.internal.json_object([
+        ("content", engine.api.internal.json_string("")),
+        ("stop", engine.api.internal.json_bool(true)),
+        ("stop_type", engine.api.internal.json_string(stop_type(d.finish_reason))),
+        ("model", engine.api.internal.json_string(model)),
+        ("tokens_predicted", engine.api.internal.json_u64(d.completion_tokens)),
+        ("tokens_evaluated", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("tokens_cached", engine.api.internal.json_u64(d.cached_tokens)),
+        ("timings", timings(d)),
+    ])
+    if n_probs {
+        let taken = std.mem.take(mut scored)
+        return engine.api.internal.json_set(
+            move last,
+            "completion_probabilities",
+            engine.api.internal.json_array(taken)
+        )
+    }
+    last
+}
+
+/// Handle streaming completion.
+///
+/// Blood has no socket here: the Rust writes each frame to a `TcpStream` and flushes, so this
+/// returns the frames it would write, in order (the HTTP header first; there is no `[DONE]`).
+pub fn handle_completion_stream(
+    events: [engine.sched.Event],
+    model: str,
+    flags: CompletionFlags,
+    tok: engine.tokenizer.Tokenizer,
+) -> Vec<str> {
+    let return_tokens = flags.return_tokens
+    let n_probs = flags.n_probs
+    let frames: Vec<str> = Vec.new()
+    frames.push(SSE_HEADER.clone())
+
+    // Tokens scored but not yet attached to a chunk.
+    let scored: Vec<std.json.Value> = Vec.new()
+
+    for ev in events {
+        match ev {
+            .Logprobs(l) => {
+                for lp in l {
+                    scored.push(engine.api.internal.logprob_json(lp, tok))
+                }
+            }
+            .Text(t) => {
+                let chunk = completion_text_chunk(mut scored, t, return_tokens, n_probs)
+                frames.push("data: ${engine.api.internal.json_text(chunk)}\n\n")
+            }
+            .Special { text: t, .. } => {
+                let chunk = completion_text_chunk(mut scored, t, return_tokens, n_probs)
+                frames.push("data: ${engine.api.internal.json_text(chunk)}\n\n")
+            }
+            .Error(e) => {
+                let body = engine.api.internal.openai_error_body(e)
+                frames.push("data: ${engine.api.internal.json_text(body)}\n\n")
+                return frames
+            }
+            .Done(d) => {
+                let last = completion_done_chunk(mut scored, d, model, n_probs)
+                frames.push("data: ${engine.api.internal.json_text(last)}\n\n")
+            }
+        }
+    }
+
+    frames
+}
+
+pub fn tokenize(req: std.json.Value, tok: engine.tokenizer.Tokenizer) -> std.json.Value {
+    let content = engine.api.internal.json_str_at(req, "content") ?? ""
+    let add_special = engine.api.internal.json_bool_at(req, "add_special") ?? false
+    let with_pieces = engine.api.internal.json_bool_at(req, "with_pieces") ?? false
+    // parse_special is accepted but we always parse specials.
+
+    let tokens = tok.encode(content, add_special)
+
+    if with_pieces {
+        let pieces: Vec<std.json.Value> = Vec.with_capacity(tokens.len())
+        for id in tokens {
+            let bytes = tok.decode_id(id)
+            let piece = match try std.text.from_utf8(bytes) {
+                .Ok(text) => engine.api.internal.json_string(text)
+                .Err(_) => {
+                    let byte_items: Vec<std.json.Value> = Vec.with_capacity(bytes.len())
+                    for b in bytes {
+                        byte_items.push(engine.api.internal.json_u64(b.to_u64()))
+                    }
+                    engine.api.internal.json_array(byte_items)
+                }
+            }
+            pieces.push(engine.api.internal.json_object([
+                ("id", engine.api.internal.json_u64(id.to_u64())),
+                ("piece", piece),
+            ]))
+        }
+        return engine.api.internal.json_object([("tokens", engine.api.internal.json_array(pieces))])
+    }
+    let token_items: Vec<std.json.Value> = Vec.with_capacity(tokens.len())
+    for id in tokens {
+        token_items.push(engine.api.internal.json_u64(id.to_u64()))
+    }
+    engine.api.internal.json_object([("tokens", engine.api.internal.json_array(token_items))])
+}
+
+pub fn detokenize(req: std.json.Value, tok: engine.tokenizer.Tokenizer) -> std.json.Value {
+    let tokens: Vec<u32> = Vec.new()
+    match engine.api.internal.json_get(req, "tokens") {
+        .Some(found) => {
+            match found {
+                .List { items } => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        match std.json.Value.as_u64(items[i].clone()) {
+                            .Some(n) => tokens.push(n.to_u32()),
+                            .None => {}
+                        }
+                        i += 1
+                    }
+                }
+                other => {}
+            }
+        }
+        .None => {}
+    }
+
+    let content = tok.decode(tokens)
+    engine.api.internal.json_object([("content", engine.api.internal.json_string(content))])
+}
+
+pub fn apply_template(
+    req: std.json.Value,
+    template: engine.chat.ChatTemplate,
+    default_kwargs: std.json.Value,
+) -> Result<std.json.Value, str> {
+    let messages = match engine.api.internal.json_get(req, "messages") {
+        .Some(found) => found
+        .None => return .Err("missing messages")
+    }
+    let tools = engine.api.internal.json_get(req, "tools")
+    let kwargs = engine.api.internal.merge_kwargs(
+        default_kwargs,
+        engine.api.internal.json_get(req, "chat_template_kwargs")
+    )
+
+    match try template.render(messages, tools, kwargs) {
+        .Ok(prompt) => .Ok(engine.api.internal.json_object([("prompt", engine.api.internal.json_string(prompt))]))
+        .Err(e) => .Err(engine.chat.ChatError.format(move e))
+    }
+}
+
+pub fn props(
+    model: str,
+    defaults: engine.sampler.SampleParams,
+    n_slots: u64,
+    ctx_size: u64,
+) -> std.json.Value {
+    // json! widens every f32 field to f64 before serde_json writes it.
+    engine.api.internal.json_object([
+        (
+            "default_generation_settings",
+            engine.api.internal.json_object([
+                ("n_ctx", engine.api.internal.json_u64(ctx_size)),
+                ("temperature", engine.api.internal.json_f64(defaults.temperature.to_f64())),
+                ("top_k", engine.api.internal.json_u64(defaults.top_k)),
+                ("top_p", engine.api.internal.json_f64(defaults.top_p.to_f64())),
+                ("min_p", engine.api.internal.json_f64(defaults.min_p.to_f64())),
+            ])
+        ),
+        ("total_slots", engine.api.internal.json_u64(n_slots)),
+        ("model_path", engine.api.internal.json_string(model)),
+        ("chat_template", engine.api.internal.json_string("(embedded in model)")),
+    ])
+}
+
+/// `/slots`: real slot state needs driver cooperation, so every slot reports idle.
+pub fn slots(n_slots: u64) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.with_capacity(n_slots)
+    let i: u64 = 0
+    while i < n_slots {
+        items.push(engine.api.internal.json_object([
+            ("id", engine.api.internal.json_u64(i)),
+            ("is_processing", engine.api.internal.json_bool(false)),
+            ("n_ctx", engine.api.internal.json_u64(0)),
+        ]))
+        i += 1
+    }
+    engine.api.internal.json_array(items)
+}
+
+pub fn health() -> std.json.Value {
+    engine.api.internal.json_object([("status", engine.api.internal.json_string("ok"))])
+}

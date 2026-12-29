@@ -1,0 +1,922 @@
+/// Exhaustive state-space model checking (`pkg/verify`) of 1337-engine's `Driver` + `KvPool` +
+/// `SnapshotPool` (matching `src/sched.rs` and `src/qwen/engine.rs`).
+namespace sched_probe
+
+const M_PAGE_TOKENS: u64 = 2
+const M_CTX: u64 = 6
+const M_SLOTS: u64 = 2
+const M_PAGES_TOTAL: u64 = 5 // M_CTX.div_ceil(M_PAGE_TOKENS) + M_SLOTS
+const M_SNAP_CAP: u64 = 3
+
+fn div_ceil(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+/// Abstract prefix match:
+/// - family 1: [1, 1, 1, 1, 1]
+/// - family 2: [1, 1, 2, 2, 2] (shares first 2 tokens = 1 full page with family 1)
+/// - family 3: [3, 3, 3, 3, 3] (disjoint)
+fn families_prefix_match(cached_fam: u8, cached_len: u8, job_fam: u8, prompt_len: u8) -> bool {
+    if cached_len == 0 || cached_len >= prompt_len {
+        return false
+    }
+    if cached_fam == job_fam {
+        return true
+    }
+    let shared_12 = (cached_fam == 1 && job_fam == 2) || (cached_fam == 2 && job_fam == 1)
+    shared_12 && cached_len <= 2
+}
+
+@derive(Copy, std.Eq, std.Hash)
+struct MJob {
+    family: u8
+    prompt_len: u8
+    fed: u8
+    has_last: bool
+    n_gen: u8
+    max_tokens: u8
+    drafted: u8
+    accepted: u8
+    true_accepted: u8
+}
+
+@derive(std.Eq, std.Hash)
+struct MSnap {
+    family: u8
+    pos: u8
+    pages: Vec<u8>
+}
+
+@derive(std.Eq, std.Hash)
+struct MState {
+    holds: Vec<u8>
+    pins: Vec<u8>
+    slot_pages: Vec<Vec<u8>>
+    slot_cached_len: Vec<u8>
+    slot_family: Vec<u8>
+    slot_active: Vec<Option<MJob>>
+    snaps: Vec<MSnap>
+    // Safety fault latches checked by `Model.check`
+    kv_exhausted: bool
+    restore_exhausted_tail: bool
+    admit_stuck_on_pins: bool
+    admit_wasted_eviction: bool
+    accepted_mismatch: bool
+    refcount_corrupt: bool
+}
+
+@derive(Copy, std.Eq)
+enum MAction {
+    Admit { family: u8, prompt_len: u8, max_tokens: u8 }
+    Prefill { slot: u8 }
+    Decode { draft_n: u8, match_all: bool }
+    Cancel { slot: u8 }
+}
+
+@derive(Copy)
+struct SchedModel {
+    fix_accepted: bool
+    fix_drop_snapshots: bool
+    fix_admit_gate: bool
+    fix_restore_order: bool
+    check_kv_exhausted: bool
+    check_restore_tail: bool
+}
+
+fn empty_state() -> MState {
+    let holds = Vec.filled<u8>(M_PAGES_TOTAL, 0)
+    let pins = Vec.filled<u8>(M_PAGES_TOTAL, 0)
+    let slot_pages: Vec<Vec<u8>> = Vec.new()
+    let slot_cached_len: Vec<u8> = Vec.new()
+    let slot_family: Vec<u8> = Vec.new()
+    let slot_active: Vec<Option<MJob>> = Vec.new()
+    for _ in 0..M_SLOTS {
+        slot_pages.push(move Vec.new())
+        slot_cached_len.push(0)
+        slot_family.push(0)
+        slot_active.push(Option.None)
+    }
+    MState {
+        holds
+        pins
+        slot_pages
+        slot_cached_len
+        slot_family
+        slot_active
+        snaps: Vec.new()
+        kv_exhausted: false
+        restore_exhausted_tail: false
+        admit_stuck_on_pins: false
+        admit_wasted_eviction: false
+        accepted_mismatch: false
+        refcount_corrupt: false
+    }
+}
+
+fn kv_find_free_page(s: MState) -> Option<u8> {
+    let p: u64 = 0
+    while p < M_PAGES_TOTAL {
+        if s.holds[p] == 0 {
+            return Option.Some(p.to_u8())
+        }
+        p += 1
+    }
+    Option.None
+}
+
+fn kv_prepare(mut s: MState, slot: u64, end_pos: u64) -> bool {
+    let need = div_ceil(end_pos, M_PAGE_TOKENS)
+    while s.slot_pages[slot].len() < need {
+        match kv_find_free_page(s) {
+            .Some(p) => {
+                s.holds[p.to_u64()] = 1
+                s.slot_pages[slot].push(p)
+            }
+            .None => {
+                s.kv_exhausted = true
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn kv_reset_slot(mut s: MState, slot: u64) {
+    let pages = std.mem.take(mut s.slot_pages[slot])
+    for p in pages {
+        let idx = p.to_u64()
+        if s.holds[idx] == 0 {
+            s.refcount_corrupt = true
+        } else {
+            s.holds[idx] = s.holds[idx] - 1
+        }
+    }
+    s.slot_cached_len[slot] = 0
+    s.slot_family[slot] = 0
+}
+
+fn kv_pinned_only_pages(s: MState) -> u64 {
+    let n: u64 = 0
+    let p: u64 = 0
+    while p < M_PAGES_TOTAL {
+        if s.pins[p] > 0 && s.holds[p] == s.pins[p] {
+            n += 1
+        }
+        p += 1
+    }
+    n
+}
+
+fn kv_pinned_tokens(s: MState) -> u64 {
+    kv_pinned_only_pages(s) * M_PAGE_TOKENS
+}
+
+fn kv_pages_freed_by_one_unpin(s: MState, pages: [u8]) -> u64 {
+    let n: u64 = 0
+    for p in pages {
+        let idx = p.to_u64()
+        if s.pins[idx] == 1 && s.holds[idx] == 1 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn kv_snap_shares(s: MState, pages: [u8]) -> bool {
+    for p in pages {
+        let idx = p.to_u64()
+        if s.pins[idx] > 1 && s.holds[idx] == s.pins[idx] {
+            return true
+        }
+    }
+    false
+}
+
+fn kv_unpin_snap(mut s: MState, idx: u64) {
+    let pages = s.snaps[idx].pages.clone()
+    let new_snaps: Vec<MSnap> = Vec.new()
+    let k: u64 = 0
+    while k < s.snaps.len() {
+        if k != idx {
+            new_snaps.push(s.snaps[k].clone())
+        }
+        k += 1
+    }
+    s.snaps = new_snaps
+    for p in pages {
+        let pi = p.to_u64()
+        if s.pins[pi] == 0 || s.holds[pi] == 0 {
+            s.refcount_corrupt = true
+        } else {
+            s.pins[pi] = s.pins[pi] - 1
+            s.holds[pi] = s.holds[pi] - 1
+        }
+    }
+}
+
+fn kv_snapshot_slot(mut s: MState, slot: u64) {
+    let pos = s.slot_cached_len[slot].to_u64()
+    if pos == 0 {
+        return
+    }
+    // Evict LRU (index 0) if at capacity
+    if s.snaps.len() >= M_SNAP_CAP {
+        kv_unpin_snap(mut s, 0)
+    }
+    let full_pages = pos / M_PAGE_TOKENS
+    let pinned: Vec<u8> = Vec.new()
+    let k: u64 = 0
+    while k < full_pages {
+        let p = s.slot_pages[slot][k]
+        let pi = p.to_u64()
+        s.pins[pi] = s.pins[pi] + 1
+        s.holds[pi] = s.holds[pi] + 1
+        pinned.push(p)
+        k += 1
+    }
+    s.snaps.push(move MSnap {
+        family: s.slot_family[slot]
+        pos: s.slot_cached_len[slot]
+        pages: pinned
+    })
+}
+
+/// Mirrors `QwenEngine::restore_snapshot`: takes partial tail page BEFORE releasing old slot pages.
+fn kv_restore_slot(mut s: MState, slot: u64, snap_idx: u64) -> bool {
+    let snap = s.snaps[snap_idx].clone()
+    let partial = (snap.pos.to_u64() % M_PAGE_TOKENS) != 0
+    let fresh: Option<u8> = if partial {
+        match kv_find_free_page(s) {
+            .Some(p) => {
+                s.holds[p.to_u64()] = 1
+                Option.Some(p)
+            }
+            .None => {
+                s.restore_exhausted_tail = true
+                return false
+            }
+        }
+    } else {
+        Option.None
+    }
+    // Release old slot pages
+    let old = std.mem.take(mut s.slot_pages[slot])
+    for p in old {
+        let idx = p.to_u64()
+        if s.holds[idx] == 0 {
+            s.refcount_corrupt = true
+        } else {
+            s.holds[idx] = s.holds[idx] - 1
+        }
+    }
+    // Hold snapshot pages + attach fresh tail page
+    let list: Vec<u8> = Vec.new()
+    for p in snap.pages {
+        let idx = p.to_u64()
+        s.holds[idx] = s.holds[idx] + 1
+        list.push(p)
+    }
+    if fresh is .Some(fp) {
+        list.push(fp)
+    }
+    s.slot_pages[slot] = list
+    s.slot_cached_len[slot] = snap.pos
+    s.slot_family[slot] = snap.family
+    true
+}
+
+fn slot_reserved(s: MState, slot: u64) -> u64 {
+    let base = s.slot_cached_len[slot].to_u64()
+    match s.slot_active[slot] {
+        .Some(a) => {
+            if !a.has_last {
+                base + (a.prompt_len.to_u64() - a.fed.to_u64())
+            } else {
+                base
+            }
+        }
+        .None => base
+    }
+}
+
+fn total_reserved(s: MState) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < M_SLOTS {
+        total += slot_reserved(s, i)
+        i += 1
+    }
+    total
+}
+
+fn free_tokens(s: MState) -> u64 {
+    let used = total_reserved(s) + kv_pinned_tokens(s)
+    if M_CTX > used { M_CTX - used } else { 0 }
+}
+
+fn drop_snapshots_model(mut s: MState, rows: u64, fix_drop: bool) -> bool {
+    let dropped_any = false
+    let looping = true
+    while looping && free_tokens(s) < rows {
+        // First pass: LRU snapshot with snapshot_free_tokens > 0
+        let pick: Option<u64> = Option.None
+        let k: u64 = 0
+        while k < s.snaps.len() {
+            if kv_pages_freed_by_one_unpin(s, s.snaps[k].pages.view_of()) > 0 {
+                pick = Option.Some(k)
+                break
+            }
+            k += 1
+        }
+        match pick {
+            .Some(idx) => {
+                kv_unpin_snap(mut s, idx)
+                dropped_any = true
+            }
+            .None => {
+                if fix_drop && kv_pinned_tokens(s) > 0 && !s.snaps.is_empty() {
+                    // Drop LRU snapshot participating in a shared pinned-only page (or LRU fallback)
+                    let shared_pick: u64 = 0
+                    let sk: u64 = 0
+                    while sk < s.snaps.len() {
+                        if kv_snap_shares(s, s.snaps[sk].pages.view_of()) {
+                            shared_pick = sk
+                            break
+                        }
+                        sk += 1
+                    }
+                    kv_unpin_snap(mut s, shared_pick)
+                    dropped_any = true
+                } else {
+                    looping = false
+                }
+            }
+        }
+    }
+    dropped_any
+}
+
+fn make_room_model(mut s: MState, rows: u64, keep: Option<u64>, fix_drop: bool) -> bool {
+    let mutated = drop_snapshots_model(mut s, rows, fix_drop)
+    let looping = true
+    while looping && free_tokens(s) < rows {
+        let best: Option<u64> = Option.None
+        let best_len: u64 = 0
+        let j: u64 = 0
+        while j < M_SLOTS {
+            let is_keep = keep is .Some(kp) && kp == j
+            if !is_keep && s.slot_active[j].is_none() && s.slot_cached_len[j].to_u64() > best_len {
+                best = Option.Some(j)
+                best_len = s.slot_cached_len[j].to_u64()
+            }
+            j += 1
+        }
+        match best {
+            .Some(j) => {
+                kv_reset_slot(mut s, j)
+                mutated = true
+            }
+            .None => { looping = false }
+        }
+    }
+    if drop_snapshots_model(mut s, rows, fix_drop) {
+        mutated = true
+    }
+    mutated
+}
+
+fn finish_slot(mut s: MState, slot: u64, snap: bool) {
+    let a_opt = std.mem.take(mut s.slot_active[slot])
+    if a_opt is .Some(a) {
+        if a.accepted != a.true_accepted {
+            s.accepted_mismatch = true
+        }
+        if snap && a.has_last {
+            kv_snapshot_slot(mut s, slot)
+        }
+    }
+}
+
+fn step_admit(m: SchedModel, move s_in: MState, family: u8, prompt_len: u8, max_tokens: u8) -> Option<MState> {
+    let s = s_in
+    // Must have an idle slot
+    let active_count: u64 = 0
+    let active_reserved: u64 = 0
+    let idle_least: Option<u64> = Option.None
+    let idle_least_len: u64 = 999
+    let i: u64 = 0
+    while i < M_SLOTS {
+        if s.slot_active[i].is_some() {
+            active_count += 1
+            active_reserved += slot_reserved(s, i)
+        } else {
+            let cl = s.slot_cached_len[i].to_u64()
+            if cl < idle_least_len {
+                idle_least_len = cl
+                idle_least = Option.Some(i)
+            }
+        }
+        i += 1
+    }
+    let least_slot = match idle_least {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    if prompt_len.to_u64() + 1 > M_CTX {
+        return Option.None
+    }
+    let must_share = active_count > 0
+    // Mirrors `sched.rs:514` pre-check
+    if must_share && active_reserved + prompt_len.to_u64() + 1 > M_CTX {
+        return Option.None
+    }
+
+    // slot_pick
+    let slot_pick: Option<u64> = Option.None
+    let slot_pick_len: u64 = 0
+    let k: u64 = 0
+    while k < M_SLOTS {
+        if s.slot_active[k].is_none()
+            && families_prefix_match(s.slot_family[k], s.slot_cached_len[k], family, prompt_len)
+            && s.slot_cached_len[k].to_u64() > slot_pick_len
+        {
+            slot_pick = Option.Some(k)
+            slot_pick_len = s.slot_cached_len[k].to_u64()
+        }
+        k += 1
+    }
+
+    // snap_pick
+    let snap_pick: Option<u64> = Option.None
+    let snap_pick_len: u64 = 0
+    let sk: u64 = 0
+    while sk < s.snaps.len() {
+        if families_prefix_match(s.snaps[sk].family, s.snaps[sk].pos, family, prompt_len)
+            && s.snaps[sk].pos.to_u64() > snap_pick_len
+        {
+            snap_pick = Option.Some(sk)
+            snap_pick_len = s.snaps[sk].pos.to_u64()
+        }
+        sk += 1
+    }
+
+    let restore_snap = snap_pick.is_some() && snap_pick_len > slot_pick_len
+
+    // Determine target slot + keep before mutating if fix_admit_gate is enabled
+    let target_slot = if restore_snap {
+        least_slot
+    } else if slot_pick is .Some(sp) {
+        sp
+    } else {
+        least_slot
+    }
+    let est_keep = if restore_snap {
+        snap_pick_len
+    } else if slot_pick.is_some() {
+        slot_pick_len
+    } else {
+        0
+    }
+    if m.fix_admit_gate {
+        let need_est = prompt_len.to_u64() - est_keep + 1
+        let idle_other: u64 = 0
+        let j: u64 = 0
+        while j < M_SLOTS {
+            if j != target_slot && s.slot_active[j].is_none() {
+                idle_other += s.slot_cached_len[j].to_u64()
+            }
+            j += 1
+        }
+        let target_release = if restore_snap || slot_pick.is_none() {
+            s.slot_cached_len[target_slot].to_u64()
+        } else {
+            0
+        }
+        if free_tokens(s) + idle_other + target_release + kv_pinned_tokens(s) < need_est {
+            return Option.Some(s)
+        }
+    }
+
+    let mut_before = false
+    let keep: u64 = 0
+    if restore_snap {
+        let snap_idx = snap_pick ?? 0
+        // Move used snap to MRU end (mirrors snap_clock bump)
+        let chosen = s.snaps[snap_idx].clone()
+        let reordered: Vec<MSnap> = Vec.new()
+        let r: u64 = 0
+        while r < s.snaps.len() {
+            if r != snap_idx {
+                reordered.push(s.snaps[r].clone())
+            }
+            r += 1
+        }
+        reordered.push(chosen)
+        s.snaps = reordered
+        let new_idx = s.snaps.len() - 1
+        if m.fix_restore_order {
+            if s.slot_cached_len[target_slot] > 0 {
+                mut_before = true
+            }
+            kv_reset_slot(mut s, target_slot)
+        }
+        if kv_restore_slot(mut s, target_slot, new_idx) {
+            keep = snap_pick_len
+            mut_before = true
+        } else {
+            if s.slot_cached_len[target_slot] > 0 {
+                mut_before = true
+            }
+            kv_reset_slot(mut s, target_slot)
+            keep = 0
+        }
+    } else if slot_pick.is_some() {
+        keep = slot_pick_len
+    } else {
+        if s.slot_cached_len[target_slot] > 0 {
+            mut_before = true
+        }
+        kv_reset_slot(mut s, target_slot)
+        keep = 0
+    }
+
+    let need = prompt_len.to_u64() - keep + 1
+    let room_mutated = make_room_model(mut s, need, Option.Some(target_slot), m.fix_drop_snapshots)
+    if free_tokens(s) < need {
+        if kv_pinned_tokens(s) > 0 {
+            s.admit_stuck_on_pins = true
+        }
+        if mut_before || room_mutated {
+            s.admit_wasted_eviction = true
+        }
+        return Option.Some(s)
+    }
+
+    s.slot_active[target_slot] = Option.Some(MJob {
+        family
+        prompt_len
+        fed: keep.to_u8()
+        has_last: false
+        n_gen: 0
+        max_tokens
+        drafted: 0
+        accepted: 0
+        true_accepted: 0
+    })
+    Option.Some(s)
+}
+
+fn step_prefill(move s_in: MState, slot: u64) -> Option<MState> {
+    let s = s_in
+    let a = match s.slot_active[slot] {
+        .Some(v) => {
+            if v.has_last {
+                return Option.None
+            }
+            v
+        }
+        .None => return Option.None
+    }
+    let rem = a.prompt_len.to_u64() - a.fed.to_u64()
+    let want = std.num.min(2, rem)
+    let new_end = s.slot_cached_len[slot].to_u64() + want
+    if !kv_prepare(mut s, slot, new_end) {
+        return Option.Some(s)
+    }
+    s.slot_cached_len[slot] = new_end.to_u8()
+    s.slot_family[slot] = a.family
+    let updated = MJob {
+        family: a.family
+        prompt_len: a.prompt_len
+        fed: (a.fed.to_u64() + want).to_u8()
+        has_last: a.has_last
+        n_gen: a.n_gen
+        max_tokens: a.max_tokens
+        drafted: a.drafted
+        accepted: a.accepted
+        true_accepted: a.true_accepted
+    }
+    if updated.fed == updated.prompt_len {
+        let gen1 = updated.n_gen + 1
+        let done = gen1 >= updated.max_tokens
+        let next_a = MJob {
+            family: updated.family
+            prompt_len: updated.prompt_len
+            fed: updated.fed
+            has_last: true
+            n_gen: gen1
+            max_tokens: updated.max_tokens
+            drafted: updated.drafted
+            accepted: updated.accepted
+            true_accepted: updated.true_accepted
+        }
+        s.slot_active[slot] = Option.Some(next_a)
+        if done {
+            finish_slot(mut s, slot, true)
+        }
+    } else {
+        s.slot_active[slot] = Option.Some(updated)
+    }
+    Option.Some(s)
+}
+
+fn step_decode(m: SchedModel, move s_in: MState, draft_n_in: u64, match_all: bool) -> Option<MState> {
+    let s = s_in
+    let decoding: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < M_SLOTS {
+        if s.slot_active[i] is .Some(a) {
+            if a.has_last {
+                decoding.push(i)
+            }
+        }
+        i += 1
+    }
+    if decoding.is_empty() {
+        return Option.None
+    }
+    let count = decoding.len()
+    let _ = make_room_model(mut s, count * (1 + draft_n_in), Option.None, m.fix_drop_snapshots)
+    let room = free_tokens(s)
+    if room < count {
+        for slot in decoding {
+            finish_slot(mut s, slot, true)
+        }
+        return Option.Some(s)
+    }
+    let n_draft = std.num.min(draft_n_in, room / count - 1)
+    let r_len = 1 + n_draft
+
+    // KvPool::prepare for every slot in the decode/verify batch
+    for slot in decoding {
+        let end_pos = s.slot_cached_len[slot].to_u64() + r_len
+        if !kv_prepare(mut s, slot, end_pos) {
+            return Option.Some(s)
+        }
+    }
+
+    for slot in decoding {
+        let a = match s.slot_active[slot] {
+            .Some(v) => v
+            .None => continue
+        }
+        let max_toks = if match_all { r_len } else { 1 }
+        let rem_gen = a.max_tokens.to_u64() - a.n_gen.to_u64()
+        let used = std.num.min(max_toks, rem_gen)
+        let new_n_gen = a.n_gen.to_u64() + used
+        let hit_limit = new_n_gen >= a.max_tokens.to_u64()
+        let acc_delta = used - 1
+        let new_true_acc = a.true_accepted.to_u64() + acc_delta
+        let new_acc = if m.fix_accepted {
+            a.accepted.to_u64() + acc_delta
+        } else if !hit_limit {
+            a.accepted.to_u64() + acc_delta
+        } else {
+            // Bug in original sched.rs: emit calls finish() before decode updates a.accepted
+            a.accepted.to_u64()
+        }
+        // Mirrors sched.rs: cached grows by 1 (DecodeOne) or used (VerifyAll: prev_last + used - 1)
+        let new_cached = s.slot_cached_len[slot].to_u64() + used
+        s.slot_cached_len[slot] = new_cached.to_u8()
+        s.slot_active[slot] = Option.Some(MJob {
+            family: a.family
+            prompt_len: a.prompt_len
+            fed: a.fed
+            has_last: true
+            n_gen: new_n_gen.to_u8()
+            max_tokens: a.max_tokens
+            drafted: (a.drafted.to_u64() + n_draft).to_u8()
+            accepted: new_acc.to_u8()
+            true_accepted: new_true_acc.to_u8()
+        })
+        if hit_limit {
+            finish_slot(mut s, slot, true)
+        }
+    }
+    Option.Some(s)
+}
+
+fn step_cancel(move s_in: MState, slot: u64) -> Option<MState> {
+    let s = s_in
+    if s.slot_active[slot].is_none() {
+        return Option.None
+    }
+    finish_slot(mut s, slot, true)
+    Option.Some(s)
+}
+
+fn verify_refcounts(s: MState) -> bool {
+    let expected_pins = Vec.filled<u8>(M_PAGES_TOTAL, 0)
+    let expected_holds = Vec.filled<u8>(M_PAGES_TOTAL, 0)
+    for sn in s.snaps {
+        for p in sn.pages {
+            let idx = p.to_u64()
+            expected_pins[idx] = expected_pins[idx] + 1
+            expected_holds[idx] = expected_holds[idx] + 1
+        }
+    }
+    for sp in s.slot_pages {
+        for p in sp {
+            let idx = p.to_u64()
+            expected_holds[idx] = expected_holds[idx] + 1
+        }
+    }
+    let p: u64 = 0
+    while p < M_PAGES_TOTAL {
+        if s.pins[p] != expected_pins[p] || s.holds[p] != expected_holds[p] {
+            return false
+        }
+        p += 1
+    }
+    true
+}
+
+impl verify.Named<MAction> for SchedModel {
+    fn action_name(_m: SchedModel, a: MAction) -> str {
+        match a {
+            .Admit { family, prompt_len, max_tokens } => "Admit(f${family},p${prompt_len},m${max_tokens})"
+            .Prefill { slot } => "Prefill(s${slot})"
+            .Decode { draft_n, match_all } => "Decode(d${draft_n},match=${match_all})"
+            .Cancel { slot } => "Cancel(s${slot})"
+        }
+    }
+}
+
+impl verify.Model<MState, MAction> for SchedModel {
+    fn init(_m: SchedModel, mut out: Vec<MState>) {
+        out.push(move empty_state())
+    }
+
+    fn actions(_m: SchedModel, s: MState, mut out: Vec<MAction>) {
+        let has_idle = false
+        let has_decoding = false
+        let i: u64 = 0
+        while i < M_SLOTS {
+            match s.slot_active[i] {
+                .None => { has_idle = true }
+                .Some(a) => {
+                    if !a.has_last {
+                        out.push(MAction.Prefill { slot: i.to_u8() })
+                    } else {
+                        has_decoding = true
+                    }
+                    out.push(MAction.Cancel { slot: i.to_u8() })
+                }
+            }
+            i += 1
+        }
+        if has_decoding {
+            out.push(MAction.Decode { draft_n: 0, match_all: false })
+            out.push(MAction.Decode { draft_n: 2, match_all: false })
+            out.push(MAction.Decode { draft_n: 2, match_all: true })
+        }
+        if has_idle {
+            // Representative prompts across the 3 prefix families:
+            // f1/p2 creates a 1-full-page snapshot; f2/p3 branches on that full page + partial tail;
+            // f3/p5 forces full-ctx reclamation.
+            out.push(MAction.Admit { family: 1, prompt_len: 1, max_tokens: 2 })
+            out.push(MAction.Admit { family: 1, prompt_len: 2, max_tokens: 1 })
+            out.push(MAction.Admit { family: 1, prompt_len: 2, max_tokens: 3 })
+            out.push(MAction.Admit { family: 2, prompt_len: 3, max_tokens: 1 })
+            out.push(MAction.Admit { family: 2, prompt_len: 3, max_tokens: 3 })
+            out.push(MAction.Admit { family: 3, prompt_len: 1, max_tokens: 2 })
+            out.push(MAction.Admit { family: 3, prompt_len: 5, max_tokens: 1 })
+        }
+    }
+
+    fn step(m: SchedModel, s: MState, a: MAction) -> Option<MState> {
+        match a {
+            .Admit { family, prompt_len, max_tokens } => step_admit(m, move s.clone(), family, prompt_len, max_tokens)
+            .Prefill { slot } => step_prefill(move s.clone(), slot.to_u64())
+            .Decode { draft_n, match_all } => step_decode(m, move s.clone(), draft_n.to_u64(), match_all)
+            .Cancel { slot } => step_cancel(move s.clone(), slot.to_u64())
+        }
+    }
+
+    fn check(m: SchedModel, s: MState, mut broken: Vec<verify.FailureId>) {
+        if s.refcount_corrupt || !verify_refcounts(s) {
+            broken.push(verify.FailureId.invariant("kv", move verify.FailureKind.Custom("refcount_corrupt")))
+        }
+        if s.accepted_mismatch {
+            broken.push(verify.FailureId.invariant("decode", move verify.FailureKind.Custom("accepted_mismatch")))
+        }
+        if s.admit_stuck_on_pins {
+            broken.push(verify.FailureId.invariant("admit", move verify.FailureKind.Custom("admit_stuck_on_pins")))
+        }
+        if s.admit_wasted_eviction {
+            broken.push(verify.FailureId.invariant("admit", move verify.FailureKind.Custom("admit_wasted_eviction")))
+        }
+        if m.check_kv_exhausted && s.kv_exhausted {
+            broken.push(verify.FailureId.invariant("kv", move verify.FailureKind.Custom("kv_exhausted")))
+        }
+        if m.check_restore_tail && s.restore_exhausted_tail {
+            broken.push(verify.FailureId.invariant("kv", move verify.FailureKind.Custom("restore_exhausted_tail")))
+        }
+    }
+}
+
+fn show_proof(tag: str, m: SchedModel, proof: verify.Proof<MAction>) {
+    match proof {
+        .Proved { .. } => { let _ = dbg("${tag}: PROVED") }
+        .Bounded { states, edges, depth, .. } => {
+            let _ = dbg("${tag}: BOUNDED states=${states} edges=${edges} depth=${depth}")
+        }
+        .Violated { id, witness, secondary, .. } => {
+            let _ = dbg("${tag}: VIOLATED ${id.text()} (secondary=${secondary.len()})")
+            match witness {
+                .Trace { steps, .. } => {
+                    let parts: Vec<str> = Vec.new()
+                    for st in steps {
+                        parts.push(m.action_name(st))
+                    }
+                    let trace = std.text.join(parts, " -> ")
+                    let _ = dbg("  trace: ${trace}")
+                }
+                _ => {}
+            }
+        }
+        .Unknown { detail, .. } => { let _ = dbg("${tag}: UNKNOWN ${detail}") }
+        .Sampled { .. } => { let _ = dbg("${tag}: SAMPLED") }
+    }
+}
+
+test "verify_sched_unpatched_catches_known_bugs" {
+    let m = SchedModel {
+        fix_accepted: false
+        fix_drop_snapshots: false
+        fix_admit_gate: false
+        fix_restore_order: false
+        check_kv_exhausted: true
+        check_restore_tail: true
+    }
+    let sp = verify.spec<SchedModel, MState, MAction>(m)
+    let res = sp.try_explore(verify.ExploreOptions {
+        name: "unpatched"
+        max_states: Option.Some(50000)
+        max_depth: Option.Some(12)
+        deadlock: false
+    })
+    show_proof("unpatched", m, res.verdict)
+    assert res.verdict is .Violated { .. }
+}
+
+test "verify_sched_unpatched_catches_shared_pin_deadlock" {
+    let m = SchedModel {
+        fix_accepted: true
+        fix_drop_snapshots: false
+        fix_admit_gate: false
+        fix_restore_order: false
+        check_kv_exhausted: true
+        check_restore_tail: true
+    }
+    let sp = verify.spec<SchedModel, MState, MAction>(m)
+    let res = sp.try_explore(verify.ExploreOptions {
+        name: "shared_pin"
+        max_states: Option.Some(50000)
+        max_depth: Option.Some(12)
+        deadlock: false
+    })
+    show_proof("shared_pin", m, res.verdict)
+    assert res.verdict is .Violated { .. }
+}
+
+test "verify_sched_catches_restore_tail_exhaustion" {
+    let m = SchedModel {
+        fix_accepted: true
+        fix_drop_snapshots: true
+        fix_admit_gate: true
+        fix_restore_order: false
+        check_kv_exhausted: true
+        check_restore_tail: true
+    }
+    let sp = verify.spec<SchedModel, MState, MAction>(m)
+    let res = sp.try_explore(verify.ExploreOptions {
+        name: "restore_tail"
+        max_states: Option.Some(100000)
+        max_depth: Option.None
+        deadlock: false
+    })
+    show_proof("restore_tail", m, res.verdict)
+    assert res.verdict is .Violated { .. }
+}
+
+test "verify_sched_all_fixes_clean" {
+    let m = SchedModel {
+        fix_accepted: true
+        fix_drop_snapshots: true
+        fix_admit_gate: true
+        fix_restore_order: true
+        check_kv_exhausted: true
+        check_restore_tail: true
+    }
+    let sp = verify.spec<SchedModel, MState, MAction>(m)
+    let res = sp.try_explore(verify.ExploreOptions {
+        name: "all_fixes"
+        max_states: Option.Some(100000)
+        max_depth: Option.None
+        deadlock: false
+    })
+    show_proof("all_fixes", m, res.verdict)
+    let _ = dbg("all_fixes states=${res.space.states_len()} edges=${res.space.generated_edges()} exhausted=${res.space.is_exhausted()}")
+    assert !(res.verdict is .Violated { .. }) && !(res.verdict is .Unknown { .. })
+}

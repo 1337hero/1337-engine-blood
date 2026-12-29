@@ -1,0 +1,117 @@
+/// Focused checks for `engine/api/parser.blood`: the `ResponseParser` dispatch over
+/// `engine.chat.ChatProtocol` and `ResponseDelta` accumulation. (`src/api/parser/mod.rs` has no
+/// `#[cfg(test)]` tests of its own; the qwen_xml tests drive their parser directly.)
+namespace engine.api.parser
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn special_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab_with_added([
+        ("</think>", engine.tokenizer.TokenKind.Special),
+    ])
+}
+
+fn empty_schemas() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.None)
+}
+
+fn done() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+test "response_delta_empty_and_extend" {
+    let total = ResponseDelta.empty()
+    assert total.reasoning == ""
+    assert total.content == ""
+    assert total.calls.len() == 0
+
+    let first = ResponseDelta { reasoning: "think", content: "", calls: [] }
+    let second = ResponseDelta { reasoning: " more", content: "answer", calls: [] }
+    total.extend(first)
+    total.extend(second)
+    total.extend(ResponseDelta.empty())
+    assert total.reasoning == "think more"
+    assert total.content == "answer"
+    assert total.calls.len() == 0
+}
+
+test "response_parser_text_only_streams_content_when_thinking_disabled" {
+    let parser = ResponseParser.for_text_only(engine.api.internal.Thinking.Disabled, move empty_schemas())
+    let first = parser.push_text("Hello ")
+    let second = parser.push_text("world")
+    let tail = parser.finish()
+    let text = "${first.content}${second.content}${tail.content}"
+    assert text == "Hello world"
+    assert first.reasoning == ""
+    assert second.reasoning == ""
+}
+
+test "response_parser_text_only_flushes_unclosed_reasoning_at_finish" {
+    let parser = ResponseParser.for_text_only(engine.api.internal.Thinking.Enabled, move empty_schemas())
+    // A text-only parser holds back the last 7 bytes (a possible partial closing tag), so a
+    // short chunk stays buffered until `finish`.
+    let buffered = parser.push_text("thin")
+    assert buffered.reasoning == "" && buffered.content == ""
+    let tail = parser.finish()
+    assert tail.reasoning == "thin"
+    assert tail.content == ""
+}
+
+test "response_parser_splits_reasoning_at_think_close_token" {
+    let tok = special_tok()
+    let think_close = tok.special_id("</think>") ?? 0
+    let parser = ResponseParser.new(engine.chat.ChatProtocol.Qwen4, tok, engine.api.internal.Thinking.Enabled, move empty_schemas())
+    let reasoning = parser.push_text("plan")
+    assert reasoning.reasoning == "plan"
+    assert reasoning.content == ""
+    let closed = parser.push_special(think_close, "</think>")
+    assert closed.reasoning == "" && closed.content == ""
+    let answer = parser.push_text("answer")
+    assert answer.content == "answer"
+    assert answer.reasoning == ""
+}
+
+test "response_parser_protocols_share_the_qwen_xml_parser" {
+    let tok = byte_tok()
+    let qwen4 = ResponseParser.new(engine.chat.ChatProtocol.Qwen4, tok, engine.api.internal.Thinking.Disabled, move empty_schemas())
+    let qwen38 = ResponseParser.new(engine.chat.ChatProtocol.Qwen38, tok, engine.api.internal.Thinking.Disabled, move empty_schemas())
+    let a = qwen4.push_text("same")
+    let b = qwen38.push_text("same")
+    assert a.content == "same" && b.content == "same"
+}
+
+test "response_parser_push_event_accepts_only_output_events" {
+    let parser = ResponseParser.for_text_only(engine.api.internal.Thinking.Disabled, move empty_schemas())
+    let text = match parser.push_event(engine.sched.Event.Text("hi")) {
+        .Some(delta) => delta
+        .None => {
+            assert false
+            ResponseDelta.empty()
+        }
+    }
+    assert text.content == "hi"
+    let special = match parser.push_event(engine.sched.Event.Special { id: 7u32, text: "" }) {
+        .Some(delta) => delta
+        .None => {
+            assert false
+            ResponseDelta.empty()
+        }
+    }
+    assert special.content == ""
+    let logprobs: Vec<engine.sampler.TokenLogprob> = []
+    assert parser.push_event(engine.sched.Event.Logprobs(logprobs)).is_none()
+    assert parser.push_event(engine.sched.Event.Done(done())).is_none()
+    assert parser.push_event(engine.sched.Event.Error(engine.sched.SchedError.Stopped)).is_none()
+    assert parser.finish().content == ""
+}

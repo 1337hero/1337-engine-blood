@@ -1,0 +1,56 @@
+namespace engine.hip
+
+// Handles for the HIP runtime's opaque pointer types (Rust's `*mut c_void` aliases).
+// The runtime binding and device setup live in `engine/hip/rt.blood`, the streams, events,
+// buffers and captured graphs in `engine/hip/dev.blood`, and the generated kernel ABI in
+// `engine/hip/abi.blood` (which takes `Stream` by value).
+//
+// `@repr(transparent)` over a `u64` makes each handle ABI-identical to the C pointer, so an
+// `extern service` parameter passes it in one register. The raw word is `priv`; `from_raw`
+// wraps a pointer a runtime call returned and `raw` reads it back. A zero handle is a NULL
+// pointer and traps when passed to an `extern service`, which is why the runtime wrappers in
+// `rt.blood` and `dev.blood` hand every handle back from a real `hip*` call.
+
+@repr(transparent) @derive(Copy)
+pub struct Stream {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct Event {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct Graph {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct GraphExec {
+    priv raw: u64
+}
+
+/// Wrap the raw `hipStream_t` value a runtime call returned.
+pub fn Stream.from_raw(raw: u64) -> Stream { Stream { raw } }
+
+/// The raw `hipStream_t` address behind `s`.
+pub fn Stream.raw(s: Stream) -> u64 { s.raw }
+
+/// Wrap the raw `hipEvent_t` value a runtime call returned.
+pub fn Event.from_raw(raw: u64) -> Event { Event { raw } }
+
+/// The raw `hipEvent_t` address behind `e`.
+pub fn Event.raw(e: Event) -> u64 { e.raw }
+
+/// Wrap the raw `hipGraph_t` value `hipStreamEndCapture` returned.
+pub fn Graph.from_raw(raw: u64) -> Graph { Graph { raw } }
+
+/// The raw `hipGraph_t` address behind `g`.
+pub fn Graph.raw(g: Graph) -> u64 { g.raw }
+
+/// Wrap the raw `hipGraphExec_t` value `hipGraphInstantiate` returned.
+pub fn GraphExec.from_raw(raw: u64) -> GraphExec { GraphExec { raw } }
+
+/// The raw `hipGraphExec_t` address behind `x`.
+pub fn GraphExec.raw(x: GraphExec) -> u64 { x.raw }

@@ -1,0 +1,352 @@
+namespace engine.sampler
+
+priv fn top_candidates_and_stats(logits: [f32], k: u64) -> (Vec<(u32, f32)>, f64, f64) {
+    let pairs: Vec<(u32, f32)> = []
+    let i: u64 = 0
+    while i < logits.len() {
+        pairs.push((i.to_u32(), logits[i]))
+        i += 1
+    }
+    pairs.sort_by { a, b => candidate_order(a, b) }
+    let max = pairs[0].1.to_f64()
+    let sum_exp: f64 = 0.0
+    for v in logits {
+        sum_exp += std.f64.exp(v.to_f64() - max)
+    }
+    pairs.truncate(k)
+    (pairs, max, sum_exp)
+}
+
+priv fn fixture_logits() -> Vec<f32> {
+    let logits: Vec<f32> = Vec.filled(4096, -6.0)
+    for i in 0..4096 {
+        logits[i] = -5.0 + ((i * 97) % 1000).to_f32() * 0.004
+    }
+    logits[42] = 7.5
+    logits[100] = 7.2
+    logits[3000] = 6.9
+    logits[3001] = 6.9
+    logits[777] = 6.1
+    logits
+}
+
+priv fn check_matches_full_sample(label: str, logits: [f32], params: SampleParams) {
+    let k = if params.top_k > 0 { params.top_k } else { 256 }
+    let (cand, gmax, gsum) = top_candidates_and_stats(logits, k)
+    for seed in 1..=25 {
+        let rng_full = Rng.new(seed)
+        let rng_gpu = Rng.new(seed)
+        let expected = sample(logits, params, mut rng_full)
+        let actual = sample_from_top_candidates(cand.view_of(), gmax, gsum, params, mut rng_gpu)
+        if actual is .Some(id) {
+            if id != expected {
+                assert "$label mismatch for seed $seed: $id != $expected" == ""
+            }
+        } else {
+            assert "$label missing candidate result for seed $seed" == ""
+        }
+    }
+}
+
+priv fn seed_ids(logits: [f32], params: SampleParams) -> str {
+    let out = ""
+    let seed: u64 = 1
+    while seed <= 25 {
+        let rng = Rng.new(seed)
+        let id = sample(logits, params, mut rng)
+        std.text.push_u64(mut out, id.to_u64())
+        out.push(" ")
+        seed += 1
+    }
+    out
+}
+
+priv fn seed_ids_from_candidates(logits: [f32], params: SampleParams, k: u64) -> str {
+    let (cand, gmax, gsum) = top_candidates_and_stats(logits, k)
+    let out = ""
+    let seed: u64 = 1
+    while seed <= 25 {
+        let rng = Rng.new(seed)
+        let got = sample_from_top_candidates(cand.view_of(), gmax, gsum, params, mut rng)
+        if got is .Some(id) {
+            std.text.push_u64(mut out, id.to_u64())
+        } else {
+            out.push("none")
+        }
+        out.push(" ")
+        seed += 1
+    }
+    out
+}
+
+test "sample_from_top_candidates_matches_full_sample_exact" {
+    let logits = fixture_logits()
+    check_matches_full_sample(
+        "top_k_40",
+        logits.view_of(),
+        SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.02, seed: 0 },
+    )
+    check_matches_full_sample(
+        "top_k_0_top_p",
+        logits.view_of(),
+        SampleParams { temperature: 0.8, top_p: 0.95, top_k: 0, min_p: 0.0, seed: 0 },
+    )
+    check_matches_full_sample(
+        "top_k_0_min_p",
+        logits.view_of(),
+        SampleParams { temperature: 0.9, top_p: 1.0, top_k: 0, min_p: 0.05, seed: 0 },
+    )
+}
+
+test "sample_from_top_candidates_returns_none_without_advancing_rng_on_flat_tail" {
+    let logits: Vec<f32> = Vec.filled(2048, 0.0)
+    let (cand, gmax, gsum) = top_candidates_and_stats(logits.view_of(), 256)
+    let params = SampleParams { temperature: 1.0, top_p: 0.9, top_k: 0, min_p: 0.0, seed: 0 }
+    let r1 = Rng.new(1234)
+    let r2 = Rng.new(1234)
+    assert (sample_from_top_candidates(cand.view_of(), gmax, gsum, params, mut r1)) is .None
+    assert next_f64(mut r1).to_bits() == next_f64(mut r2).to_bits()
+}
+
+test "rng_next_f64_matches_splitmix64_reference" {
+    let s0 = Rng.new(0)
+    assert std.f64.to_bits(next_f64(mut s0)) == 0x3fec4415072f63b9
+    assert std.f64.to_bits(next_f64(mut s0)) == 0x3fdb9e279aa86e58
+    assert std.f64.to_bits(next_f64(mut s0)) == 0x3f9b117462002500
+    assert std.f64.to_bits(next_f64(mut s0)) == 0x3fef1177150e4990
+
+    let s1 = Rng.new(1)
+    assert std.f64.to_bits(next_f64(mut s1)) == 0x3fe22145bd91204b
+    assert std.f64.to_bits(next_f64(mut s1)) == 0x3fe7dd71b42cb1dd
+    assert std.f64.to_bits(next_f64(mut s1)) == 0x3fef12745ddf664a
+    assert std.f64.to_bits(next_f64(mut s1)) == 0x3fdc7061a43b90b2
+
+    let s1234 = Rng.new(1234)
+    assert std.f64.to_bits(next_f64(mut s1234)) == 0x3fe7619ec365e303
+    assert std.f64.to_bits(next_f64(mut s1234)) == 0x3fe2f8f426c9be0c
+    assert std.f64.to_bits(next_f64(mut s1234)) == 0x3fc9df7d724de010
+    assert std.f64.to_bits(next_f64(mut s1234)) == 0x3fd398907c94b428
+
+    let big = Rng.new(999999999999)
+    assert std.f64.to_bits(next_f64(mut big)) == 0x3fe28dd0fb10de05
+    assert std.f64.to_bits(next_f64(mut big)) == 0x3fede66860901900
+    assert std.f64.to_bits(next_f64(mut big)) == 0x3fcee2716545dd3c
+    assert std.f64.to_bits(next_f64(mut big)) == 0x3feb6484e94c301e
+}
+
+test "candidate stats match the rust exp and summation order" {
+    let logits = fixture_logits()
+    let (cand, gmax, gsum) = top_candidates_and_stats(logits.view_of(), 40)
+    assert std.f64.to_bits(gmax) == 0x401e000000000000
+    assert std.f64.to_bits(gsum) == 0x400a4f92824d3bbf
+    assert cand.len() == 40
+    assert cand[0].0 == 42
+    assert cand[0].1 == 7.5
+    assert cand[1].0 == 100
+    assert cand[2].0 == 3000
+    assert cand[3].0 == 3001
+    assert cand[4].0 == 777
+}
+
+test "sample matches the rust reference draws" {
+    let logits = fixture_logits()
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.02, seed: 0 }) == "100 100 42 100 42 3000 42 100 3000 42 42 100 3000 100 100 42 100 42 3000 42 42 3000 3001 3000 100 "
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 0.8, top_p: 0.95, top_k: 0, min_p: 0.0, seed: 0 }) == "100 100 42 100 100 3000 100 3000 3000 42 42 100 3001 100 100 100 100 42 3000 42 42 3001 3001 3000 3000 "
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 0.9, top_p: 1.0, top_k: 0, min_p: 0.05, seed: 0 }) == "100 3000 42 100 100 3000 100 3000 3000 42 42 100 3001 100 100 100 100 42 3000 42 42 3001 3001 3000 3000 "
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, seed: 0 }) == "3000 3000 42 100 100 3001 100 3000 3000 42 100 3000 3001 100 100 100 100 42 3001 42 42 3001 777 3000 3000 "
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 0.75, top_p: 0.8, top_k: 0, min_p: 0.03, seed: 0 }) == "100 100 42 100 42 3000 100 100 3000 42 42 100 3000 100 100 42 100 42 3000 42 42 3000 3001 3000 100 "
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 0.7, top_p: 1.0, top_k: 0, min_p: 0.0001, seed: 0 }) == "100 100 42 100 100 3000 100 100 3000 42 42 100 3000 100 100 42 100 42 3000 42 42 3000 3001 3000 3000 "
+    assert seed_ids(logits.view_of(), SampleParams { temperature: 0.6, top_p: 0.7, top_k: 5000, min_p: 0.01, seed: 0 }) == "100 100 42 100 42 3000 42 100 100 42 42 100 3000 42 100 42 100 42 3000 42 42 3000 3001 100 100 "
+}
+
+test "sample_from_top_candidates matches the rust reference draws" {
+    let logits = fixture_logits()
+    let k40 = 40
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.02, seed: 0 }, k40) == "100 100 42 100 42 3000 42 100 3000 42 42 100 3000 100 100 42 100 42 3000 42 42 3000 3001 3000 100 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.8, top_p: 0.95, top_k: 0, min_p: 0.0, seed: 0 }, 256) == "100 100 42 100 100 3000 100 3000 3000 42 42 100 3001 100 100 100 100 42 3000 42 42 3001 3001 3000 3000 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.9, top_p: 1.0, top_k: 0, min_p: 0.05, seed: 0 }, 256) == "100 3000 42 100 100 3000 100 3000 3000 42 42 100 3001 100 100 100 100 42 3000 42 42 3001 3001 3000 3000 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 1.5, top_p: 0.001, top_k: 0, min_p: 0.0, seed: 0 }, 256) == "42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.1, top_p: 1.0, top_k: 5, min_p: 0.0, seed: 0 }, 5) == "42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.7, top_p: 1.0, top_k: 20, min_p: 0.9, seed: 0 }, 20) == "42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.7, top_p: 0.9, top_k: 1, min_p: 0.02, seed: 0 }, 1) == "42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 42 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.75, top_p: 0.8, top_k: 0, min_p: 0.03, seed: 0 }, 256) == "100 100 42 100 42 3000 100 100 3000 42 42 100 3000 100 100 42 100 42 3000 42 42 3000 3001 3000 100 "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.7, top_p: 1.0, top_k: 0, min_p: 0.0001, seed: 0 }, 256) == "none none none none none none none none none none none none none none none none none none none none none none none none none "
+    assert seed_ids_from_candidates(logits.view_of(), SampleParams { temperature: 0.6, top_p: 0.7, top_k: 5000, min_p: 0.01, seed: 0 }, 5000) == "100 100 42 100 42 3000 42 100 100 42 42 100 3000 42 100 42 100 42 3000 42 42 3000 3001 100 100 "
+}
+
+test "sample_from_top_candidates_greedy_path_skips_rng" {
+    let logits = fixture_logits()
+    let (cand, gmax, gsum) = top_candidates_and_stats(logits.view_of(), 40)
+    let t0 = SampleParams { temperature: 0.0, top_p: 0.9, top_k: 40, min_p: 0.02, seed: 0 }
+    let r1 = Rng.new(7)
+    assert sample_from_top_candidates(cand.view_of(), gmax, gsum, t0, mut r1) == .Some(42)
+    assert std.f64.to_bits(next_f64(mut r1)) == 0x3fd8f2f879164c82
+
+    let k1 = SampleParams { temperature: 0.7, top_p: 0.9, top_k: 1, min_p: 0.02, seed: 0 }
+    let r2 = Rng.new(7)
+    assert sample_from_top_candidates(cand.view_of(), gmax, gsum, k1, mut r2) == .Some(42)
+    assert std.f64.to_bits(next_f64(mut r2)) == 0x3fd8f2f879164c82
+}
+
+test "sample_from_top_candidates_rejects_bad_global_sum_exp" {
+    let logits = fixture_logits()
+    let (cand, gmax, gsum) = top_candidates_and_stats(logits.view_of(), 40)
+    let params = SampleParams { temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, seed: 0 }
+    let bad_sums: [f64; 4] = [
+        std.f64.NAN,
+        0.0,
+        -1.0,
+        std.f64.INFINITY,
+    ]
+    for bad in bad_sums {
+        let r = Rng.new(3)
+        assert (sample_from_top_candidates(cand.view_of(), gmax, bad, params, mut r)) is .None
+        assert std.f64.to_bits(next_f64(mut r)) == 0x3fbd0b14e4db0188
+    }
+    let r_full = Rng.new(3)
+    assert (sample_from_top_candidates(cand.view_of(), gmax, gsum, params, mut r_full)) is .None
+    assert std.f64.to_bits(next_f64(mut r_full)) == 0x3fbd0b14e4db0188
+}
+
+test "sample_from_top_candidates_rejects_empty_candidates" {
+    let empty: Vec<(u32, f32)> = []
+    let params = SampleParams { temperature: 1.0, top_p: 0.9, top_k: 0, min_p: 0.0, seed: 0 }
+    let rng = Rng.new(1234)
+    assert (sample_from_top_candidates(empty.view_of(), 0.0, 1.0, params, mut rng)) is .None
+}
+
+test "sample_greedy_temperature_matches_rust" {
+    let tiny: [f32; 3] = [0.5, -0.5, 0.25]
+    let r0 = Rng.new(11)
+    let p0 = SampleParams { temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, seed: 0 }
+    assert sample(tiny, p0, mut r0) == 1
+    let r1 = Rng.new(11)
+    let p1 = SampleParams { temperature: -1.0, top_p: 1.0, top_k: 0, min_p: 0.0, seed: 0 }
+    assert sample(tiny, p1, mut r1) == 2
+}
+
+test "token_logprob_matches_the_rust_reference" {
+    let small: [f32; 8] = [-1.0, 2.5, 0.0, 2.5, -0.25, 1.0, 2.5, -3.0]
+    let a = token_logprob(small, 1, 5)
+    assert a.token == 1
+    assert std.f32.to_bits(a.logprob) == 0xbf9cc5b0
+    assert a.top.len() == 5
+    assert a.top[0].0 == 1
+    assert std.f32.to_bits(a.top[0].1) == 0xbf9cc5b0
+    assert a.top[1].0 == 3
+    assert std.f32.to_bits(a.top[1].1) == 0xbf9cc5b0
+    assert a.top[2].0 == 6
+    assert std.f32.to_bits(a.top[2].1) == 0xbf9cc5b0
+    assert a.top[3].0 == 5
+    assert std.f32.to_bits(a.top[3].1) == 0xc02e62d8
+    assert a.top[4].0 == 2
+    assert std.f32.to_bits(a.top[4].1) == 0xc06e62d8
+
+    let b = token_logprob(small, 0, 3)
+    assert std.f32.to_bits(b.logprob) == 0xc097316c
+    assert b.top.len() == 3
+    assert b.top[0].0 == 1
+    assert b.top[1].0 == 3
+    assert b.top[2].0 == 6
+
+    let c = token_logprob(small, 2, 1)
+    assert std.f32.to_bits(c.logprob) == 0xc06e62d8
+    assert c.top.len() == 1
+    assert c.top[0].0 == 1
+    assert std.f32.to_bits(c.top[0].1) == 0xbf9cc5b0
+
+    let d = token_logprob(small, 1, 0)
+    assert std.f32.to_bits(d.logprob) == 0xbf9cc5b0
+    assert d.top.len() == 0
+
+    let e = token_logprob(small, 3, 8)
+    assert std.f32.to_bits(e.logprob) == 0xbf9cc5b0
+    assert e.top.len() == 8
+    assert e.top[0].0 == 1
+    assert e.top[1].0 == 3
+    assert e.top[2].0 == 6
+    assert e.top[3].0 == 5
+    assert std.f32.to_bits(e.top[3].1) == 0xc02e62d8
+    assert e.top[4].0 == 2
+    assert std.f32.to_bits(e.top[4].1) == 0xc06e62d8
+    assert e.top[5].0 == 4
+    assert std.f32.to_bits(e.top[5].1) == 0xc07e62d8
+    assert e.top[6].0 == 0
+    assert std.f32.to_bits(e.top[6].1) == 0xc097316c
+    assert e.top[7].0 == 7
+    assert std.f32.to_bits(e.top[7].1) == 0xc0d7316c
+
+    let f = token_logprob(small, 7, 4)
+    assert std.f32.to_bits(f.logprob) == 0xc0d7316c
+    assert f.top.len() == 4
+    assert f.top[0].0 == 1
+    assert f.top[3].0 == 5
+
+    let one: [f32; 1] = [1.25]
+    let g = token_logprob(one, 0, 3)
+    assert std.f32.to_bits(g.logprob) == 0x00000000
+    assert g.top.len() == 1
+    assert g.top[0].0 == 0
+    assert std.f32.to_bits(g.top[0].1) == 0x00000000
+}
+
+test "token_logprob_matches_the_rust_reference_on_full_vocabulary" {
+    let logits = fixture_logits()
+    let t42 = token_logprob(logits.view_of(), 42, 5)
+    assert t42.token == 42
+    assert std.f32.to_bits(t42.logprob) == 0xbf986396
+    assert t42.top.len() == 5
+    assert t42.top[0].0 == 42
+    assert std.f32.to_bits(t42.top[0].1) == 0xbf986396
+    assert t42.top[1].0 == 100
+    assert std.f32.to_bits(t42.top[1].1) == 0xbfbec9fe
+    assert t42.top[2].0 == 3000
+    assert std.f32.to_bits(t42.top[2].1) == 0xbfe53062
+    assert t42.top[3].0 == 3001
+    assert std.f32.to_bits(t42.top[3].1) == 0xbfe53062
+    assert t42.top[4].0 == 777
+    assert std.f32.to_bits(t42.top[4].1) == 0xc025cb65
+
+    let t3001 = token_logprob(logits.view_of(), 3001, 5)
+    assert std.f32.to_bits(t3001.logprob) == 0xbfe53062
+    assert t3001.top[3].0 == 3001
+
+    let t0 = token_logprob(logits.view_of(), 0, 5)
+    assert std.f32.to_bits(t0.logprob) == 0xc15b0c73
+    assert t0.top.len() == 5
+
+    let t4095 = token_logprob(logits.view_of(), 4095, 3)
+    assert std.f32.to_bits(t4095.logprob) == 0xc14d49e3
+    assert t4095.top.len() == 3
+    assert t4095.top[0].0 == 42
+    assert t4095.top[1].0 == 100
+    assert t4095.top[2].0 == 3000
+
+    let t100 = token_logprob(logits.view_of(), 100, 10)
+    assert std.f32.to_bits(t100.logprob) == 0xbfbec9fe
+    assert t100.top.len() == 10
+    assert t100.top[5].0 == 567
+    assert std.f32.to_bits(t100.top[5].1) == 0xc11b1cd5
+    assert t100.top[6].0 == 1567
+    assert t100.top[7].0 == 2567
+    assert t100.top[8].0 == 3567
+    assert t100.top[9].0 == 134
+    assert std.f32.to_bits(t100.top[9].1) == 0xc11b2d37
+}
+
+test "f32_total_cmp_and_max_match_rust_float_semantics" {
+    assert f32_total_cmp(-0.0, 0.0) is .Less
+    assert f32_total_cmp(0.0, -0.0) is .Greater
+    assert f32_total_cmp(0.0, 0.0) is .Equal
+    assert f32_total_cmp(1.0, 2.0) is .Less
+    assert f32_total_cmp(2.0, 1.0) is .Greater
+    assert f32_total_cmp(std.f32.INFINITY, std.f32.from_bits(0x7fc00000)) is .Less
+    assert f32_total_cmp(std.f32.NEG_INFINITY, std.f32.from_bits(0xffc00000)) is .Greater
+    assert f32_total_cmp(std.f32.from_bits(0x7fc00000), std.f32.from_bits(0x7fc00000)) is .Equal
+    assert f32_total_cmp(7.5, 7.5) is .Equal
+    assert f32_total_cmp(-1.0, -2.0) is .Greater
+
+    assert std.f32.to_bits(std.f32.max(std.f32.NEG_INFINITY, 1.5)) == 0x3fc00000
+    assert std.f32.to_bits(std.f32.max(std.f32.NAN, 2.0)) == 0x40000000
+    assert std.f32.to_bits(std.f32.max(2.0, std.f32.NAN)) == 0x40000000
+}

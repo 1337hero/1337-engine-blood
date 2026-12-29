@@ -1,0 +1,5 @@
+Package {
+    name: "sched_probe"
+    entry: "sched_probe.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

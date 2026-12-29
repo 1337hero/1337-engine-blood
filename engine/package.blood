@@ -1,0 +1,11 @@
+Package {
+    name: "engine"
+    entry: "engine.main"
+    ffi: Ffi {
+        symbols: ["hip*", "fk_*"]
+        linux: Link {
+            libs: ["fitq_kernels", "amdhip64"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

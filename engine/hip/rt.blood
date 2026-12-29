@@ -1,0 +1,261 @@
+namespace engine.hip
+
+// Port of the runtime half of 1337-engine's `src/hip/mod.rs`: the HIP runtime C API binding,
+// device and peer setup, the P2P geometry constants and the module's error type.
+//
+// FFI shape (Blood 0.0.25):
+// - `extern service HipRt` binds `libamdhip64` directly (`package.blood` links it).
+// - Out-parameters (`hipStreamCreate`, `hipGetDeviceCount`, ...) are host locals passed with
+//   `mut`; handles come back through a `u64` local and are wrapped with `Stream.from_raw` etc.
+// - Device pointers are `std.ffi.MutPtr<T>` / `std.ffi.Ptr<T>`. A host slice reaches C only as
+//   `@ptr x: [T]` (a flat pointer) on a parameter of the matching element type, and a typed
+//   `MutPtr<T>` cannot be cast to `MutPtr<u8>` without `std.Unsafe`. The pointer-taking entry
+//   points therefore have one typed declaration per scalar type (`u8, i8, u16, i32, u32, i64,
+//   u64, f32`); each is ABI-identical to the C signature and is picked by `engine/hip/dev.blood`
+//   through the `DeviceScalar` tag, so the safe-in-Rust buffer methods need no `std.Unsafe`.
+// - Errors: Rust's `ck` panics on a nonzero `hipError_t`; Blood has no panic, so `ck` traps
+//   (`assertion_failed`) and every `ck` path stays infallible, matching the Rust signatures.
+//   The three Rust entry points that return `Err(String)` instead (`enable_peer_mesh`,
+//   `HostMappedBuf::from_slice`, `HostMappedBuf::dev_ptr`) fail with `HipError`, whose
+//   `format` reproduces the Rust message byte for byte.
+
+/// Largest batch of P2P blocks the peer scratch exchange is sized for.
+pub const P2P_MAX_BLOCKS: u64 = 1024
+
+/// Scratch elements per rank per direction: 32 lanes x 4 words per block.
+pub const P2P_CHUNK_ELEMS: u64 = P2P_MAX_BLOCKS * 32 * 4
+
+/// Default spin budget (iterations) for the in-kernel P2P waits.
+pub const P2P_DEFAULT_SPIN: i32 = 80_000_000
+
+// `hipMemcpyKind` values.
+priv const HOST_TO_DEVICE: i32 = 1
+priv const DEVICE_TO_HOST: i32 = 2
+priv const DEVICE_TO_DEVICE: i32 = 3
+
+// `hipStreamCaptureMode` value for `hipStreamBeginCapture`.
+priv const STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1
+
+// `hipDeviceMallocFlag` / `hipHostMalloc` flag bits.
+priv const DEVICE_MALLOC_FINEGRAINED: u32 = 0x1
+priv const HOST_MALLOC_PORTABLE: u32 = 0x1
+priv const HOST_MALLOC_MAPPED: u32 = 0x2
+
+// `hipEventCreateWithFlags` flag: an event that records no timing data.
+priv const HIP_EVENT_DISABLE_TIMING: u32 = 0x2
+
+// `hipErrorPeerAccessAlreadyEnabled`: enabling an already-enabled peer link is not an error.
+priv const HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED: i32 = 704
+
+/// A HIP failure that the Rust port reports as `Err(String)` rather than panicking.
+pub enum HipError {
+    /// A device ordinal does not fit a `c_int`.
+    DeviceIdRange { dev: u64 }
+    /// `hipDeviceCanAccessPeer` itself failed.
+    PeerAccessCheck { a: i32, b: i32, code: i32, msg: str }
+    /// The two devices cannot reach each other over PCIe BAR1.
+    NoPeerAccess { a: i32, b: i32 }
+    /// `hipDeviceEnablePeerAccess` failed for a reason other than "already enabled".
+    PeerAccess { a: i32, b: i32, code: i32, msg: str }
+    /// `len * size_of::<T>()` does not fit a `u64`.
+    HostMappedOverflow
+    /// `hipHostMalloc` returned `rc` for `bytes` bytes.
+    HostMalloc { bytes: u64, rc: i32 }
+    /// `hipHostGetDevicePointer` returned `rc`.
+    HostGetDevicePointer { rc: i32 }
+}
+
+/// The message the Rust port returns as `Err(String)`, byte for byte.
+pub fn HipError.format(move e: HipError) -> str {
+    match e {
+        .DeviceIdRange { dev } => "GPU device id ${dev} out of range",
+        .PeerAccessCheck { a, b, code, msg } => "hipDeviceCanAccessPeer(${a}, ${b}) failed (${code}): $msg",
+        .NoPeerAccess { a, b } => "GPU ${a} cannot access peer GPU ${b} over PCIe BAR1",
+        .PeerAccess { a, b, code, msg } => "hipDeviceEnablePeerAccess(${a} -> ${b}) failed (${code}): $msg",
+        .HostMappedOverflow => "HostMappedBuf byte size overflow",
+        .HostMalloc { bytes, rc } => "hipHostMalloc(${bytes}) failed with rc=${rc}",
+        .HostGetDevicePointer { rc } => "hipHostGetDevicePointer failed with rc=${rc}"
+    }
+}
+
+/// Direct bindings to the HIP runtime. Each op is one `hip*` entry point (`hipError_t`
+/// returns are `i32` codes checked by `ck`, never negative errno, so no `fails { Errno }`).
+pub extern service HipRt {
+    fn hipGetDeviceCount(mut count: i32) -> i32 = "hipGetDeviceCount"
+    fn hipGetDevice(mut id: i32) -> i32 = "hipGetDevice"
+    fn hipSetDevice(id: i32) -> i32 = "hipSetDevice"
+    fn hipDeviceCanAccessPeer(mut can_access: i32, dev: i32, peer: i32) -> i32 = "hipDeviceCanAccessPeer"
+    fn hipDeviceEnablePeerAccess(peer: i32, flags: u32) -> i32 = "hipDeviceEnablePeerAccess"
+    fn hipMemGetInfo(mut free: u64, mut total: u64) -> i32 = "hipMemGetInfo"
+    fn hipStreamCreate(mut s: u64) -> i32 = "hipStreamCreate"
+    fn hipStreamDestroy(s: Stream) -> i32 = "hipStreamDestroy"
+    fn hipStreamSynchronize(s: Stream) -> i32 = "hipStreamSynchronize"
+    fn hipEventCreate(mut e: u64) -> i32 = "hipEventCreate"
+    fn hipEventCreateWithFlags(mut e: u64, flags: u32) -> i32 = "hipEventCreateWithFlags"
+    fn hipEventDestroy(e: Event) -> i32 = "hipEventDestroy"
+    fn hipEventRecord(e: Event, s: Stream) -> i32 = "hipEventRecord"
+    fn hipStreamWaitEvent(s: Stream, e: Event, flags: u32) -> i32 = "hipStreamWaitEvent"
+    fn hipEventSynchronize(e: Event) -> i32 = "hipEventSynchronize"
+    fn hipEventElapsedTime(mut ms: f32, start: Event, stop: Event) -> i32 = "hipEventElapsedTime"
+    fn hipStreamBeginCapture(s: Stream, mode: i32) -> i32 = "hipStreamBeginCapture"
+    fn hipStreamEndCapture(s: Stream, mut graph: u64) -> i32 = "hipStreamEndCapture"
+    fn hipGraphInstantiate(mut exec: u64, graph: Graph, err_node: u64, log_buf: u64, buf_size: u64) -> i32 = "hipGraphInstantiate"
+    fn hipGraphLaunch(exec: GraphExec, s: Stream) -> i32 = "hipGraphLaunch"
+    fn hipGraphExecDestroy(exec: GraphExec) -> i32 = "hipGraphExecDestroy"
+    fn hipGraphDestroy(graph: Graph) -> i32 = "hipGraphDestroy"
+    fn hipGetErrorString(err: i32) -> std.ffi.CStr = "hipGetErrorString"
+    fn hipHostMalloc(mut p: std.ffi.MutPtr<u8>, size: u64, flags: u32) -> i32 = "hipHostMalloc"
+    fn hipHostFree(p: std.ffi.MutPtr<u8>) -> i32 = "hipHostFree"
+    fn hipMemcpyPeerAsync(dst: std.ffi.MutPtr<u8>, dst_dev: i32, src: std.ffi.Ptr<u8>, src_dev: i32, bytes: u64, s: Stream) -> i32 = "hipMemcpyPeerAsync"
+    fn hipMemcpy_d2d(dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<u8>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_raw_d2h(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+
+    // Typed pointer-taking entry points (one per scalar type, ABI-identical to `void*`).
+    // The `d2h` declarations take the host destination as a read `@ptr` view: a `mut` slice
+    // cannot ride in an enum payload, so `copy_out_ptr` in dev.blood contains the resulting
+    // call-site attribute with `@inline(never)` (see its doc).
+    fn hipMalloc_u8(mut p: std.ffi.MutPtr<u8>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_i8(mut p: std.ffi.MutPtr<i8>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_u16(mut p: std.ffi.MutPtr<u16>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_i32(mut p: std.ffi.MutPtr<i32>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_u32(mut p: std.ffi.MutPtr<u32>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_i64(mut p: std.ffi.MutPtr<i64>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_u64(mut p: std.ffi.MutPtr<u64>, size: u64) -> i32 = "hipMalloc"
+    fn hipMalloc_f32(mut p: std.ffi.MutPtr<f32>, size: u64) -> i32 = "hipMalloc"
+    fn hipExtMallocWithFlags_u8(mut p: std.ffi.MutPtr<u8>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_i8(mut p: std.ffi.MutPtr<i8>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_u16(mut p: std.ffi.MutPtr<u16>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_i32(mut p: std.ffi.MutPtr<i32>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_u32(mut p: std.ffi.MutPtr<u32>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_i64(mut p: std.ffi.MutPtr<i64>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_u64(mut p: std.ffi.MutPtr<u64>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipExtMallocWithFlags_f32(mut p: std.ffi.MutPtr<f32>, size: u64, flags: u32) -> i32 = "hipExtMallocWithFlags"
+    fn hipFree_u8(p: std.ffi.MutPtr<u8>) -> i32 = "hipFree"
+    fn hipFree_i8(p: std.ffi.MutPtr<i8>) -> i32 = "hipFree"
+    fn hipFree_u16(p: std.ffi.MutPtr<u16>) -> i32 = "hipFree"
+    fn hipFree_i32(p: std.ffi.MutPtr<i32>) -> i32 = "hipFree"
+    fn hipFree_u32(p: std.ffi.MutPtr<u32>) -> i32 = "hipFree"
+    fn hipFree_i64(p: std.ffi.MutPtr<i64>) -> i32 = "hipFree"
+    fn hipFree_u64(p: std.ffi.MutPtr<u64>) -> i32 = "hipFree"
+    fn hipFree_f32(p: std.ffi.MutPtr<f32>) -> i32 = "hipFree"
+    fn hipMemsetAsync_u8(dst: std.ffi.MutPtr<u8>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_i8(dst: std.ffi.MutPtr<i8>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_u16(dst: std.ffi.MutPtr<u16>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_i32(dst: std.ffi.MutPtr<i32>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_u32(dst: std.ffi.MutPtr<u32>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_i64(dst: std.ffi.MutPtr<i64>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_u64(dst: std.ffi.MutPtr<u64>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemsetAsync_f32(dst: std.ffi.MutPtr<f32>, value: i32, bytes: u64, s: Stream) -> i32 = "hipMemsetAsync"
+    fn hipMemcpy_h2d_u8(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_i8(dst: std.ffi.MutPtr<i8>, @ptr src: [i8], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_u16(dst: std.ffi.MutPtr<u16>, @ptr src: [u16], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_i32(dst: std.ffi.MutPtr<i32>, @ptr src: [i32], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_u32(dst: std.ffi.MutPtr<u32>, @ptr src: [u32], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_i64(dst: std.ffi.MutPtr<i64>, @ptr src: [i64], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_u64(dst: std.ffi.MutPtr<u64>, @ptr src: [u64], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_h2d_f32(dst: std.ffi.MutPtr<f32>, @ptr src: [f32], bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_u8(@ptr dst: [u8], src: std.ffi.Ptr<u8>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_i8(@ptr dst: [i8], src: std.ffi.Ptr<i8>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_u16(@ptr dst: [u16], src: std.ffi.Ptr<u16>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_i32(@ptr dst: [i32], src: std.ffi.Ptr<i32>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_u32(@ptr dst: [u32], src: std.ffi.Ptr<u32>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_i64(@ptr dst: [i64], src: std.ffi.Ptr<i64>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_u64(@ptr dst: [u64], src: std.ffi.Ptr<u64>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipMemcpy_d2h_f32(@ptr dst: [f32], src: std.ffi.Ptr<f32>, bytes: u64, kind: i32, s: Stream) -> i32 = "hipMemcpyAsync"
+    fn hipHostGetDevicePointer_u8(mut dev_ptr: std.ffi.MutPtr<u8>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_i8(mut dev_ptr: std.ffi.MutPtr<i8>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_u16(mut dev_ptr: std.ffi.MutPtr<u16>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_i32(mut dev_ptr: std.ffi.MutPtr<i32>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_u32(mut dev_ptr: std.ffi.MutPtr<u32>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_i64(mut dev_ptr: std.ffi.MutPtr<i64>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_u64(mut dev_ptr: std.ffi.MutPtr<u64>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+    fn hipHostGetDevicePointer_f32(mut dev_ptr: std.ffi.MutPtr<f32>, host_ptr: std.ffi.MutPtr<u8>, flags: u32) -> i32 = "hipHostGetDevicePointer"
+}
+
+/// The `hipGetErrorString` text for `err` (Rust's `hip_err_str`).
+///
+/// Rust converts with `to_string_lossy`, which never fails; Blood's `CStr.to_str` fails on
+/// invalid UTF-8, so the port falls back to a fixed message (HIP error names are ASCII).
+priv fn hip_err_str(err: i32) -> str needs { HipRt } {
+    let c = HipRt.hipGetErrorString(err)
+    c.to_str() ?? "invalid UTF-8 from hipGetErrorString"
+}
+
+/// Trap unless `err == 0`. Rust's `ck` panics with `HIP error {err}: {msg}`; Blood has no panic,
+/// so a failing HIP call traps `assertion_failed` at the call instead of carrying a failure row.
+priv fn ck(err: i32) {
+    assert err == 0
+}
+
+/// Number of HIP devices visible to this process (Rust: `init`).
+pub fn init() -> u64 needs { HipRt } {
+    let n: i32 = 0
+    ck(HipRt.hipGetDeviceCount(mut n))
+    assert n >= 0
+    n.to_u64()
+}
+
+/// Enable peer access between every ordered pair of `devs`, so every rank may read and write
+/// its peers' fine-grained scratch buffers.
+pub fn enable_peer_mesh(devs: [u64]) -> () needs { HipRt } fails { HipError } {
+    if devs.len() <= 1 {
+        return
+    }
+    let ids: Vec<i32> = []
+    for d in devs {
+        if d > std.i32.MAX.to_u64() {
+            fail HipError.DeviceIdRange { dev: d }
+        }
+        ids.push(d.to_i32())
+    }
+    let i: u64 = 0
+    while i < ids.len() {
+        let a = ids[i]
+        ck(HipRt.hipSetDevice(a))
+        let j: u64 = 0
+        while j < ids.len() {
+            let b = ids[j]
+            if a != b {
+                let can: i32 = 0
+                let rc = HipRt.hipDeviceCanAccessPeer(mut can, a, b)
+                if rc != 0 {
+                    fail HipError.PeerAccessCheck { a: a, b: b, code: rc, msg: hip_err_str(rc) }
+                }
+                if can == 0 {
+                    fail HipError.NoPeerAccess { a: a, b: b }
+                }
+                let rc = HipRt.hipDeviceEnablePeerAccess(b, 0)
+                if rc != 0 && rc != HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+                    fail HipError.PeerAccess { a: a, b: b, code: rc, msg: hip_err_str(rc) }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Elements a rank's P2P scratch buffer holds for a `tp`-rank mesh (1..=3).
+pub fn p2p_scratch_len(tp: u64) -> u64 {
+    assert tp >= 1 && tp <= 3
+    2 * tp * P2P_CHUNK_ELEMS
+}
+
+/// `u64` flag words a rank's P2P flag buffer holds for a `tp`-rank mesh (1..=3).
+pub fn p2p_flags_len(tp: u64) -> u64 {
+    assert tp >= 1 && tp <= 3
+    2 * tp * P2P_MAX_BLOCKS
+}
+
+/// Make `id` the active device for the calling thread.
+pub fn set_device(id: u64) needs { HipRt } {
+    ck(HipRt.hipSetDevice(id.to_i32()))
+}
+
+/// Device `(free, total)` memory in bytes on the active device.
+pub fn mem_info() -> (u64, u64) needs { HipRt } {
+    let free: u64 = 0
+    let total: u64 = 0
+    ck(HipRt.hipMemGetInfo(mut free, mut total))
+    (free, total)
+}

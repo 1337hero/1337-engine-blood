@@ -1,0 +1,548 @@
+/// Port of 1337-engine's `src/sched.rs` driver slice: slot admission, chunked prefill,
+/// batched decode with draft/verify/accept, and the Engine service boundary.
+namespace sched_probe
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SampleTopK {
+    None
+    Top32
+    Top256
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StepMode {
+    PrefillOnly
+    PrefillLast { topk: SampleTopK }
+    VerifyAll { topk: SampleTopK }
+    DecodeOne { topk: SampleTopK }
+}
+
+@derive(Copy)
+pub struct Row {
+    pub token: u32
+}
+
+@derive(Copy)
+pub struct DraftReq {
+    pub slot: u64
+    pub last: u32
+}
+
+pub struct StepGroup {
+    pub slot: u64
+    pub tokens: Vec<u32>
+    pub mode: StepMode
+}
+
+@derive(Copy, std.Show)
+pub struct EngineFault {
+    pub code: u64
+}
+
+/// Stands in for `ServeBackend`: what the driver may ask of the GPU.
+pub service Engine {
+    fn reset(slot: u64);
+    fn accept(slot: u64, n: u64);
+    fn step(move groups: Vec<StepGroup>) -> Vec<Row> fails { EngineFault };
+    fn draft(lasts: [DraftReq], n: u64) -> Vec<Vec<u32>> fails { EngineFault };
+    fn prefill_len(len: u64);
+}
+
+pub struct Config {
+    pub draft_n: u64
+    pub ctx: u64
+    pub chunk: u64
+    pub stop_ids: Vec<u32>
+}
+
+pub struct Job {
+    pub id: u64
+    pub prompt: Vec<u32>
+    pub max_tokens: u64
+}
+
+pub struct Done {
+    pub finish_reason: str
+    pub prompt_tokens: u64
+    pub cached_tokens: u64
+    pub completion_tokens: u64
+    pub drafted: u64
+    pub accepted: u64
+}
+
+pub enum Event {
+    Token { token: u32 }
+    Done { done: Done }
+    Error { message: str }
+}
+
+pub struct JobResult {
+    pub id: u64
+    pub events: Vec<Event>
+}
+
+struct Active {
+    job: Job
+    fed: u64
+    cached_tokens: u64
+    last: Option<u32>
+    n_gen: u64
+    drafted: u64
+    accepted: u64
+}
+
+struct Slot {
+    cached: Vec<u32>
+    active: Option<Active>
+}
+
+const SHARED_CHUNK: u64 = 256
+const BMAX: u64 = 64
+
+pub struct Driver {
+    slots: Vec<Slot>
+    slot_events: Vec<Vec<Event>>
+    cfg: Config
+    prefill_turn: bool
+    results: Vec<JobResult>
+}
+
+pub fn Driver.new(move cfg: Config, n_slots: u64) -> Driver {
+    let slots: Vec<Slot> = Vec.new()
+    let slot_events: Vec<Vec<Event>> = Vec.new()
+    for _ in 0..n_slots {
+        slots.push(move Slot { cached: Vec.new(), active: Option.None })
+        slot_events.push(move Vec.new())
+    }
+    Driver { slots, slot_events, cfg, prefill_turn: false, results: Vec.new() }
+}
+
+/// Run every queued job to completion and return one result per job.
+pub fn Driver.run_all(mut d: Driver, move queue: Vec<Job>) -> Vec<JobResult> needs { Engine } {
+    queue.reverse()
+    loop {
+        d.admit_waiting(mut queue)
+        if d.active_count() == 0 && queue.is_empty() {
+            break
+        }
+        if d.active_count() == 0 {
+            break
+        }
+        try {
+            d.tick()?
+        } catch {
+            EngineFault { .. } => {
+                d.fail_stop()
+                break
+            }
+        }
+    }
+    for job in queue {
+        d.push_result(job.id, move Event.Error { message: "stopped" })
+    }
+    let out = std.mem.take(mut d.results)
+    out
+}
+
+fn Driver.push_result(mut d: Driver, id: u64, move event: Event) {
+    let events: Vec<Event> = Vec.new()
+    events.push(move event)
+    d.results.push(move JobResult { id, events })
+}
+
+fn Driver.active_count(d: Driver) -> u64 {
+    let n: u64 = 0
+    for s in d.slots {
+        if s.active.is_some() {
+            n += 1
+        }
+    }
+    n
+}
+
+fn Driver.has_idle(d: Driver) -> bool {
+    d.active_count() < d.slots.len()
+}
+
+fn Driver.admit_waiting(mut d: Driver, mut queue: Vec<Job>) needs { Engine } {
+    while !queue.is_empty() && d.has_idle() {
+        match try queue.pop() {
+            .Ok(job) => d.admit(move job),
+            .Err(_) => break,
+        }
+    }
+}
+
+fn is_prefix(prefix: [u32], xs: Vec<u32>) -> bool {
+    if prefix.len() >= xs.len() {
+        return false
+    }
+    let k: u64 = 0
+    while k < prefix.len() {
+        if prefix[k] != xs[k] {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// Place a job on an idle slot: reuse the longest cached prefix an idle slot holds, else clear
+/// the slot. A prompt too long for the context is rejected; the rest of admission is queued.
+fn Driver.admit(mut d: Driver, move job: Job) needs { Engine } {
+    if job.max_tokens == 0 {
+        let ev: Vec<Event> = Vec.new()
+        ev.push(move Event.Done { done: Done {
+            finish_reason: "length", prompt_tokens: job.prompt.len(), cached_tokens: 0,
+            completion_tokens: 0, drafted: 0, accepted: 0,
+        } })
+        d.results.push(move JobResult { id: job.id, events: ev })
+        return
+    }
+    if job.prompt.is_empty() {
+        d.push_result(job.id, move Event.Error { message: "prompt is empty" })
+        return
+    }
+    if job.prompt.len() + 1 > d.cfg.ctx {
+        d.push_result(job.id, move Event.Error { message: "prompt too long" })
+        return
+    }
+
+    let pick: Option<u64> = Option.None
+    let pick_len: u64 = 0
+    let first_idle: u64 = 0
+    let saw_idle: bool = false
+    let k: u64 = 0
+    while k < d.slots.len() {
+        if d.slots[k].active.is_none() {
+            if !saw_idle {
+                saw_idle = true
+                first_idle = k
+            }
+            if is_prefix(d.slots[k].cached, job.prompt) && d.slots[k].cached.len() > pick_len {
+                pick = Option.Some(k)
+                pick_len = d.slots[k].cached.len()
+            }
+        }
+        k += 1
+    }
+
+    let i: u64 = 0
+    let keep: u64 = 0
+    if pick is .Some(p) {
+        i = p
+        keep = pick_len
+    } else {
+        i = first_idle
+        Engine.reset(i)
+        d.slots[i].cached.clear()
+    }
+    let need = job.prompt.len() - keep + 1
+    if d.make_room(need, Option.Some(i)) < need {
+        d.push_result(job.id, move Event.Error { message: "at capacity" })
+        return
+    }
+    d.slots[i].active = Option.Some(move Active {
+        job, fed: keep, cached_tokens: keep, last: Option.None,
+        n_gen: 0, drafted: 0, accepted: 0,
+    })
+}
+
+/// One engine step: a prefill chunk for one slot, or a decode step for all decoding slots.
+fn Driver.tick(mut d: Driver) -> () needs { Engine } fails { EngineFault } {
+    let prefilling: Vec<u64> = Vec.new()
+    let decoding: Vec<u64> = Vec.new()
+    let k: u64 = 0
+    while k < d.slots.len() {
+        if d.slots[k].active is .Some(a) {
+            if a.last.is_none() {
+                prefilling.push(k)
+            } else {
+                decoding.push(k)
+            }
+        }
+        k += 1
+    }
+    let do_prefill = !prefilling.is_empty() && (decoding.is_empty() || d.prefill_turn)
+    d.prefill_turn = !d.prefill_turn
+    if do_prefill {
+        let rows = if decoding.is_empty() { d.cfg.chunk } else { std.num.min(d.cfg.chunk, SHARED_CHUNK) }
+        try {
+            d.prefill(prefilling[0], rows)?
+        } catch { e => fail e }
+    } else if !decoding.is_empty() {
+        try {
+            d.decode(move decoding)?
+        } catch { e => fail e }
+    }
+    ()
+}
+
+fn Driver.prefill(mut d: Driver, i: u64, max_rows: u64) needs { Engine } fails { EngineFault } {
+    let ahead: Option<Active> = std.mem.take(mut d.slots[i].active)
+    if ahead is .Some(a) {
+        let want = std.num.min(max_rows, a.job.prompt.len() - a.fed)
+        let chunk = std.Vec.slice(a.job.prompt, a.fed, a.fed + want)
+        let is_final = a.fed + chunk.len() == a.job.prompt.len()
+        let mode = if is_final {
+            StepMode.PrefillLast { topk: SampleTopK.None }
+        } else {
+            StepMode.PrefillOnly
+        }
+        Engine.prefill_len(a.job.prompt.len())
+        let groups: Vec<StepGroup> = Vec.new()
+        groups.push(move StepGroup { slot: i, tokens: chunk.clone(), mode })
+        let out = try {
+            Engine.step(move groups)?
+        } catch { e => { d.slots[i].active = Option.Some(move a); fail e } }
+        for t in chunk {
+            d.slots[i].cached.push(t)
+        }
+        a.fed += want
+        if is_final {
+            assert !out.is_empty()
+            let row = out.len() - 1
+            let tok = out[row].token
+            let toks: Vec<u32> = Vec.new()
+            toks.push(tok)
+            d.slots[i].active = Option.Some(move a)
+            d.emit(i, move toks, 0)
+            return
+        }
+        d.slots[i].active = Option.Some(move a)
+    }
+    ()
+}
+
+fn Driver.decode(mut d: Driver, move slots: Vec<u64>) needs { Engine } fails { EngineFault } {
+    let count = slots.len()
+    let n_draft_cap = std.num.min(d.cfg.draft_n, BMAX / count - 1)
+    let room = d.make_room(count * (1 + n_draft_cap), Option.None)
+    if room < count {
+        for i in slots {
+            d.finish(i, "length")
+        }
+        return
+    }
+    let n_draft = std.num.min(n_draft_cap, room / count - 1)
+    let mode = if n_draft == 0 {
+        StepMode.DecodeOne { topk: SampleTopK.None }
+    } else {
+        StepMode.VerifyAll { topk: SampleTopK.None }
+    }
+
+    let lasts: Vec<DraftReq> = Vec.new()
+    let lasts_last: Vec<u32> = Vec.new()
+    for i in slots {
+        if d.slots[i].active is .Some(a) {
+            if a.last is .Some(t) {
+                lasts.push(DraftReq { slot: i, last: t })
+                lasts_last.push(t)
+            }
+        }
+    }
+    let drafts: Vec<Vec<u32>> = if n_draft > 0 {
+        try {
+            Engine.draft(lasts, n_draft)?
+        } catch { e => fail e }
+    } else {
+        let empty: Vec<Vec<u32>> = Vec.new()
+        for _ in 0..count {
+            empty.push(move Vec.new())
+        }
+        empty
+    }
+
+    let rows: Vec<Vec<u32>> = Vec.new()
+    let r: u64 = 0
+    while r < count {
+        let row: Vec<u32> = Vec.new()
+        row.push(lasts_last[r])
+        for t in drafts[r] {
+            row.push(t)
+        }
+        rows.push(row)
+        r += 1
+    }
+
+    let groups: Vec<StepGroup> = Vec.new()
+    let g: u64 = 0
+    while g < count {
+        groups.push(move StepGroup { slot: slots[g], tokens: rows[g].clone(), mode })
+        g += 1
+    }
+    let out = try {
+        Engine.step(move groups)?
+    } catch { e => fail e }
+
+    let row0: u64 = 0
+    let k: u64 = 0
+    while k < count {
+        let i = slots[k]
+        let r_len = rows[k].len()
+        let d_len = drafts[k].len()
+        let toks: Vec<u32> = Vec.new()
+        let j: u64 = 0
+        while j < r_len {
+            let t = out[row0 + j].token
+            toks.push(t)
+            if j >= d_len || drafts[k][j] != t {
+                break
+            }
+            j += 1
+        }
+        let a_opt = std.mem.take(mut d.slots[i].active)
+        if a_opt is .Some(a) {
+            a.drafted += d_len
+            d.slots[i].active = Option.Some(move a)
+        }
+        if n_draft == 0 {
+            d.slots[i].cached.push(rows[k][0])
+        }
+        let step_rows = if n_draft == 0 { 0 } else { r_len }
+        d.emit(i, move toks, step_rows)
+        row0 += r_len
+        k += 1
+    }
+    ()
+}
+
+/// Take `toks` as output for slot `i`: accept their rows, stream tokens, finish on a stop
+/// condition.
+fn Driver.emit(mut d: Driver, i: u64, move toks: Vec<u32>, step_rows: u64) needs { Engine } {
+    let a_opt = std.mem.take(mut d.slots[i].active)
+    if a_opt is .Some(a) {
+        let prev_last = a.last
+        let finish: Option<str> = Option.None
+        let used: u64 = 0
+        let n_toks = toks.len()
+        while used < n_toks {
+            let t = toks[used]
+            used += 1
+            if d.cfg.stop_ids.contains(t) {
+                finish = Option.Some("stop")
+                break
+            }
+            a.n_gen += 1
+            d.slot_events[i].push(move Event.Token { token: t })
+            a.last = Option.Some(t)
+            if a.n_gen >= a.job.max_tokens {
+                finish = Option.Some("length")
+                break
+            }
+        }
+        if step_rows > 0 {
+            Engine.accept(i, used)
+            a.accepted += used - 1
+            if prev_last is .Some(p) {
+                d.slots[i].cached.push(p)
+            }
+            let k: u64 = 0
+            while k + 1 < used {
+                d.slots[i].cached.push(toks[k])
+                k += 1
+            }
+        }
+        let done = match finish {
+            .Some(reason) => true,
+            .None => false,
+        }
+        if done {
+            d.finish_owned(i, a, finish ?? "abort")
+        } else {
+            d.slots[i].active = Option.Some(move a)
+        }
+    }
+}
+
+fn Driver.finish(mut d: Driver, i: u64, move reason: str) {
+    let a_opt = std.mem.take(mut d.slots[i].active)
+    if a_opt is .Some(a) {
+        d.finish_owned(i, a, move reason)
+    }
+}
+
+fn Driver.finish_owned(mut d: Driver, i: u64, move a: Active, move reason: str) {
+    let events = std.mem.take(mut d.slot_events[i])
+    events.push(move Event.Done { done: Done {
+        finish_reason: reason,
+        prompt_tokens: a.job.prompt.len(),
+        cached_tokens: a.cached_tokens,
+        completion_tokens: a.n_gen,
+        drafted: a.drafted,
+        accepted: a.accepted,
+    } })
+    d.results.push(move JobResult { id: a.job.id, events })
+}
+
+/// The device failed mid-step: every active job gets the fault and the driver stops.
+fn Driver.fail_stop(mut d: Driver) {
+    let k: u64 = 0
+    while k < d.slots.len() {
+        let a_opt = std.mem.take(mut d.slots[k].active)
+        if a_opt is .Some(a) {
+            let events = std.mem.take(mut d.slot_events[k])
+            events.push(move Event.Error { message: "device fault" })
+            d.results.push(move JobResult { id: a.job.id, events })
+        }
+        k += 1
+    }
+}
+
+/// Tokens promised to sequences: what their state holds plus the still-unfed prompt of a slot
+/// that is prefilling.
+fn Driver.reserved(d: Driver) -> u64 {
+    let total: u64 = 0
+    for s in d.slots {
+        total += s.cached.len()
+        if s.active is .Some(a) {
+            if a.last.is_none() {
+                total += a.job.prompt.len() - a.fed
+            }
+        }
+    }
+    total
+}
+
+fn Driver.free(d: Driver) -> u64 {
+    d.cfg.ctx - d.reserved()
+}
+
+/// Try to have `rows` free KV slots by giving up the cached state of idle sequences,
+/// largest first, never `keep`.
+fn Driver.make_room(mut d: Driver, rows: u64, keep: Option<u64>) -> u64 needs { Engine } {
+    while d.free() < rows {
+        let best: Option<u64> = Option.None
+        let best_len: u64 = 0
+        let k: u64 = 0
+        while k < d.slots.len() {
+            let is_keep = keep is .Some(kp) && kp == k
+            if !is_keep && d.slots[k].active.is_none() && d.slots[k].cached.len() > best_len {
+                best = Option.Some(k)
+                best_len = d.slots[k].cached.len()
+            }
+            k += 1
+        }
+        if best is .Some(j) {
+            Engine.reset(j)
+            d.slots[j].cached.clear()
+        } else {
+            break
+        }
+    }
+    d.free()
+}
+
+pub fn main() -> u8 {
+    provide { FakeEngine } {
+        let stop_ids: Vec<u32> = Vec.new()
+        let d = Driver.new(Config { draft_n: 2, ctx: 64, chunk: 8, stop_ids }, 1)
+        let prompt: Vec<u32> = Vec.new()
+        prompt.push(1)
+        prompt.push(2)
+        let q: Vec<Job> = Vec.new()
+        q.push(Job { id: 1, prompt, max_tokens: 4 })
+        let rs = d.run_all(move q)
+        if rs.len() == 1 { 0 } else { 1 }
+    }
+}

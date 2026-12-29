@@ -1,0 +1,789 @@
+/// Port of 1337-engine's `src/api/openai_responses.rs`: the OpenAI Responses API (`/v1/responses`),
+/// a stateless implementation with SSE semantic events.
+namespace engine.api.openai_responses
+
+const SSE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+/// Parse a responses request into a GenRequest.
+pub fn parse_request(
+    req: std.json.Value,
+    template: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    default_kwargs: std.json.Value,
+    defaults: engine.sampler.SampleParams,
+) -> engine.api.internal.GenRequest needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    if engine.api.internal.json_has(req, "previous_response_id") {
+        fail engine.sched.SchedError.Unsupported {
+            param: "previous_response_id"
+            message: "previous_response_id is not supported; this is a stateless endpoint"
+        }
+    }
+    match engine.api.internal.json_bool_at(req, "store") {
+        .Some(persist) => {
+            if persist {
+                fail engine.sched.SchedError.Unsupported {
+                    param: "store"
+                    message: "store: true is not supported; responses are not persisted"
+                }
+            }
+        }
+        .None => {}
+    }
+
+    engine.api.internal.reject_unsupported(req)?
+
+    let messages = convert_input_to_messages(req)?
+    let tools: Option<std.json.Value> = if engine.api.internal.tools_allowed(req)? {
+        convert_tools(engine.api.internal.json_get(req, "tools"))
+    } else {
+        .None
+    }
+
+    let kwargs = engine.api.internal.merge_kwargs(
+        default_kwargs,
+        engine.api.internal.json_get(req, "chat_template_kwargs")
+    )
+
+    let prompt_ids = match try template.encode(tok, messages, tools, kwargs) {
+        .Ok(ids) => ids
+        .Err(e) => fail engine.api.internal.chat_error(move e)
+    }
+    let thinking_on = template.thinking_enabled(kwargs)
+
+    let sampling = engine.api.internal.parse_sampling(req, defaults)?
+    let stop = engine.api.internal.parse_stop(req, "stop_sequences")?
+
+    let max_tokens = engine.api.internal.json_u64_at(req, "max_output_tokens") ?? std.u64.MAX
+    let stream = engine.api.internal.json_bool_at(req, "stream") ?? false
+
+    engine.api.internal.GenRequest {
+        prompt: engine.api.internal.Prompt.Ids(prompt_ids)
+        max_tokens
+        sampling
+        stop
+        thinking: if thinking_on {
+            engine.api.internal.Thinking.Enabled
+        } else {
+            engine.api.internal.Thinking.Disabled
+        }
+        stream
+        stream_include_usage: false
+        echo: false
+        return_tokens: false
+        tools: engine.api.toolcall.ToolSchemas.new(tools)
+        logprobs: .None
+    }
+}
+
+/// Responses API `input` (string or item list) as an OpenAI messages array.
+priv fn convert_input_to_messages(req: std.json.Value) -> std.json.Value fails { engine.sched.SchedError } {
+    let messages: Vec<std.json.Value> = Vec.new()
+
+    match engine.api.internal.json_get(req, "instructions") {
+        .Some(found) => match std.json.Value.as_str(found) {
+            .Some(instr) => {
+                messages.push(engine.api.internal.json_object([
+                    ("role", engine.api.internal.json_string("system")),
+                    ("content", engine.api.internal.json_string(instr)),
+                ]))
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+
+    let input = match engine.api.internal.json_get(req, "input") {
+        .Some(found) => found
+        .None => fail engine.sched.SchedError.Invalid {
+            param: Option.Some("input")
+            message: "missing input"
+        }
+    }
+
+    if input.is_str() {
+        messages.push(engine.api.internal.json_object([
+            ("role", engine.api.internal.json_string("user")),
+            ("content", input.clone()),
+        ]))
+    } else if input.is_array() {
+        let items: Vec<std.json.Value> = match input {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let i: u64 = 0
+                while i < items.len() {
+                    out.push(items[i].clone())
+                    i += 1
+                }
+                out
+            }
+            other => []
+        }
+        for item in items {
+            match engine.api.internal.json_str_at(item, "type") {
+                .Some(kind) => {
+                    if kind == "message" {
+                        let role = engine.api.internal.json_str_at(item, "role") ?? "user"
+                        let content = convert_message_content(item)?
+                        messages.push(engine.api.internal.json_object([
+                            ("role", engine.api.internal.json_string(role)),
+                            ("content", content),
+                        ]))
+                    } else if kind == "function_call" {
+                        let call_id = engine.api.internal.json_str_at(item, "call_id") ?? ""
+                        let name = engine.api.internal.json_str_at(item, "name") ?? ""
+                        let args = engine.api.internal.json_str_at(item, "arguments") ?? "{}"
+                        messages.push(engine.api.internal.json_object([
+                            ("role", engine.api.internal.json_string("assistant")),
+                            (
+                                "tool_calls",
+                                engine.api.internal.json_array([
+                                    engine.api.internal.json_object([
+                                        ("id", engine.api.internal.json_string(call_id)),
+                                        ("type", engine.api.internal.json_string("function")),
+                                        (
+                                            "function",
+                                            engine.api.internal.json_object([
+                                                ("name", engine.api.internal.json_string(name)),
+                                                ("arguments", engine.api.internal.json_string(args)),
+                                            ])
+                                        ),
+                                    ])
+                                ])
+                            ),
+                        ]))
+                    } else if kind == "function_call_output" {
+                        let call_id = engine.api.internal.json_str_at(item, "call_id") ?? ""
+                        let output = engine.api.internal.json_str_at(item, "output") ?? ""
+                        messages.push(engine.api.internal.json_object([
+                            ("role", engine.api.internal.json_string("tool")),
+                            ("tool_call_id", engine.api.internal.json_string(call_id)),
+                            ("content", engine.api.internal.json_string(output)),
+                        ]))
+                    } else if kind == "input_image" {
+                        fail engine.sched.SchedError.Unsupported {
+                            param: "input"
+                            message: "image input is not supported; this model is text-only"
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    } else {
+        fail engine.sched.SchedError.Invalid {
+            param: Option.Some("input")
+            message: "invalid input format"
+        }
+    }
+
+    engine.api.internal.json_array(messages)
+}
+
+/// Convert message content (may have parts).
+priv fn convert_message_content(item: std.json.Value) -> std.json.Value fails { engine.sched.SchedError } {
+    match engine.api.internal.json_get(item, "content") {
+        .Some(content) => {
+            if content.is_str() {
+                return content
+            }
+            if content.is_array() {
+                let parts: Vec<std.json.Value> = match content {
+                    .List { items } => {
+                        let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            out.push(items[i].clone())
+                            i += 1
+                        }
+                        out
+                    }
+                    other => []
+                }
+                let text_parts: Vec<str> = Vec.new()
+                for part in parts {
+                    match engine.api.internal.json_str_at(part, "type") {
+                        .Some(kind) => {
+                            if kind == "input_text" || kind == "output_text" {
+                                match engine.api.internal.json_str_at(part, "text") {
+                                    .Some(text) => text_parts.push(text),
+                                    .None => {}
+                                }
+                            } else if kind == "input_image" {
+                                fail engine.sched.SchedError.Unsupported {
+                                    param: "input"
+                                    message: "image input is not supported; this model is text-only"
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                return engine.api.internal.json_string(std.text.join(text_parts, ""))
+            }
+        }
+        .None => {}
+    }
+    engine.api.internal.json_string("")
+}
+
+/// Flat Responses-API function tools in the shape the chat template expects.
+priv fn convert_tools(tools: Option<std.json.Value>) -> Option<std.json.Value> {
+    let items: Vec<std.json.Value> = match tools {
+        .Some(value) => match value {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                let i: u64 = 0
+                while i < items.len() {
+                    out.push(items[i].clone())
+                    i += 1
+                }
+                out
+            }
+            other => return .None
+        }
+        .None => return .None
+    }
+    let converted: Vec<std.json.Value> = Vec.new()
+    for t in items {
+        match engine.api.internal.json_str_at(t, "name") {
+            .Some(name) => {
+                let description = engine.api.internal.json_str_at(t, "description") ?? ""
+                let parameters = match engine.api.internal.json_get(t, "parameters") {
+                    .Some(value) => value
+                    .None => engine.api.internal.json_object([("type", engine.api.internal.json_string("object"))])
+                }
+                converted.push(engine.api.internal.json_object([
+                    ("type", engine.api.internal.json_string("function")),
+                    (
+                        "function",
+                        engine.api.internal.json_object([
+                            ("name", engine.api.internal.json_string(name)),
+                            ("description", engine.api.internal.json_string(description)),
+                            ("parameters", parameters),
+                        ])
+                    ),
+                ]))
+            }
+            .None => {}
+        }
+    }
+    if converted.is_empty() { .None } else { .Some(engine.api.internal.json_array(converted)) }
+}
+
+priv fn gen_id() -> str needs { std.sys.Clock } {
+    let now = engine.api.internal.unix_nanos()
+    let hex = std.text.Builder.new()
+    hex.push_hex(now, 0, std.enc.Case.Lower)
+    "resp_${hex.finish()}"
+}
+
+priv fn usage(d: engine.sched.Done) -> std.json.Value {
+    engine.api.internal.json_object([
+        ("input_tokens", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("output_tokens", engine.api.internal.json_u64(d.completion_tokens)),
+        ("total_tokens", engine.api.internal.json_u64(d.prompt_tokens + d.completion_tokens)),
+    ])
+}
+
+/// The finished output items of a response: optional reasoning, the message, then tool calls.
+priv fn output_items(
+    reasoning: str,
+    content: str,
+    calls: [engine.api.toolcall.ToolCall],
+) -> Vec<std.json.Value> {
+    let output: Vec<std.json.Value> = Vec.new()
+    if !reasoning.is_empty() {
+        let id = "rs_${output.len()}"
+        output.push(engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("reasoning")),
+            ("id", engine.api.internal.json_string(id)),
+            (
+                "summary",
+                engine.api.internal.json_array([
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("summary_text")),
+                        ("text", engine.api.internal.json_string(reasoning)),
+                    ])
+                ])
+            ),
+        ]))
+    }
+    if !content.is_empty() || calls.len() == 0 {
+        let id = "msg_${output.len()}"
+        output.push(engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("message")),
+            ("id", engine.api.internal.json_string(id)),
+            ("role", engine.api.internal.json_string("assistant")),
+            ("status", engine.api.internal.json_string("completed")),
+            (
+                "content",
+                engine.api.internal.json_array([
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("output_text")),
+                        ("text", engine.api.internal.json_string(content)),
+                        ("annotations", engine.api.internal.json_array([])),
+                    ])
+                ])
+            ),
+        ]))
+    }
+    for call in calls {
+        let id = "fc_${output.len()}"
+        output.push(engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("function_call")),
+            ("id", engine.api.internal.json_string(id)),
+            ("status", engine.api.internal.json_string("completed")),
+            ("call_id", engine.api.internal.json_string(call.id)),
+            ("name", engine.api.internal.json_string(call.name)),
+            ("arguments", engine.api.internal.json_string(engine.api.internal.json_text(call.arguments))),
+        ]))
+    }
+    output
+}
+
+priv fn response_object(
+    id: str,
+    model: str,
+    status: str,
+    output: Vec<std.json.Value>,
+    usage_value: std.json.Value,
+) -> std.json.Value needs { std.sys.Clock } {
+    engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(id)),
+        ("object", engine.api.internal.json_string("response")),
+        ("created_at", engine.api.internal.json_u64(engine.api.internal.unix_nanos() / 1_000_000_000)),
+        ("status", engine.api.internal.json_string(status)),
+        ("model", engine.api.internal.json_string(model)),
+        ("output", engine.api.internal.json_array(output)),
+        ("usage", usage_value.clone()),
+        ("parallel_tool_calls", engine.api.internal.json_bool(true)),
+        ("tool_choice", engine.api.internal.json_string("auto")),
+        ("tools", engine.api.internal.json_array([])),
+    ])
+}
+
+priv fn error_event_data(err: engine.sched.SchedError) -> std.json.Value {
+    let body = engine.api.internal.openai_error_body(err)
+    let detail = engine.api.internal.json_get(body, "error") ?? std.json.Value.Null
+    let code = engine.api.internal.json_get(detail, "type") ?? std.json.Value.Null
+    let message = engine.api.internal.json_get(detail, "message") ?? std.json.Value.Null
+    let param = engine.api.internal.json_get(detail, "param") ?? std.json.Value.Null
+    engine.api.internal.json_object([("code", code), ("message", message), ("param", param)])
+}
+
+/// Handle non-streaming response.
+pub fn handle_sync(
+    events: [engine.sched.Event],
+    model: str,
+    mut parser: engine.api.parser.ResponseParser,
+) -> std.json.Value needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    let id = gen_id()
+    let total = engine.api.parser.ResponseDelta.empty()
+    let done_info: Option<engine.sched.Done> = .None
+    for ev in events {
+        match ev {
+            .Text(_) => {
+                match parser.push_event(ev) {
+                    .Some(delta) => total.extend(delta)
+                    .None => {}
+                }
+            }
+            .Special { .. } => {
+                match parser.push_event(ev) {
+                    .Some(delta) => total.extend(delta)
+                    .None => {}
+                }
+            }
+            .Logprobs(_) => {}
+            .Done(d) => done_info = .Some(d.clone()),
+            .Error(e) => fail e.clone()
+        }
+    }
+    total.extend(parser.finish())
+    let reasoning = total.reasoning.clone()
+    let content = total.content.clone()
+    let calls = total.calls.clone()
+    let d = match done_info {
+        .Some(done) => done
+        .None => fail engine.sched.SchedError.Stopped
+    }
+    response_object(
+        id,
+        model,
+        "completed",
+        output_items(reasoning, content, calls),
+        usage(d)
+    )
+}
+
+/// Streaming state mirroring the Rust `send` closure and macros.
+struct ResponsesStream {
+    id: str
+    model: str
+    seq: u64
+    frames: Vec<str>
+    reasoning: str
+    content: str
+    calls: Vec<engine.api.toolcall.ToolCall>
+    /// Output index of the message item once its first text has been sent.
+    message_at: Option<u64>
+    next_index: u64
+    reasoning_sent: bool
+}
+
+fn ResponsesStream.send(mut s: ResponsesStream, event: str, data: std.json.Value) {
+    let payload = engine.api.internal.json_set(move data.clone(), "type", engine.api.internal.json_string(event))
+    let payload = engine.api.internal.json_set(
+        move payload,
+        "sequence_number",
+        engine.api.internal.json_u64(s.seq)
+    )
+    s.seq += 1
+    s.frames.push("event: $event\ndata: ${engine.api.internal.json_text(payload)}\n\n")
+}
+
+/// Reasoning ends before the answer starts, so it can be emitted as one finished item the moment
+/// the first answer text (or the end) arrives.
+fn flush_reasoning(mut s: ResponsesStream) {
+    if !s.reasoning_sent && !s.reasoning.is_empty() {
+        let item = engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("reasoning")),
+            ("id", engine.api.internal.json_string("rs_${s.next_index}")),
+            (
+                "summary",
+                engine.api.internal.json_array([
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("summary_text")),
+                        ("text", engine.api.internal.json_string(s.reasoning)),
+                    ])
+                ])
+            ),
+        ])
+        s.send(
+            "response.output_item.added",
+            engine.api.internal.json_object([
+                ("output_index", engine.api.internal.json_u64(s.next_index)),
+                (
+                    "item",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("reasoning")),
+                        ("id", engine.api.internal.json_string("rs_${s.next_index}")),
+                        ("summary", engine.api.internal.json_array([])),
+                    ])
+                ),
+            ])
+        )
+        s.send(
+            "response.output_item.done",
+            engine.api.internal.json_object([
+                ("output_index", engine.api.internal.json_u64(s.next_index)),
+                ("item", item),
+            ])
+        )
+        s.next_index += 1
+    }
+    s.reasoning_sent = true
+}
+
+fn text_delta(mut s: ResponsesStream, text: str) {
+    if !text.is_empty() {
+        flush_reasoning(mut s)
+        let at = match s.message_at {
+            .Some(at) => at
+            .None => {
+                let opened = s.next_index
+                s.next_index += 1
+                s.message_at = .Some(opened)
+                s.send(
+                    "response.output_item.added",
+                    engine.api.internal.json_object([
+                        ("output_index", engine.api.internal.json_u64(opened)),
+                        (
+                            "item",
+                            engine.api.internal.json_object([
+                                ("type", engine.api.internal.json_string("message")),
+                                ("id", engine.api.internal.json_string("msg_${opened}")),
+                                ("role", engine.api.internal.json_string("assistant")),
+                                ("status", engine.api.internal.json_string("in_progress")),
+                                ("content", engine.api.internal.json_array([])),
+                            ])
+                        ),
+                    ])
+                )
+                s.send(
+                    "response.content_part.added",
+                    engine.api.internal.json_object([
+                        ("item_id", engine.api.internal.json_string("msg_${opened}")),
+                        ("output_index", engine.api.internal.json_u64(opened)),
+                        ("content_index", engine.api.internal.json_u64(0)),
+                        (
+                            "part",
+                            engine.api.internal.json_object([
+                                ("type", engine.api.internal.json_string("output_text")),
+                                ("text", engine.api.internal.json_string("")),
+                                ("annotations", engine.api.internal.json_array([])),
+                            ])
+                        ),
+                    ])
+                )
+                opened
+            }
+        }
+        s.send(
+            "response.output_text.delta",
+            engine.api.internal.json_object([
+                ("item_id", engine.api.internal.json_string("msg_${at}")),
+                ("output_index", engine.api.internal.json_u64(at)),
+                ("content_index", engine.api.internal.json_u64(0)),
+                ("delta", engine.api.internal.json_string(text)),
+                ("logprobs", engine.api.internal.json_array([])),
+            ])
+        )
+        s.content.push(text)
+    }
+}
+
+/// Handle streaming response with semantic events. Text streams as it arrives; reasoning and
+/// tool calls are announced as whole items once known.
+///
+/// Blood has no socket here: the Rust writes each frame to a `TcpStream` and flushes, so this
+/// returns the frames it would write, in order.
+pub fn handle_stream(
+    events: [engine.sched.Event],
+    model: str,
+    mut parser: engine.api.parser.ResponseParser,
+) -> Vec<str> needs { std.sys.Clock } {
+    let id = gen_id()
+
+    let st = ResponsesStream {
+        id: id.clone()
+        model: model.clone()
+        seq: 0
+        frames: Vec.new()
+        reasoning: ""
+        content: ""
+        calls: Vec.new()
+        message_at: .None
+        next_index: 0
+        reasoning_sent: false
+    }
+    st.frames.push(SSE_HEADER.clone())
+
+    let skeleton = response_object(id, model, "in_progress", [], std.json.Value.Null)
+    st.send(
+        "response.created",
+        engine.api.internal.json_object([("response", skeleton.clone())])
+    )
+    st.send(
+        "response.in_progress",
+        engine.api.internal.json_object([("response", skeleton)])
+    )
+
+    let done_info: Option<engine.sched.Done> = .None
+
+    for ev in events {
+        match ev {
+            .Text(_) => {
+                match parser.push_event(ev) {
+                    .Some(delta) => apply_stream_delta(mut st, delta)
+                    .None => {}
+                }
+            }
+            .Special { .. } => {
+                match parser.push_event(ev) {
+                    .Some(delta) => apply_stream_delta(mut st, delta)
+                    .None => {}
+                }
+            }
+            .Logprobs(_) => {}
+            .Done(d) => done_info = .Some(d.clone()),
+            .Error(e) => {
+                st.send("error", error_event_data(e))
+                return st.frames
+            }
+        }
+    }
+    let tail = parser.finish()
+    apply_stream_delta(mut st, tail)
+    flush_reasoning(mut st)
+
+    let d = match done_info {
+        .Some(done) => done
+        .None => {
+            st.send("error", error_event_data(engine.sched.SchedError.Stopped))
+            return st.frames
+        }
+    }
+
+    // A response with no text and no tool calls still carries an (empty) message.
+    if st.message_at.is_none() && st.calls.is_empty() {
+        let at = st.next_index
+        st.next_index += 1
+        st.message_at = .Some(at)
+        st.send(
+            "response.output_item.added",
+            engine.api.internal.json_object([
+                ("output_index", engine.api.internal.json_u64(at)),
+                (
+                    "item",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("message")),
+                        ("id", engine.api.internal.json_string("msg_${at}")),
+                        ("role", engine.api.internal.json_string("assistant")),
+                        ("status", engine.api.internal.json_string("in_progress")),
+                        ("content", engine.api.internal.json_array([])),
+                    ])
+                ),
+            ])
+        )
+        st.send(
+            "response.content_part.added",
+            engine.api.internal.json_object([
+                ("item_id", engine.api.internal.json_string("msg_${at}")),
+                ("output_index", engine.api.internal.json_u64(at)),
+                ("content_index", engine.api.internal.json_u64(0)),
+                (
+                    "part",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("output_text")),
+                        ("text", engine.api.internal.json_string("")),
+                        ("annotations", engine.api.internal.json_array([])),
+                    ])
+                ),
+            ])
+        )
+    }
+
+    let output: Vec<std.json.Value> = Vec.new()
+    if !st.reasoning.is_empty() {
+        let rs_id = "rs_${output.len()}"
+        output.push(engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("reasoning")),
+            ("id", engine.api.internal.json_string(rs_id)),
+            (
+                "summary",
+                engine.api.internal.json_array([
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("summary_text")),
+                        ("text", engine.api.internal.json_string(st.reasoning)),
+                    ])
+                ])
+            ),
+        ]))
+    }
+    match st.message_at {
+        .Some(at) => {
+            let part = engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("output_text")),
+                ("text", engine.api.internal.json_string(st.content)),
+                ("annotations", engine.api.internal.json_array([])),
+            ])
+            let item = engine.api.internal.json_object([
+                ("type", engine.api.internal.json_string("message")),
+                ("id", engine.api.internal.json_string("msg_${at}")),
+                ("role", engine.api.internal.json_string("assistant")),
+                ("status", engine.api.internal.json_string("completed")),
+                ("content", engine.api.internal.json_array([part.clone()])),
+            ])
+            st.send(
+                "response.output_text.done",
+                engine.api.internal.json_object([
+                    ("item_id", engine.api.internal.json_string("msg_${at}")),
+                    ("output_index", engine.api.internal.json_u64(at)),
+                    ("content_index", engine.api.internal.json_u64(0)),
+                    ("text", engine.api.internal.json_string(st.content)),
+                    ("logprobs", engine.api.internal.json_array([])),
+                ])
+            )
+            st.send(
+                "response.content_part.done",
+                engine.api.internal.json_object([
+                    ("item_id", engine.api.internal.json_string("msg_${at}")),
+                    ("output_index", engine.api.internal.json_u64(at)),
+                    ("content_index", engine.api.internal.json_u64(0)),
+                    ("part", part),
+                ])
+            )
+            st.send(
+                "response.output_item.done",
+                engine.api.internal.json_object([
+                    ("output_index", engine.api.internal.json_u64(at)),
+                    ("item", item.clone()),
+                ])
+            )
+            output.push(item)
+        }
+        .None => {}
+    }
+
+    let calls = st.calls.clone()
+    for call in calls {
+        let at = st.next_index
+        st.next_index += 1
+        let args = engine.api.internal.json_text(call.arguments)
+        let item = engine.api.internal.json_object([
+            ("type", engine.api.internal.json_string("function_call")),
+            ("id", engine.api.internal.json_string("fc_${at}")),
+            ("status", engine.api.internal.json_string("completed")),
+            ("call_id", engine.api.internal.json_string(call.id)),
+            ("name", engine.api.internal.json_string(call.name)),
+            ("arguments", engine.api.internal.json_string(args)),
+        ])
+        st.send(
+            "response.output_item.added",
+            engine.api.internal.json_object([
+                ("output_index", engine.api.internal.json_u64(at)),
+                (
+                    "item",
+                    engine.api.internal.json_object([
+                        ("type", engine.api.internal.json_string("function_call")),
+                        ("id", engine.api.internal.json_string("fc_${at}")),
+                        ("status", engine.api.internal.json_string("in_progress")),
+                        ("call_id", engine.api.internal.json_string(call.id)),
+                        ("name", engine.api.internal.json_string(call.name)),
+                        ("arguments", engine.api.internal.json_string("")),
+                    ])
+                ),
+            ])
+        )
+        st.send(
+            "response.function_call_arguments.delta",
+            engine.api.internal.json_object([
+                ("item_id", engine.api.internal.json_string("fc_${at}")),
+                ("output_index", engine.api.internal.json_u64(at)),
+                ("delta", engine.api.internal.json_string(args)),
+            ])
+        )
+        st.send(
+            "response.function_call_arguments.done",
+            engine.api.internal.json_object([
+                ("item_id", engine.api.internal.json_string("fc_${at}")),
+                ("output_index", engine.api.internal.json_u64(at)),
+                ("name", engine.api.internal.json_string(call.name)),
+                ("arguments", engine.api.internal.json_string(args)),
+            ])
+        )
+        st.send(
+            "response.output_item.done",
+            engine.api.internal.json_object([
+                ("output_index", engine.api.internal.json_u64(at)),
+                ("item", item.clone()),
+            ])
+        )
+        output.push(item)
+    }
+
+    let completed = response_object(st.id, st.model, "completed", output, usage(d))
+    st.send(
+        "response.completed",
+        engine.api.internal.json_object([("response", completed)])
+    )
+    st.frames
+}
+
+/// Fold one parser delta into the stream: reasoning text, tool calls, then answer text.
+fn apply_stream_delta(mut s: ResponsesStream, delta: engine.api.parser.ResponseDelta) {
+    s.reasoning.push(delta.reasoning)
+    std.Vec.append_cloned(mut s.calls, delta.calls)
+    text_delta(mut s, delta.content)
+}

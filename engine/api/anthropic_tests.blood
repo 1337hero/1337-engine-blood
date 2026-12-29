@@ -1,0 +1,474 @@
+/// Differential checks for `engine/api/anthropic.blood`: every expected JSON body, error body and
+/// SSE frame below is the exact bytes the Rust reference adapter writes (captured with a fixed
+/// wall clock, so generated ids end in `-0` / `_0` and timestamps are 0).
+namespace engine.api.anthropic
+
+fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn empty_kwargs() -> std.json.Value {
+    engine.api.internal.json_object([])
+}
+
+fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+fn done_stop() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+fn done_big() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "length"
+        prompt_tokens: 7
+        cached_tokens: 2
+        completion_tokens: 3
+        prefill_s: 0.25
+        decode_s: 0.5
+        drafted: 4
+        accepted: 2
+    }
+}
+
+fn scored(token: u32) -> engine.sched.Event {
+    let top: Vec<(u32, f32)> = [(token, -0.5f32), (token + 1, std.f32.NEG_INFINITY)]
+    let list: Vec<engine.sampler.TokenLogprob> = [
+        engine.sampler.TokenLogprob { token, logprob: -0.5, top }
+    ]
+    engine.sched.Event.Logprobs(list)
+}
+
+fn events_scored() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        engine.sched.Event.Text("A"),
+        scored(66),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+const WIRE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+fn check_frames(frames: Vec<str>, expected: Vec<str>) {
+    assert frames.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert frames[i] == expected[i]
+        i += 1
+    }
+}
+
+fn special_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab_with_added([
+        ("<|im_start|>", engine.tokenizer.TokenKind.SilentControl),
+        ("<|im_end|>", engine.tokenizer.TokenKind.SilentControl),
+        ("</think>", engine.tokenizer.TokenKind.Special),
+        ("<tool_call>", engine.tokenizer.TokenKind.Special),
+        ("</tool_call>", engine.tokenizer.TokenKind.Special),
+    ])
+}
+
+fn one_tool() -> engine.api.toolcall.ToolSchemas {
+    engine.api.toolcall.ToolSchemas.new(.Some(j(r#"[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}]"#)))
+}
+
+fn text_parser() -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(engine.chat.ChatProtocol.Qwen4, byte_tok(), engine.api.internal.Thinking.Disabled, move engine.api.toolcall.ToolSchemas.new(.None))
+}
+
+fn tool_parser(tok: engine.tokenizer.Tokenizer) -> engine.api.parser.ResponseParser {
+    engine.api.parser.ResponseParser.new(engine.chat.ChatProtocol.Qwen4, tok, engine.api.internal.Thinking.Enabled, move one_tool())
+}
+
+fn events_tool(tok: engine.tokenizer.Tokenizer) -> Vec<engine.sched.Event> {
+    let think_close = tok.special_id("</think>") ?? 0
+    let tool_open = tok.special_id("<tool_call>") ?? 0
+    let tool_close = tok.special_id("</tool_call>") ?? 0
+    let pasted = "Example:\n</parameter>\n</function>\n</tool_call>"
+    let body = "\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=content>\n$pasted\n</parameter>\n</function>\n"
+    let events: Vec<engine.sched.Event> = [
+        engine.sched.Event.Text("Mention </think> inside reasoning.\n"),
+        engine.sched.Event.Special { id: think_close, text: "</think>" },
+        engine.sched.Event.Text("\n\n"),
+        engine.sched.Event.Special { id: tool_open, text: "<tool_call>" },
+        engine.sched.Event.Text(body),
+        engine.sched.Event.Special { id: tool_close, text: "</tool_call>" },
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+
+test "anthropic_sync_tool" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let events = events_tool(st)
+        let parser = tool_parser(st)
+        let got = engine.api.anthropic.handle_sync(events, "test", mut parser)?
+        assert std.json.Value.encode(got) == r#"{"id":"msg_0","type":"message","role":"assistant","model":"test","content":[{"type":"thinking","thinking":"Mention </think> inside reasoning.","signature":""},{"type":"tool_use","id":"call_0","name":"write_file","input":{"path":"README.md","content":"Example:\n</parameter>\n</function>\n</tool_call>"}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#
+    }
+}
+
+test "anthropic_stream_tool" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let events = events_tool(st)
+        let parser = tool_parser(st)
+        let frames = engine.api.anthropic.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"type":"message_start","message":{"id":"msg_0","type":"message","role":"assistant","model":"test","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}"#
+        expected.push("event: message_start\ndata: ${f0}\n\n")
+        let f1 = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#
+        expected.push("event: content_block_start\ndata: ${f1}\n\n")
+        let f2 = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Mention </think> inside reasoning."}}"#
+        expected.push("event: content_block_delta\ndata: ${f2}\n\n")
+        let f3 = r#"{"type":"content_block_stop","index":0}"#
+        expected.push("event: content_block_stop\ndata: ${f3}\n\n")
+        let f4 = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_0","name":"write_file","input":{}}}"#
+        expected.push("event: content_block_start\ndata: ${f4}\n\n")
+        let f5 = r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"README.md\",\"content\":\"Example:\\n</parameter>\\n</function>\\n</tool_call>\"}"}}"#
+        expected.push("event: content_block_delta\ndata: ${f5}\n\n")
+        let f6 = r#"{"type":"content_block_stop","index":1}"#
+        expected.push("event: content_block_stop\ndata: ${f6}\n\n")
+        let f7 = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":1}}"#
+        expected.push("event: message_delta\ndata: ${f7}\n\n")
+        let f8 = r#"{"type":"message_stop"}"#
+        expected.push("event: message_stop\ndata: ${f8}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "anthropic_stream_text" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Text("Hello"), engine.sched.Event.Done(done_stop())]
+        let parser = text_parser()
+        let frames = engine.api.anthropic.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"type":"message_start","message":{"id":"msg_0","type":"message","role":"assistant","model":"test","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}"#
+        expected.push("event: message_start\ndata: ${f0}\n\n")
+        let f1 = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        expected.push("event: content_block_start\ndata: ${f1}\n\n")
+        let f2 = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#
+        expected.push("event: content_block_delta\ndata: ${f2}\n\n")
+        let f3 = r#"{"type":"content_block_stop","index":0}"#
+        expected.push("event: content_block_stop\ndata: ${f3}\n\n")
+        let f4 = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#
+        expected.push("event: message_delta\ndata: ${f4}\n\n")
+        let f5 = r#"{"type":"message_stop"}"#
+        expected.push("event: message_stop\ndata: ${f5}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "anthropic_stream_error" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Error(engine.sched.SchedError.Stopped)]
+        let parser = text_parser()
+        let frames = engine.api.anthropic.handle_stream(events, "test", mut parser)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"{"type":"message_start","message":{"id":"msg_0","type":"message","role":"assistant","model":"test","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}"#
+        expected.push("event: message_start\ndata: ${f0}\n\n")
+        let f1 = r#"{"type":"error","error":{"type":"overloaded_error","message":"engine stopped"}}"#
+        expected.push("event: error\ndata: ${f1}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "anthropic_count_tokens" {
+    provide { std.sys.Clock.Fixed } {
+        let st = special_tok()
+        let req = j(r#"{"messages":[{"role":"user","content":"Hi"}],"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#)
+        let got = engine.api.anthropic.count_tokens(req, engine.chat.ChatTemplate.qwen4(), st, empty_kwargs())?
+        assert std.json.Value.encode(got) == r#"{"input_tokens":83}"#
+    }
+}
+
+test "parse_basic" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_system_str" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"system":"S","messages":[{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 83u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_system_blocks" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"messages":[{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 97u32, 10u32, 98u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_blocks_text" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"A"},{"type":"text","text":"B"}]}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 10u32, 66u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_assistant_tool_use" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"text","text":"thinking out loud"},{"type":"tool_use","id":"t1","name":"write_file","input":{"path":"a"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"ok"},{"type":"text","text":"done"}]},{"type":"text","text":"next"}]}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 113u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32, 116u32, 104u32, 105u32, 110u32, 107u32, 105u32, 110u32, 103u32, 32u32, 111u32, 117u32, 116u32, 32u32, 108u32, 111u32, 117u32, 100u32, 259u32, 10u32, 60u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 61u32, 119u32, 114u32, 105u32, 116u32, 101u32, 95u32, 102u32, 105u32, 108u32, 101u32, 62u32, 10u32, 60u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 61u32, 112u32, 97u32, 116u32, 104u32, 62u32, 10u32, 97u32, 10u32, 60u32, 47u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 62u32, 10u32, 60u32, 47u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 62u32, 10u32, 260u32, 257u32, 10u32, 256u32, 116u32, 111u32, 111u32, 108u32, 10u32, 111u32, 107u32, 10u32, 100u32, 111u32, 110u32, 101u32, 10u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 110u32, 101u32, 120u32, 116u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_tool_result_str" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 116u32, 111u32, 111u32, 108u32, 10u32, 111u32, 107u32, 10u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_thinking_block" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x"},{"type":"text","text":"ans"}]},{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32, 97u32, 110u32, 115u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_other_role" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"developer","content":[{"type":"text","text":"d"}]},{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 100u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_image" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"image input is not supported; this model is text-only","type":"invalid_request_error","param":"messages"}}"#
+        assert std.json.Value.encode(engine.api.internal.anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"image input is not supported; this model is text-only"}}"#
+    }
+}
+
+test "parse_thinking_enabled" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"thinking":{"type":"enabled","budget_tokens":5},"messages":[{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 104u32, 105u32, 103u32, 104u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Enabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_thinking_disabled" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_tools_auto" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto"}}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 10u32, 10u32, 35u32, 32u32, 84u32, 111u32, 111u32, 108u32, 115u32, 10u32, 10u32, 89u32, 111u32, 117u32, 32u32, 109u32, 97u32, 121u32, 32u32, 99u32, 97u32, 108u32, 108u32, 32u32, 111u32, 110u32, 101u32, 32u32, 111u32, 114u32, 32u32, 109u32, 111u32, 114u32, 101u32, 32u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 115u32, 32u32, 116u32, 111u32, 32u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 32u32, 119u32, 105u32, 116u32, 104u32, 32u32, 116u32, 104u32, 101u32, 32u32, 117u32, 115u32, 101u32, 114u32, 32u32, 113u32, 117u32, 101u32, 114u32, 121u32, 46u32, 10u32, 10u32, 89u32, 111u32, 117u32, 32u32, 97u32, 114u32, 101u32, 32u32, 112u32, 114u32, 111u32, 118u32, 105u32, 100u32, 101u32, 100u32, 32u32, 119u32, 105u32, 116u32, 104u32, 32u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 32u32, 115u32, 105u32, 103u32, 110u32, 97u32, 116u32, 117u32, 114u32, 101u32, 115u32, 32u32, 119u32, 105u32, 116u32, 104u32, 105u32, 110u32, 32u32, 60u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 60u32, 47u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 32u32, 88u32, 77u32, 76u32, 32u32, 116u32, 97u32, 103u32, 115u32, 58u32, 10u32, 60u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 10u32, 123u32, 34u32, 116u32, 121u32, 112u32, 101u32, 34u32, 58u32, 32u32, 34u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 34u32, 44u32, 32u32, 34u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 34u32, 58u32, 32u32, 123u32, 34u32, 110u32, 97u32, 109u32, 101u32, 34u32, 58u32, 32u32, 34u32, 102u32, 34u32, 44u32, 32u32, 34u32, 100u32, 101u32, 115u32, 99u32, 114u32, 105u32, 112u32, 116u32, 105u32, 111u32, 110u32, 34u32, 58u32, 32u32, 34u32, 34u32, 44u32, 32u32, 34u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 115u32, 34u32, 58u32, 32u32, 123u32, 34u32, 116u32, 121u32, 112u32, 101u32, 34u32, 58u32, 32u32, 34u32, 111u32, 98u32, 106u32, 101u32, 99u32, 116u32, 34u32, 125u32, 125u32, 125u32, 10u32, 60u32, 47u32, 116u32, 111u32, 111u32, 108u32, 115u32, 62u32, 10u32, 10u32, 73u32, 102u32, 32u32, 121u32, 111u32, 117u32, 32u32, 99u32, 104u32, 111u32, 111u32, 115u32, 101u32, 32u32, 116u32, 111u32, 32u32, 99u32, 97u32, 108u32, 108u32, 32u32, 97u32, 32u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 44u32, 32u32, 117u32, 115u32, 101u32, 32u32, 101u32, 120u32, 97u32, 99u32, 116u32, 108u32, 121u32, 32u32, 116u32, 104u32, 105u32, 115u32, 32u32, 102u32, 111u32, 114u32, 109u32, 97u32, 116u32, 58u32, 10u32, 259u32, 10u32, 60u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 61u32, 123u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 45u32, 110u32, 97u32, 109u32, 101u32, 125u32, 62u32, 10u32, 60u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 61u32, 123u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 45u32, 110u32, 97u32, 109u32, 101u32, 125u32, 62u32, 10u32, 123u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 45u32, 118u32, 97u32, 108u32, 117u32, 101u32, 125u32, 10u32, 60u32, 47u32, 112u32, 97u32, 114u32, 97u32, 109u32, 101u32, 116u32, 101u32, 114u32, 62u32, 10u32, 60u32, 47u32, 102u32, 117u32, 110u32, 99u32, 116u32, 105u32, 111u32, 110u32, 62u32, 10u32, 260u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_tools_none" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"none"}}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "4096"
+        assert r.stop.len() == 0
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_tools_any" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.anthropic.parse_request(j(r#"{"messages":[{"role":"user","content":"A"}],"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"}}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"only the auto and none tool choices are supported, got {\"type\":\"any\"}","type":"invalid_request_error","param":"tool_choice"}}"#
+        assert std.json.Value.encode(engine.api.internal.anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"only the auto and none tool choices are supported, got {\"type\":\"any\"}"}}"#
+    }
+}
+
+test "parse_no_messages" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.anthropic.parse_request(j(r#"{}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"missing messages","type":"invalid_request_error","param":"messages"}}"#
+        assert std.json.Value.encode(engine.api.internal.anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing messages"}}"#
+    }
+}
+
+test "parse_messages_obj" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.anthropic.parse_request(j(r#"{"messages":{}}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"missing messages","type":"invalid_request_error","param":"messages"}}"#
+        assert std.json.Value.encode(engine.api.internal.anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing messages"}}"#
+    }
+}
+
+test "parse_max_tokens" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.anthropic.parse_request(j(r#"{"max_tokens":77,"stream":true,"stop_sequences":["END","STOP"],"messages":[{"role":"user","content":"A"}]}"#), engine.chat.ChatTemplate.qwen4(), special_tok(), empty_kwargs(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [256u32, 115u32, 121u32, 115u32, 116u32, 101u32, 109u32, 10u32, 82u32, 101u32, 97u32, 115u32, 111u32, 110u32, 105u32, 110u32, 103u32, 32u32, 101u32, 102u32, 102u32, 111u32, 114u32, 116u32, 32u32, 105u32, 115u32, 32u32, 115u32, 101u32, 116u32, 32u32, 116u32, 111u32, 32u32, 111u32, 102u32, 102u32, 46u32, 257u32, 10u32, 256u32, 117u32, 115u32, 101u32, 114u32, 10u32, 65u32, 257u32, 10u32, 256u32, 97u32, 115u32, 115u32, 105u32, 115u32, 116u32, 97u32, 110u32, 116u32, 10u32, 60u32, 116u32, 104u32, 105u32, 110u32, 107u32, 62u32, 258u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "77"
+        assert r.stop.len() == 2
+        assert r.stop[0] == r#"END"#
+        assert r.stop[1] == r#"STOP"#
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == true
+        assert r.logprobs.is_none()
+    }
+}

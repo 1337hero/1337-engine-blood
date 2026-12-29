@@ -1,0 +1,355 @@
+/// Differential checks for `engine/api/openai_completions.blood`: every expected JSON body, error body and
+/// SSE frame below is the exact bytes the Rust reference adapter writes (captured with a fixed
+/// wall clock, so generated ids end in `-0` / `_0` and timestamps are 0).
+namespace engine.api.openai_completions
+
+fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn empty_kwargs() -> std.json.Value {
+    engine.api.internal.json_object([])
+}
+
+fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+fn done_stop() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+fn done_big() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "length"
+        prompt_tokens: 7
+        cached_tokens: 2
+        completion_tokens: 3
+        prefill_s: 0.25
+        decode_s: 0.5
+        drafted: 4
+        accepted: 2
+    }
+}
+
+fn scored(token: u32) -> engine.sched.Event {
+    let top: Vec<(u32, f32)> = [(token, -0.5f32), (token + 1, std.f32.NEG_INFINITY)]
+    let list: Vec<engine.sampler.TokenLogprob> = [
+        engine.sampler.TokenLogprob { token, logprob: -0.5, top }
+    ]
+    engine.sched.Event.Logprobs(list)
+}
+
+fn events_scored() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        engine.sched.Event.Text("A"),
+        scored(66),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+const WIRE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+fn check_frames(frames: Vec<str>, expected: Vec<str>) {
+    assert frames.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert frames[i] == expected[i]
+        i += 1
+    }
+}
+
+fn events_logprobs() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        scored(66),
+        engine.sched.Event.Text("AB"),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+
+test "completions_sync_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let got = engine.api.openai_completions.handle_sync(events_logprobs(), "test", "é:", .Some(byte_tok()))?
+        assert std.json.Value.encode(got) == r#"{"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"é:AB","finish_reason":"stop","logprobs":{"tokens":["A","B"],"token_logprobs":[-0.5,-0.5],"top_logprobs":[{"A":-0.5,"B":-9999.0},{"B":-0.5,"C":-9999.0}],"text_offset":[2,3]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#
+    }
+}
+
+test "completions_sync_no_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let got = engine.api.openai_completions.handle_sync(events_logprobs(), "test", "", .None)?
+        assert std.json.Value.encode(got) == r#"{"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"AB","finish_reason":"stop","logprobs":null}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#
+    }
+}
+
+test "completions_stream_logprobs" {
+    provide { std.sys.Clock.Fixed } {
+        let frames = engine.api.openai_completions.handle_stream(events_logprobs(), "test", "é:", .Some(byte_tok()))
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"é:","finish_reason":null,"logprobs":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"AB","finish_reason":null,"logprobs":{"tokens":["A","B"],"token_logprobs":[-0.5,-0.5],"top_logprobs":[{"A":-0.5,"B":-9999.0},{"B":-0.5,"C":-9999.0}],"text_offset":[2,3]}}]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"","finish_reason":"stop","logprobs":null}]}"#
+        expected.push("${f2}\n\n")
+        let f3 = r#"data: [DONE]"#
+        expected.push("${f3}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "completions_stream_raw" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Text("a"), engine.sched.Event.Special { id: 3u32, text: "<tool_call>" }, engine.sched.Event.Text("b"), engine.sched.Event.Done(done_stop())]
+        let frames = engine.api.openai_completions.handle_stream(events, "test", "", .None)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"a","finish_reason":null,"logprobs":null}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"<tool_call>","finish_reason":null,"logprobs":null}]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"b","finish_reason":null,"logprobs":null}]}"#
+        expected.push("${f2}\n\n")
+        let f3 = r#"data: {"id":"cmpl-0","object":"text_completion","created":0,"model":"test","choices":[{"index":0,"text":"","finish_reason":"stop","logprobs":null}]}"#
+        expected.push("${f3}\n\n")
+        let f4 = r#"data: [DONE]"#
+        expected.push("${f4}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "completions_stream_error" {
+    provide { std.sys.Clock.Fixed } {
+        let events: Vec<engine.sched.Event> = [engine.sched.Event.Error(engine.sched.SchedError.AtCapacity)]
+        let frames = engine.api.openai_completions.handle_stream(events, "test", "", .None)
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"error":{"message":"engine is at capacity","type":"server_error"}}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: [DONE]"#
+        expected.push("${f1}\n\n")
+        check_frames(frames, expected)
+    }
+}
+
+test "parse_str" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_completions.parse_request(j(r#"{"prompt":"AB"}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"AB"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "16"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.echo == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+    }
+}
+
+test "parse_ids" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_completions.parse_request(j(r#"{"prompt":[65,66]}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [65u32, 66u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "16"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.echo == false
+        assert r.logprobs.is_none()
+        assert "${r.sampling.temperature}" == "0.0"
+    }
+}
+
+test "parse_mixed_str_num" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":["A",66]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"prompt must contain only strings or only token IDs","type":"invalid_request_error","param":"prompt"}}"#
+    }
+}
+
+test "parse_neg" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":[-1]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"token IDs must be nonnegative integers","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_oob" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":[256]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"token id 256 out of range (vocab size 256)","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_huge" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":[4294967296]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"token id 4294967296 out of range (vocab size 256)","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_float" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":[1.5]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"token IDs must be nonnegative integers","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_bool" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":[true]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"prompt must contain only strings or only token IDs","type":"invalid_request_error","param":"prompt"}}"#
+    }
+}
+
+test "parse_missing" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"missing or invalid prompt","type":"invalid_request_error","param":"prompt"}}"#
+    }
+}
+
+test "parse_logprobs_null" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_completions.parse_request(j(r#"{"prompt":"A","logprobs":null}"#), byte_tok(), defaults())?
+        assert "${r.max_tokens}" == "16"
+        assert r.stream == false
+        assert r.echo == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_logprobs_0" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_completions.parse_request(j(r#"{"prompt":"A","logprobs":0}"#), byte_tok(), defaults())?
+        assert "${r.max_tokens}" == "16"
+        assert r.stream == false
+        assert r.echo == false
+        assert (r.logprobs ?? 999999) == 0
+    }
+}
+
+test "parse_logprobs_5" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_completions.parse_request(j(r#"{"prompt":"A","logprobs":5}"#), byte_tok(), defaults())?
+        assert "${r.max_tokens}" == "16"
+        assert r.stream == false
+        assert r.echo == false
+        assert (r.logprobs ?? 999999) == 5
+    }
+}
+
+test "parse_logprobs_21" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":"A","logprobs":21}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"logprobs must be an integer from 0 to 20","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_logprobs_true" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.openai_completions.parse_request(j(r#"{"prompt":"A","logprobs":true}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"logprobs must be an integer from 0 to 20","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_echo_max" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.openai_completions.parse_request(j(r#"{"prompt":"A","echo":true,"max_tokens":7,"stream":true}"#), byte_tok(), defaults())?
+        assert "${r.max_tokens}" == "7"
+        assert r.stream == true
+        assert r.echo == true
+        assert r.logprobs.is_none()
+    }
+}

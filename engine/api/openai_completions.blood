@@ -1,0 +1,321 @@
+/// Port of 1337-engine's `src/api/openai_completions.rs`: OpenAI legacy Completions API
+/// (`/v1/completions`), accepting a prompt string or token array and returning
+/// `text_completion` objects.
+namespace engine.api.openai_completions
+
+const SSE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+/// Parse a completions request into a GenRequest.
+pub fn parse_request(
+    req: std.json.Value,
+    tok: engine.tokenizer.Tokenizer,
+    defaults: engine.sampler.SampleParams,
+) -> engine.api.internal.GenRequest needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    match engine.api.internal.json_u64_at(req, "n") {
+        .Some(n) => {
+            if n > 1 {
+                fail engine.sched.SchedError.Unsupported {
+                    param: "n"
+                    message: "n > 1 is not supported; this model serves one completion per request"
+                }
+            }
+        }
+        .None => {}
+    }
+
+    engine.api.internal.reject_unsupported(req)?
+
+    let prompt = match engine.api.internal.json_get(req, "prompt") {
+        .Some(value) => {
+            if value.is_str() {
+                engine.api.internal.Prompt.Text(std.json.Value.as_str(value) ?? "")
+            } else if value.is_array() {
+                let arr: Vec<std.json.Value> = match value {
+                    .List { items } => {
+                        let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            out.push(items[i].clone())
+                            i += 1
+                        }
+                        out
+                    }
+                    other => [other.clone()]
+                }
+                let all_numbers = true
+                for item in arr {
+                    if !item.is_number() {
+                        all_numbers = false
+                    }
+                }
+                if all_numbers {
+                    let ids: Vec<u32> = Vec.with_capacity(arr.len())
+                    for item in arr {
+                        ids.push(engine.api.internal.token_id(item, tok)?)
+                    }
+                    engine.api.internal.Prompt.Ids(ids)
+                } else {
+                    let text = ""
+                    for item in arr {
+                        match std.json.Value.as_str(item) {
+                            .Some(part) => text.push(part)
+                            .None => fail engine.sched.SchedError.Invalid {
+                                param: Option.Some("prompt")
+                                message: "prompt must contain only strings or only token IDs"
+                            }
+                        }
+                    }
+                    engine.api.internal.Prompt.Text(text)
+                }
+            } else {
+                fail engine.sched.SchedError.Invalid {
+                    param: Option.Some("prompt")
+                    message: "missing or invalid prompt"
+                }
+            }
+        }
+        .None => fail engine.sched.SchedError.Invalid {
+            param: Option.Some("prompt")
+            message: "missing or invalid prompt"
+        }
+    }
+
+    let sampling = engine.api.internal.parse_sampling(req, defaults)?
+    let stop = engine.api.internal.parse_stop(req, "stop")?
+    let max_tokens = engine.api.internal.json_u64_at(req, "max_tokens") ?? 16
+    let stream = engine.api.internal.json_bool_at(req, "stream") ?? false
+    let echo = engine.api.internal.json_bool_at(req, "echo") ?? false
+    let logprobs = engine.api.internal.top_logprobs(req, "logprobs")?
+
+    engine.api.internal.GenRequest {
+        prompt
+        max_tokens
+        sampling
+        stop
+        thinking: engine.api.internal.Thinking.Disabled
+        stream
+        stream_include_usage: false
+        echo
+        return_tokens: false
+        tools: engine.api.toolcall.ToolSchemas.new(.None)
+        logprobs
+    }
+}
+
+priv fn gen_ids() -> (str, u64) needs { std.sys.Clock } {
+    let now = engine.api.internal.unix_nanos()
+    let hex = std.text.Builder.new()
+    hex.push_hex(now, 0, std.enc.Case.Lower)
+    ("cmpl-${hex.finish()}", now / 1_000_000_000)
+}
+
+priv fn usage(d: engine.sched.Done) -> std.json.Value {
+    engine.api.internal.json_object([
+        ("prompt_tokens", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("completion_tokens", engine.api.internal.json_u64(d.completion_tokens)),
+        ("total_tokens", engine.api.internal.json_u64(d.prompt_tokens + d.completion_tokens)),
+    ])
+}
+
+/// `token.chars().count()`.
+priv fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        n += 1
+    }
+    n
+}
+
+/// `String::from_utf8_lossy(tok.decode_id(id))`.
+priv fn piece(tok: engine.tokenizer.Tokenizer, id: u32) -> str {
+    let bytes = tok.decode_id(id)
+    engine.api.internal.utf8_lossy(bytes.view_of())
+}
+
+/// Legacy `logprobs` object, built up token by token. `text_offset` counts characters from the
+/// start of the returned text, echoed prompt included.
+struct LegacyLogprobs {
+    tok: engine.tokenizer.Tokenizer
+    offset: u64
+}
+
+fn LegacyLogprobs.take(mut l: LegacyLogprobs, scored: Vec<engine.sampler.TokenLogprob>) -> std.json.Value {
+    let tokens: Vec<std.json.Value> = Vec.with_capacity(scored.len())
+    let token_logprobs: Vec<std.json.Value> = Vec.with_capacity(scored.len())
+    let top_logprobs: Vec<std.json.Value> = Vec.with_capacity(scored.len())
+    let text_offset: Vec<std.json.Value> = Vec.with_capacity(scored.len())
+    for lp in scored {
+        let token = piece(l.tok, lp.token)
+        text_offset.push(engine.api.internal.json_u64(l.offset))
+        l.offset += char_count(token)
+        tokens.push(engine.api.internal.json_string(token))
+        token_logprobs.push(engine.api.internal.json_f64(
+            engine.api.internal.finite_logprob(lp.logprob).to_f64()
+        ))
+        // `collect` into a serde_json Map: a repeated token text replaces the earlier entry.
+        let entry = engine.api.internal.json_object([])
+        for item in lp.top {
+            let key = piece(l.tok, item.0)
+            entry = engine.api.internal.json_set(
+                move entry,
+                key,
+                engine.api.internal.json_f64(engine.api.internal.finite_logprob(item.1).to_f64())
+            )
+        }
+        top_logprobs.push(entry)
+    }
+    engine.api.internal.json_object([
+        ("tokens", engine.api.internal.json_array(tokens)),
+        ("token_logprobs", engine.api.internal.json_array(token_logprobs)),
+        ("top_logprobs", engine.api.internal.json_array(top_logprobs)),
+        ("text_offset", engine.api.internal.json_array(text_offset)),
+    ])
+}
+
+/// Handle non-streaming completion. `logprobs` holds the tokenizer when the request asked for
+/// log-probabilities.
+pub fn handle_sync(
+    events: [engine.sched.Event],
+    model: str,
+    echo_prefix: str,
+    logprobs: Option<engine.tokenizer.Tokenizer>,
+) -> std.json.Value needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    let (id, created) = gen_ids()
+    let text = ""
+    if !echo_prefix.is_empty() {
+        text.push(echo_prefix)
+    }
+
+    let scored: Vec<engine.sampler.TokenLogprob> = Vec.new()
+    let done_info: Option<engine.sched.Done> = .None
+
+    for ev in events {
+        match ev {
+            .Text(t) => text.push(t),
+            .Special { text: t, .. } => text.push(t),
+            .Logprobs(l) => std.Vec.append_cloned(mut scored, l.clone()),
+            .Done(d) => done_info = .Some(d.clone()),
+            .Error(e) => fail e.clone()
+        }
+    }
+
+    let d = match done_info {
+        .Some(done) => done
+        .None => fail engine.sched.SchedError.Stopped
+    }
+
+    let logprobs_value = match logprobs {
+        .Some(tok) => {
+            let legacy = LegacyLogprobs { tok: tok.clone(), offset: char_count(echo_prefix) }
+            legacy.take(scored)
+        }
+        .None => std.json.Value.Null
+    }
+    let choice = engine.api.internal.json_object([
+        ("index", engine.api.internal.json_u64(0)),
+        ("text", engine.api.internal.json_string(text)),
+        ("finish_reason", engine.api.internal.json_string(d.finish_reason)),
+        ("logprobs", logprobs_value),
+    ])
+    engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(id)),
+        ("object", engine.api.internal.json_string("text_completion")),
+        ("created", engine.api.internal.json_u64(created)),
+        ("model", engine.api.internal.json_string(model)),
+        ("choices", engine.api.internal.json_array([choice])),
+        ("usage", usage(d)),
+    ])
+}
+
+/// Streaming state for one completion (the Rust `chunk`/`send` closures plus the buffer).
+struct CompletionStream {
+    id: str
+    created: u64
+    model: str
+    legacy: Option<LegacyLogprobs>
+    scored: Vec<engine.sampler.TokenLogprob>
+    frames: Vec<str>
+}
+
+fn CompletionStream.send(mut s: CompletionStream, value: std.json.Value) {
+    s.frames.push("data: ${engine.api.internal.json_text(value)}\n\n")
+}
+
+fn CompletionStream.chunk(mut s: CompletionStream, text: str, finish: std.json.Value) {
+    let logprobs_value = if s.scored.is_empty() {
+        std.json.Value.Null
+    } else {
+        let legacy = std.mem.take(mut s.legacy)
+        match legacy {
+            .Some(lp) => {
+                let scored = std.mem.take(mut s.scored)
+                let value = lp.take(scored)
+                s.legacy = .Some(lp)
+                value
+            }
+            .None => std.json.Value.Null
+        }
+    }
+    let choice = engine.api.internal.json_object([
+        ("index", engine.api.internal.json_u64(0)),
+        ("text", engine.api.internal.json_string(text)),
+        ("finish_reason", finish.clone()),
+        ("logprobs", logprobs_value),
+    ])
+    s.send(engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(s.id)),
+        ("object", engine.api.internal.json_string("text_completion")),
+        ("created", engine.api.internal.json_u64(s.created)),
+        ("model", engine.api.internal.json_string(s.model)),
+        ("choices", engine.api.internal.json_array([choice])),
+    ]))
+}
+
+/// Handle streaming completion. With `logprobs` (see `handle_sync`), each chunk carries the
+/// tokens scored since the previous chunk.
+///
+/// Blood has no socket here: the Rust writes each frame to a `TcpStream` and flushes, so this
+/// returns the frames it would write, in order (the HTTP header first, `data: [DONE]\n\n` last).
+pub fn handle_stream(
+    events: [engine.sched.Event],
+    model: str,
+    echo_prefix: str,
+    logprobs: Option<engine.tokenizer.Tokenizer>,
+) -> Vec<str> needs { std.sys.Clock } {
+    let (id, created) = gen_ids()
+    let legacy: Option<LegacyLogprobs> = match logprobs {
+        .Some(tok) => .Some(LegacyLogprobs { tok: tok.clone(), offset: char_count(echo_prefix) })
+        .None => .None
+    }
+    let st = CompletionStream {
+        id
+        created
+        model: model.clone()
+        legacy
+        scored: Vec.new()
+        frames: Vec.new()
+    }
+    st.frames.push(SSE_HEADER.clone())
+
+    if !echo_prefix.is_empty() {
+        st.chunk(echo_prefix, std.json.Value.Null)
+    }
+
+    for ev in events {
+        match ev {
+            .Text(t) => st.chunk(t, std.json.Value.Null),
+            .Special { text: t, .. } => st.chunk(t, std.json.Value.Null),
+            .Logprobs(l) => std.Vec.append_cloned(mut st.scored, l.clone()),
+            .Error(e) => {
+                st.send(engine.api.internal.openai_error_body(e))
+                break
+            }
+            .Done(d) => {
+                st.chunk("", engine.api.internal.json_string(d.finish_reason))
+            }
+        }
+    }
+
+    st.frames.push("data: [DONE]\n\n")
+    st.frames
+}

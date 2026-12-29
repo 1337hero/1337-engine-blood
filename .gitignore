@@ -1,0 +1,11 @@
+# Native kernel build output: objects, archives and the amdhip64 linker script.
+# Regenerate with: sh engine/kernels/build.sh
+/engine/build/
+/probes/hip/build/
+/engine/vendor/lib/
+/probes/hip/vendor/lib/
+*.o
+*.a
+
+# Rust target directory for the Unicode table generator
+/tools/unicode-tables/target/

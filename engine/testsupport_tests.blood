@@ -1,0 +1,27 @@
+namespace engine.testsupport
+
+test "fixture_dir is None when the variable is unset" {
+    provide { std.sys.Host } {
+        assert engine.testsupport.fixture_dir("ENGINE_PORT_SURELY_UNSET_VAR").is_none()
+    }
+}
+
+test "qsa_oracle_dir falls back to the temp directory" {
+    provide { std.sys.Host } {
+        let dir = engine.testsupport.qsa_oracle_dir()
+        assert dir.ends_with("qsa_oracle")
+    }
+}
+
+test "require_fixture names the variable and the fixture it wants" {
+    provide { std.sys.Host } {
+        match try engine.testsupport.require_fixture("ENGINE_PORT_SURELY_UNSET_VAR", "the Qwen4 model") {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let message = e.format()
+                assert message.contains("ENGINE_PORT_SURELY_UNSET_VAR")
+                assert message.contains("the Qwen4 model")
+            }
+        }
+    }
+}

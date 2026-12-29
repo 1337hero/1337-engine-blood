@@ -1,0 +1,664 @@
+/// Port of 1337-engine's `src/api/internal.rs`: the internal request type all API adapters
+/// translate to, plus the request-parsing, error-body and logprob JSON helpers they share.
+namespace engine.api.internal
+
+/// Thinking/reasoning mode configuration.
+@derive(Copy, Eq)
+pub enum Thinking {
+    /// Thinking enabled, extract <think> blocks.
+    Enabled
+    /// Thinking disabled.
+    Disabled
+}
+
+/// What a request asks the model to continue.
+@derive(Eq)
+pub enum Prompt {
+    /// Raw text whose control tokens are the caller's own.
+    Text(str)
+    /// Token IDs. Chat adapters always produce these: only the template knows which control
+    /// tokens it wrote and which are just text inside a message.
+    Ids(Vec<u32>)
+}
+
+pub fn Prompt.to_ids(p: Prompt, tok: engine.tokenizer.Tokenizer) -> Vec<u32> {
+    match p {
+        .Text(text) => tok.encode(text, true)
+        .Ids(ids) => ids.clone()
+    }
+}
+
+pub fn Prompt.to_text(p: Prompt, tok: engine.tokenizer.Tokenizer) -> str {
+    match p {
+        .Text(text) => text.clone()
+        .Ids(ids) => tok.decode(ids)
+    }
+}
+
+/// A generation request, normalized from any API format.
+pub struct GenRequest {
+    pub prompt: Prompt
+    pub max_tokens: u64
+    pub sampling: engine.sampler.SampleParams
+    pub stop: Vec<str>
+    pub thinking: Thinking
+    pub stream: bool
+    /// Include usage in streaming response (OpenAI stream_options).
+    pub stream_include_usage: bool
+    pub echo: bool
+    /// Return raw token IDs (llama-native return_tokens).
+    pub return_tokens: bool
+    /// Tools offered to the model, for typing the arguments it passes them.
+    pub tools: engine.api.toolcall.ToolSchemas
+    /// Report each generated token's log-probability with this many alternatives.
+    pub logprobs: Option<u64>
+}
+
+pub fn GenRequest.default() -> GenRequest {
+    GenRequest {
+        prompt: Prompt.Text("")
+        max_tokens: std.u64.MAX
+        sampling: engine.sampler.SampleParams {
+            temperature: 1.0
+            top_k: 40
+            top_p: 0.95
+            min_p: 0.0
+            seed: 0
+        }
+        stop: Vec.new()
+        thinking: Thinking.Enabled
+        stream: false
+        stream_include_usage: false
+        echo: false
+        return_tokens: false
+        tools: engine.api.toolcall.ToolSchemas.new(.None)
+        logprobs: .None
+    }
+}
+
+// --- JSON DOM helpers over `std.json.Value`, matching serde_json's `preserve_order` maps ---
+
+/// Build a JSON object from `(key, value)` pairs in order.
+pub fn json_object(entries: [(str, std.json.Value)]) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for entry in entries {
+        keys.push(entry.0.clone())
+        values.push(entry.1.clone())
+    }
+    std.json.Value.Object { keys, values }
+}
+
+/// serde_json's `v[key] = item`: replace in place when the key exists, else append.
+pub fn json_set(move value: std.json.Value, key: str, item: std.json.Value) -> std.json.Value {
+    match move value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    values[i] = item.clone()
+                    return std.json.Value.Object { keys, values }
+                }
+                i += 1
+            }
+            keys.push(key.clone())
+            values.push(item.clone())
+            std.json.Value.Object { keys, values }
+        }
+        other => other
+    }
+}
+
+/// serde_json's `Map::remove`: drop the key, keeping the order of the rest.
+pub fn json_remove(move value: std.json.Value, key: str) -> std.json.Value {
+    match move value {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    let j = i
+                    while j + 1 < keys.len() {
+                        keys[j] = keys[j + 1].clone()
+                        values[j] = values[j + 1].clone()
+                        j += 1
+                    }
+                    keys.truncate(keys.len() - 1)
+                    values.truncate(values.len() - 1)
+                    break
+                }
+                i += 1
+            }
+            std.json.Value.Object { keys, values }
+        }
+        other => other
+    }
+}
+
+/// `v.get(key)`.
+pub fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match try std.json.Value.get(value, key) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+/// Whether an object holds `key` at all (a null value still counts).
+pub fn json_has(value: std.json.Value, key: str) -> bool {
+    json_get(value, key).is_some()
+}
+
+/// `v.get(key).and_then(Value::as_bool)`.
+pub fn json_bool_at(value: std.json.Value, key: str) -> Option<bool> {
+    match json_get(value, key) {
+        .Some(found) => std.json.Value.as_bool(found)
+        .None => .None
+    }
+}
+
+/// `v.get(key).and_then(Value::as_u64)`.
+pub fn json_u64_at(value: std.json.Value, key: str) -> Option<u64> {
+    match json_get(value, key) {
+        .Some(found) => std.json.Value.as_u64(found)
+        .None => .None
+    }
+}
+
+/// `v.get(key).and_then(Value::as_str)`.
+pub fn json_str_at(value: std.json.Value, key: str) -> Option<str> {
+    match json_get(value, key) {
+        .Some(found) => std.json.Value.as_str(found)
+        .None => .None
+    }
+}
+
+/// A JSON array of already-built values.
+pub fn json_array(items: Vec<std.json.Value>) -> std.json.Value {
+    let values = std.buf.new<std.json.Value>()
+    for item in items {
+        values.push(item.clone())
+    }
+    std.json.Value.List { items: values }
+}
+
+pub fn json_string(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+pub fn json_bool(flag: bool) -> std.json.Value {
+    std.json.Value.Bool { value: flag }
+}
+
+pub fn json_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn json_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+/// An `f64`/`f32`-widened number written the way serde_json writes one: `zmij`'s shortest
+/// decimal (via `std.json.put_f64`), and `null` for NaN or infinity.
+pub fn json_f64(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) {
+        return std.json.Value.Null
+    }
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let at: u64 = 0
+    std.json.put_f64(mut buf.items.slice_mut(0, 64), mut at, x)
+    let text = std.text.from_utf8(buf.slice(0, at)) ?? ""
+    std.json.Value.Number { value: std.json.Number { text } }
+}
+
+/// JSON pointer lookup (`/a/b`), as `serde_json::Value::pointer` does for objects.
+pub fn json_pointer_get(value: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if !std.text.starts_with(pointer, "/") {
+        return .None
+    }
+    let rest = pointer[1..].clone()
+    let parts = rest.split("/")
+    let current: std.json.Value = value.clone()
+    let present = true
+    for part in parts {
+        if !present {
+            break
+        }
+        match json_get(current, part) {
+            .Some(next) => {
+                current = next
+            }
+            .None => {
+                present = false
+            }
+        }
+    }
+    if present { .Some(current) } else { .None }
+}
+
+/// serde_json's `Value::to_string` / `Display`: compact JSON keeping member order.
+pub fn json_text(value: std.json.Value) -> str {
+    std.json.Value.encode(value)
+}
+
+// --- request validation helpers ---
+
+/// System time since the Unix epoch in nanoseconds, 0 before it (`SystemTime::now()
+/// .duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)`).
+pub fn unix_nanos() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() }
+}
+
+/// Rust's `{}` formatting of an `f32`: shortest decimal without the `.0` of an integral value.
+priv fn display_f32(x: f32) -> str {
+    let text = ""
+    std.text.push_f32_shortest(mut text, x)
+    if std.text.ends_with(text, ".0") {
+        let cut = text.len() - 2
+        return text[0..cut].clone()
+    }
+    text
+}
+
+fn invalid(param: str, message: str) -> engine.sched.SchedError {
+    engine.sched.SchedError.Invalid { param: Option.Some(param.clone()), message: message.clone() }
+}
+
+fn unsupported(param: str, message: str) -> engine.sched.SchedError {
+    engine.sched.SchedError.Unsupported { param: param.clone(), message: message.clone() }
+}
+
+pub fn parse_token_id(value: std.json.Value, tok: engine.tokenizer.Tokenizer) -> Result<u32, str> {
+    match value.as_u64() {
+        .Some(n) => match tok.validate_id(n) {
+            .Ok(id) => .Ok(id)
+            .Err(message) => .Err(message)
+        }
+        .None => .Err("token IDs must be nonnegative integers")
+    }
+}
+
+/// Rust's `From<String> for Error`: a chat-template failure arrives as `Error::Invalid` with no
+/// `param`.
+pub fn chat_error(move e: engine.chat.ChatError) -> engine.sched.SchedError {
+    engine.sched.SchedError.Invalid { param: Option.None, message: engine.chat.ChatError.format(e) }
+}
+
+/// `parse_token_id` with Rust's `From<String> for Error` (`Invalid` with no `param`).
+pub fn token_id(value: std.json.Value, tok: engine.tokenizer.Tokenizer) -> u32 fails { engine.sched.SchedError } {
+    match parse_token_id(value, tok) {
+        .Ok(id) => id
+        .Err(message) => fail engine.sched.SchedError.Invalid { param: Option.None, message }
+    }
+}
+
+fn number_within(
+    req: std.json.Value,
+    param: str,
+    max: f32,
+    fallback: f32,
+) -> f32 fails { engine.sched.SchedError } {
+    match json_get(req, param) {
+        .None => fallback
+        .Some(value) => {
+            if value.is_null() {
+                return fallback
+            }
+            match value.as_f64() {
+                .Some(n) => {
+                    if n >= 0.0 && n <= max.to_f64() {
+                        n.to_f32()
+                    } else {
+                        fail invalid(param, "$param must be a number from 0 to ${display_f32(max)}, got ${json_text(value)}")
+                    }
+                }
+                .None => fail invalid(param, "$param must be a number from 0 to ${display_f32(max)}, got ${json_text(value)}")
+            }
+        }
+    }
+}
+
+/// Sampling parameters of a request, falling back to the server's defaults.
+pub fn parse_sampling(
+    req: std.json.Value,
+    defaults: engine.sampler.SampleParams,
+) -> engine.sampler.SampleParams needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    let top_k: u64 = match json_get(req, "top_k") {
+        .None => defaults.top_k
+        .Some(value) => {
+            if value.is_null() {
+                defaults.top_k
+            } else if (value.as_i64() ?? 0) == -1 {
+                // Clients of other servers spell "no limit" as -1.
+                0
+            } else {
+                match value.as_u64() {
+                    .Some(n) => n
+                    .None => fail invalid("top_k", "top_k must be a whole number from -1 up, got ${json_text(value)}")
+                }
+            }
+        }
+    }
+    let seed: u64 = match json_get(req, "seed") {
+        .Some(value) => value.as_u64() ?? unix_nanos()
+        .None => unix_nanos()
+    }
+    engine.sampler.SampleParams {
+        temperature: number_within(req, "temperature", 100.0, defaults.temperature)?
+        top_k
+        top_p: number_within(req, "top_p", 1.0, defaults.top_p)?
+        min_p: number_within(req, "min_p", 1.0, defaults.min_p)?
+        seed
+    }
+}
+
+/// Stop sequences under `param`: a string or an array of strings.
+pub fn parse_stop(req: std.json.Value, param: str) -> Vec<str> fails { engine.sched.SchedError } {
+    let entries: Vec<std.json.Value> = match json_get(req, param) {
+        .None => return Vec.new()
+        .Some(value) => {
+            if value.is_null() {
+                return Vec.new()
+            }
+            if value.is_array() {
+                match value {
+                    .List { items } => {
+                        let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                        let i: u64 = 0
+                        while i < items.len() {
+                            out.push(items[i].clone())
+                            i += 1
+                        }
+                        out
+                    }
+                    other => [other.clone()]
+                }
+            } else {
+                [value.clone()]
+            }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let text = match entry.as_str() {
+            .Some(s) => s
+            .None => ""
+        }
+        if text.is_empty() {
+            fail invalid(param, "$param must hold non-empty strings, got ${json_text(entry)}")
+        }
+        out.push(text.clone())
+    }
+    out
+}
+
+/// Refuse options that ask for output this engine cannot produce. Their neutral values pass,
+/// since many clients always send them.
+pub fn reject_unsupported(req: std.json.Value) -> () fails { engine.sched.SchedError } {
+    let i: u64 = 0
+    while i < 4 {
+        let param = "presence_penalty"
+        let neutral: f64 = 0.0
+        if i == 1 {
+            param = "frequency_penalty"
+            neutral = 0.0
+        } else if i == 2 {
+            param = "repetition_penalty"
+            neutral = 1.0
+        } else if i == 3 {
+            param = "repeat_penalty"
+            neutral = 1.0
+        }
+        match json_get(req, param) {
+            .Some(value) => {
+                if !value.is_null() {
+                    let matches = match value.as_f64() {
+                        .Some(n) => n == neutral
+                        .None => false
+                    }
+                    if !matches {
+                        fail unsupported(param, "$param is not supported, got ${json_text(value)}")
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 3 {
+        let param = "logit_bias"
+        if j == 1 {
+            param = "grammar"
+        } else if j == 2 {
+            param = "json_schema"
+        }
+        let unset = match json_get(req, param) {
+            .None => true
+            .Some(value) => {
+                if value.is_null() {
+                    true
+                } else if value.is_str() {
+                    (value.as_str() ?? "").is_empty()
+                } else if value.is_array() {
+                    value.len() == 0
+                } else if value.is_object() {
+                    value.len() == 0
+                } else {
+                    false
+                }
+            }
+        }
+        if !unset {
+            fail unsupported(param, "$param is not supported")
+        }
+        j += 1
+    }
+    // Chat Completions and the Responses API nest the same object differently.
+    let k: u64 = 0
+    while k < 2 {
+        let param = "response_format"
+        let pointer = "/response_format"
+        if k == 1 {
+            param = "text"
+            pointer = "/text/format"
+        }
+        match json_pointer_get(req, pointer) {
+            .Some(format) => {
+                if !format.is_null() {
+                    let type_is_text = match json_get(format, "type") {
+                        .Some(value) => match value.as_str() {
+                            .Some(name) => name == "text"
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    if !type_is_text {
+                        fail unsupported(param, "only text output is supported, got ${json_text(format)}")
+                    }
+                }
+            }
+            .None => {}
+        }
+        k += 1
+    }
+}
+
+/// Whether `tool_choice` lets the model see the request's tools.
+pub fn tools_allowed(req: std.json.Value) -> bool fails { engine.sched.SchedError } {
+    let choice = match json_get(req, "tool_choice") {
+        .Some(value) => {
+            if value.is_null() {
+                return true
+            }
+            value
+        }
+        .None => return true
+    }
+    // OpenAI sends a bare string, Anthropic an object with a type.
+    let label: Option<str> = match choice.as_str() {
+        .Some(name) => .Some(name)
+        .None => match json_get(choice, "type") {
+            .Some(value) => value.as_str()
+            .None => .None
+        }
+    }
+    match label {
+        .Some(name) => {
+            if name == "auto" {
+                true
+            } else if name == "none" {
+                false
+            } else {
+                fail unsupported("tool_choice", "only the auto and none tool choices are supported, got ${json_text(choice)}")
+            }
+        }
+        .None => fail unsupported("tool_choice", "only the auto and none tool choices are supported, got ${json_text(choice)}")
+    }
+}
+
+/// Server default kwargs overlaid with the request's `chat_template_kwargs` object.
+pub fn merge_kwargs(base: std.json.Value, extra: Option<std.json.Value>) -> std.json.Value {
+    let merged = base.clone()
+    match extra {
+        .Some(value) => {
+            if value.is_object() {
+                match value {
+                    .Object { keys, values } => {
+                        let i: u64 = 0
+                        while i < keys.len() {
+                            merged = json_set(move merged, keys[i].clone(), values[i].clone())
+                            i += 1
+                        }
+                    }
+                    other => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    merged
+}
+
+pub fn openai_error_body(err: engine.sched.SchedError) -> std.json.Value {
+    let kind = "server_error"
+    let param: Option<str> = .None
+    match err {
+        .Invalid { param: p, .. } => {
+            kind = "invalid_request_error"
+            param = p.clone()
+        }
+        .Unsupported { param: p, .. } => {
+            kind = "invalid_request_error"
+            param = .Some(p.clone())
+        }
+        .PromptTooLong { .. } | .BodyTooLarge { .. } => {
+            kind = "invalid_request_error"
+        }
+        .QueueFull => {
+            kind = "rate_limit_error"
+        }
+        .Device(_) | .AtCapacity | .Stopped => {
+            kind = "server_error"
+        }
+    }
+    let message = err.clone().format()
+    let detail = json_object([("message", json_string(message)), ("type", json_string(kind))])
+    let detail = match param {
+        .Some(name) => json_set(move detail, "param", json_string(name))
+        .None => detail
+    }
+    json_object([("error", detail)])
+}
+
+pub fn anthropic_error_body(err: engine.sched.SchedError) -> std.json.Value {
+    let kind = "invalid_request_error"
+    match err {
+        .Invalid { .. } | .Unsupported { .. } | .PromptTooLong { .. } => {
+            kind = "invalid_request_error"
+        }
+        .BodyTooLarge { .. } => {
+            kind = "request_too_large"
+        }
+        .QueueFull => {
+            kind = "rate_limit_error"
+        }
+        .Device(_) => {
+            kind = "api_error"
+        }
+        .AtCapacity | .Stopped => {
+            kind = "overloaded_error"
+        }
+    }
+    let message = err.clone().format()
+    json_object([
+        ("type", json_string("error")),
+        ("error", json_object([("type", json_string(kind)), ("message", json_string(message))])),
+    ])
+}
+
+/// Most alternatives a request may ask for per token (OpenAI's limit).
+pub const MAX_TOP_LOGPROBS: u64 = 20
+
+/// Read an optional count of per-token alternatives, rejecting anything but 0 to 20.
+pub fn parse_top_logprobs(req: std.json.Value, key: str) -> Result<Option<u64>, str> {
+    let message = "$key must be an integer from 0 to ${MAX_TOP_LOGPROBS}"
+    match json_get(req, key) {
+        .None => .Ok(.None)
+        .Some(value) => {
+            if value.is_null() {
+                return .Ok(.None)
+            }
+            match value.as_u64() {
+                .Some(n) => if n <= MAX_TOP_LOGPROBS { .Ok(.Some(n)) } else { .Err(message) }
+                .None => .Err(message)
+            }
+        }
+    }
+}
+
+/// `parse_top_logprobs` with Rust's `From<String> for Error` (`Invalid` with no `param`).
+pub fn top_logprobs(req: std.json.Value, key: str) -> Option<u64> fails { engine.sched.SchedError } {
+    match parse_top_logprobs(req, key) {
+        .Ok(top) => top
+        .Err(message) => fail engine.sched.SchedError.Invalid { param: Option.None, message }
+    }
+}
+
+/// OpenAI reports -9999.0 for a probability too small to represent; JSON has no infinity.
+pub fn finite_logprob(logprob: f32) -> f32 {
+    std.f32.max(logprob, -9999.0)
+}
+
+/// `String::from_utf8_lossy` over decoded token bytes.
+pub fn utf8_lossy(bytes: [u8]) -> str {
+    let b = std.text.Builder.new()
+    b.push_utf8_lossy(bytes)
+    b.finish()
+}
+
+fn token_json(tok: engine.tokenizer.Tokenizer, id: u32, logprob: f32) -> std.json.Value {
+    let bytes = tok.decode_id(id)
+    let token = utf8_lossy(bytes.view_of())
+    let byte_items: Vec<std.json.Value> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        byte_items.push(json_u64(b.to_u64()))
+    }
+    json_object([
+        ("id", json_u64(id.to_u64())),
+        ("token", json_string(token)),
+        ("bytes", json_array(byte_items)),
+        // json! widens the f32 to f64 before writing it.
+        ("logprob", json_f64(finite_logprob(logprob).to_f64())),
+    ])
+}
+
+/// One generated token as OpenAI chat (`logprobs.content[]`) and llama-server
+/// (`completion_probabilities[]`) both spell it.
+pub fn logprob_json(lp: engine.sampler.TokenLogprob, tok: engine.tokenizer.Tokenizer) -> std.json.Value {
+    let base = token_json(tok, lp.token, lp.logprob)
+    let top_items: Vec<std.json.Value> = Vec.with_capacity(lp.top.len())
+    for item in lp.top {
+        top_items.push(token_json(tok, item.0, item.1))
+    }
+    json_set(move base, "top_logprobs", json_array(top_items))
+}

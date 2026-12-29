@@ -1,0 +1,3966 @@
+namespace engine.qwen.weights
+
+// Device weight loader ported from `src/qwen/weights/{mod,plain8,moe,mtp,ple}.rs`.
+//
+// The Rust module loads one `QwenRankWeights` per TP rank on its own host thread; Blood has
+// no threads here, so `load_all_ranks` loads the ranks sequentially on the caller's thread and
+// keeps the same per-rank contract. HIP streams are destroyed explicitly (Rust's `SendStream`
+// wrapper has no counterpart: there is one thread).
+//
+// Ownership: Blood has no destructors, so every device/host-mapped buffer is released by an
+// explicit `close` function. Each loader registers `errdefer` cleanups for the buffers it
+// owns, which release them on a `fail` exit and go inert once the buffer is moved into the
+// returned struct; callers close a loaded `QwenRankWeights` (or `MtpBlock`) with its `close`.
+
+// `sizes`/`offs` hold one entry per `engine.qwen.PLE_HEADS` head; Blood array lengths
+// must be written out, so the 16 below is that constant.
+pub struct PleHashMeta {
+    pub mult: [i64; 3]
+    pub sizes: [i64; 16]
+    pub offs: [i64; 16]
+}
+
+pub enum WeightsError {
+    Fitq { error: engine.fitq.FitqError }
+    Geom { error: engine.qwen.geom.GeomError }
+    Hip { error: engine.hip.HipError }
+    Len {
+        name: str
+        want: u64
+        got: u64
+    }
+    Message { message: str }
+}
+
+pub fn WeightsError.format(move e: WeightsError) -> str {
+    match e {
+        .Fitq { error } => error.format()
+        .Geom { error } => error.format()
+        .Hip { error } => error.format()
+        .Len { name, want, got } => "$name len != $want"
+        .Message { message } => message
+    }
+}
+
+priv fn decode_i64(fq: engine.fitq.Fitq, name: str) -> Vec<i64> needs { std.sys.Fs } fails { WeightsError } {
+    match try engine.fitq.decode_i64(fq, name) {
+        .Ok(v) => v
+        .Err(e) => fail WeightsError.Fitq { error: e }
+    }
+}
+
+pub fn load_ple_hash_meta_at(
+    fq: engine.fitq.Fitq,
+    prefix: str,
+    ple_layer: u64,
+) -> PleHashMeta needs { std.sys.Fs } fails { WeightsError } {
+    assert engine.qwen.PLE_HEADS == 16
+    let base = "${prefix}layers.${ple_layer}.ple.ple_embedding."
+    let mult_v = decode_i64(fq, "${base}layer_multipliers")?
+    let sizes_v = decode_i64(fq, "${base}ngram_heads_vocab_sizes")?
+    let offs_v = decode_i64(fq, "${base}ngram_heads_offsets")?
+    if mult_v.len() != 3 {
+        fail WeightsError.Len { name: "layer_multipliers", want: 3, got: mult_v.len() }
+    }
+    if sizes_v.len() != engine.qwen.PLE_HEADS {
+        fail WeightsError.Len {
+            name: "ngram_heads_vocab_sizes"
+            want: engine.qwen.PLE_HEADS
+            got: sizes_v.len()
+        }
+    }
+    if offs_v.len() != engine.qwen.PLE_HEADS {
+        fail WeightsError.Len {
+            name: "ngram_heads_offsets"
+            want: engine.qwen.PLE_HEADS
+            got: offs_v.len()
+        }
+    }
+    let mult: [i64; 3] = [0, 0, 0]
+    for i in 0..3 {
+        mult[i] = mult_v[i]
+    }
+    let sizes: [i64; 16] = [0; 16]
+    let offs: [i64; 16] = [0; 16]
+    for i in 0..engine.qwen.PLE_HEADS {
+        sizes[i] = sizes_v[i]
+        offs[i] = offs_v[i]
+    }
+    PleHashMeta { mult, sizes, offs }
+}
+
+// ---------------------------------------------------------------------------
+// Device weight structs (names and fields mirror `src/qwen/weights/mod.rs`).
+// ---------------------------------------------------------------------------
+
+pub struct ExactDev {
+    pub w: engine.hip.DevBuf<u16>
+    pub rows: u64
+    pub cols: u64
+}
+
+pub struct Plain8Dev {
+    pub u8_w: engine.hip.DevBuf<u8>
+    pub s_row: engine.hip.DevBuf<u16>
+    pub sign_in: Option<engine.hip.DevBuf<u32>>
+    pub out_signs: Option<engine.hip.DevBuf<u32>>
+    pub rows: u64
+    pub cols: u64
+    pub rot_in: u64
+    pub rot_out: u64
+}
+
+pub struct PackedDev {
+    pub is_t6: bool
+    pub streams: engine.hip.DevBuf<u32>
+    pub s_row: engine.hip.DevBuf<u16>
+    pub unit: f32
+    pub sign_in: Option<engine.hip.DevBuf<u32>>
+    pub out_signs: Option<engine.hip.DevBuf<u32>>
+    pub rows: u64
+    pub cols: u64
+    pub rot_in: u64
+    pub rot_out: u64
+}
+
+pub enum ProjDev {
+    Exact(ExactDev)
+    Plain8(Plain8Dev)
+    Packed(PackedDev)
+}
+
+pub fn ProjDev.rows(p: ProjDev) -> u64 {
+    match p {
+        .Exact(w) => w.rows
+        .Plain8(w) => w.rows
+        .Packed(w) => w.rows
+    }
+}
+
+// Non-recursive in Blood: `ProjDev` has no back-reference, so inline payloads replace
+// Rust's `Box<ProjDev>` and let `close` consume them directly.
+pub enum PairedProj {
+    Concat(ProjDev)
+    Split {
+        first: ProjDev
+        second: ProjDev
+    }
+}
+
+pub struct HcWeights {
+    pub hc_norm: engine.hip.DevBuf<u16>
+    pub w_down: Plain8Dev
+    pub w_down_tiled: engine.hip.DevBuf<u8>
+    pub w_up: Plain8Dev
+    pub w_up_tiled: engine.hip.DevBuf<u8>
+    pub w_inject: engine.hip.DevBuf<u16>
+}
+
+pub enum ResidualWeights {
+    HyperConn(HcWeights)
+    RmsNorm(engine.hip.DevBuf<u16>)
+}
+
+pub struct FinalHcWeights {
+    pub hc_norm: engine.hip.DevBuf<u16>
+    pub w_down: engine.hip.DevBuf<u16>
+    pub w_up: engine.hip.DevBuf<u16>
+}
+
+pub enum FinalNormWeights {
+    HyperConn(FinalHcWeights)
+    RmsNorm(engine.hip.DevBuf<u16>)
+}
+
+pub struct PleHostTable {
+    pub unit: f32
+    pub streams: Vec<engine.hip.HostMappedBuf<u32>>
+    pub scales: Vec<engine.hip.HostMappedBuf<u16>>
+}
+
+pub enum PleStorage {
+    Vram {
+        _streams: Vec<engine.hip.DevBuf<u32>>
+        _scales: Vec<engine.hip.DevBuf<u16>>
+    }
+    HostMapped {
+        _table: Option<PleHostTable>
+    }
+}
+
+pub struct PleWeights {
+    pub shard_base: u64
+    pub n_local_shards: u64
+    pub needs_allreduce: bool
+    pub unit: f32
+    pub _storage: PleStorage
+    pub shard_streams_ptrs: engine.hip.DevBuf<u64>
+    pub shard_scales_ptrs: engine.hip.DevBuf<u64>
+    pub key_proj: Plain8Dev
+    pub value_proj: Plain8Dev
+    pub norm_key: engine.hip.DevBuf<u16>
+    pub norm_query: engine.hip.DevBuf<u16>
+    pub norm_conv: engine.hip.DevBuf<u16>
+    pub conv1d: engine.hip.DevBuf<u16>
+}
+
+pub struct GdnWeights {
+    pub hk_local: u64
+    pub hv_local: u64
+    pub in_proj_qkvz: ProjDev
+    pub in_proj_ab: engine.hip.DevBuf<u16>
+    pub conv1d: engine.hip.DevBuf<u16>
+    pub a_log: engine.hip.DevBuf<u16>
+    pub dt_bias: engine.hip.DevBuf<u16>
+    pub norm_w: engine.hip.DevBuf<u16>
+    pub out_proj: ProjDev
+}
+
+pub struct QsaIndexerWeights {
+    pub qk_proj: engine.hip.DevBuf<u16>
+    pub q_norm: engine.hip.DevBuf<u16>
+    pub k_norm: engine.hip.DevBuf<u16>
+}
+
+pub struct FullAttnWeights {
+    pub hq_local: u64
+    pub hkv_local: u64
+    pub q_head_start: u64
+    pub kv_head_start: u64
+    pub kv_group_size: u64
+    pub q_proj: ProjDev
+    pub kv_proj: PairedProj
+    pub q_norm: engine.hip.DevBuf<u16>
+    pub k_norm: engine.hip.DevBuf<u16>
+    pub o_proj: ProjDev
+    pub indexer: Option<QsaIndexerWeights>
+}
+
+pub enum AttnWeights {
+    Gdn(GdnWeights)
+    Full(FullAttnWeights)
+}
+
+pub struct SharedExpertWeights {
+    pub inter_local: u64
+    pub gate_u8: engine.hip.DevBuf<u8>
+    pub gate_srow: engine.hip.DevBuf<u16>
+    pub up_u8: engine.hip.DevBuf<u8>
+    pub up_srow: engine.hip.DevBuf<u16>
+    pub down_u8: engine.hip.DevBuf<u8>
+    pub down_srow: engine.hip.DevBuf<u16>
+    pub down_rot_in_128: bool
+    pub gate_proj: engine.hip.DevBuf<u16>
+}
+
+pub struct MoeWeights {
+    pub router: engine.hip.DevBuf<u16>
+    pub expert_offset: u64
+    pub n_local_experts: u64
+    pub inter_local: u64
+    pub gu_rot_in: u64
+    pub down_rot_in: u64
+    pub gu_sign_in: engine.hip.DevBuf<u32>
+    pub gu_streams: engine.hip.DevBuf<u32>
+    pub gu_word_off: engine.hip.DevBuf<i64>
+    pub gu_is_t6: engine.hip.DevBuf<u8>
+    pub gu_srow: engine.hip.DevBuf<u16>
+    pub gu_units: engine.hip.DevBuf<f32>
+    pub gu_out_signs: engine.hip.DevBuf<u32>
+    pub down_in_signs: engine.hip.DevBuf<u32>
+    pub down_streams: engine.hip.DevBuf<u32>
+    pub down_word_off: engine.hip.DevBuf<i64>
+    pub down_is_t6: engine.hip.DevBuf<u8>
+    pub down_srow: engine.hip.DevBuf<u16>
+    pub down_units: engine.hip.DevBuf<f32>
+    pub down_out_signs: engine.hip.DevBuf<u32>
+    pub shared: Option<SharedExpertWeights>
+}
+
+pub struct DenseSwiGluWeights {
+    pub inter_local: u64
+    pub gate_up: PairedProj
+    pub down: ProjDev
+}
+
+pub enum FfnWeights {
+    Moe(MoeWeights)
+    DenseSwiGlu(DenseSwiGluWeights)
+}
+
+pub struct LayerWeights {
+    pub ple: Option<PleWeights>
+    pub attn_res: ResidualWeights
+    pub attn: AttnWeights
+    pub mlp_res: ResidualWeights
+    pub ffn: FfnWeights
+}
+
+pub struct QwenRankWeights {
+    pub vocab0: u64
+    pub vocab_n: u64
+    pub embed_u8: engine.hip.DevBuf<u8>
+    pub embed_scale: engine.hip.DevBuf<u16>
+    pub layers: Vec<LayerWeights>
+    pub final_norm: FinalNormWeights
+    pub lm_head: ProjDev
+    pub mtp: Option<MtpBlock>
+}
+
+/// Tensor whose presence marks a checkpoint that carries the built-in MTP block.
+pub const MTP_PROBE: str = "mtp.fc.weight"
+
+priv const MTP_ROOT: str = "mtp."
+priv const MTP_LAYER: str = "mtp.layers.0."
+
+/// The built-in 1-layer MTP block, sharded across TP like one dense target layer.
+pub struct MtpBlock {
+    pub fc: ProjDev
+    pub pre_fc_norm_embedding: engine.hip.DevBuf<u16>
+    pub pre_fc_norm_hidden: engine.hip.DevBuf<u16>
+    pub layer: MtpLayerWeights
+    pub norm: engine.hip.DevBuf<u16>
+}
+
+pub struct MtpLayerWeights {
+    pub input_layernorm: engine.hip.DevBuf<u16>
+    pub attn: FullAttnWeights
+    pub post_attention_layernorm: engine.hip.DevBuf<u16>
+    pub mlp: DenseSwiGluWeights
+}
+
+// ---------------------------------------------------------------------------
+// Buffer teardown (Rust's `Drop` replaced by explicit consuming `close`).
+// ---------------------------------------------------------------------------
+
+priv fn close_opt_devbuf_u16(move o: Option<engine.hip.DevBuf<u16>>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(b) => engine.hip.DevBuf.close(move b)
+        .None => {}
+    }
+}
+
+priv fn close_opt_devbuf_u32(move o: Option<engine.hip.DevBuf<u32>>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(b) => engine.hip.DevBuf.close(move b)
+        .None => {}
+    }
+}
+
+priv fn close_devbufs_u16(move v: Vec<engine.hip.DevBuf<u16>>) needs { engine.hip.HipRt } {
+    for b in move v {
+        engine.hip.DevBuf.close(move b)
+    }
+}
+
+priv fn close_devbufs_u32(move v: Vec<engine.hip.DevBuf<u32>>) needs { engine.hip.HipRt } {
+    for b in move v {
+        engine.hip.DevBuf.close(move b)
+    }
+}
+
+pub fn ExactDev.close(move w: ExactDev) needs { engine.hip.HipRt } {
+    let ExactDev { w: buf, rows, cols } = w
+    let _ = rows
+    let _ = cols
+    engine.hip.DevBuf.close(move buf)
+}
+
+pub fn Plain8Dev.close(move w: Plain8Dev) needs { engine.hip.HipRt } {
+    let Plain8Dev { u8_w, s_row, sign_in, out_signs, rows, cols, rot_in, rot_out } = w
+    let _ = rows
+    let _ = cols
+    let _ = rot_in
+    let _ = rot_out
+    engine.hip.DevBuf.close(move u8_w)
+    engine.hip.DevBuf.close(move s_row)
+    close_opt_devbuf_u32(move sign_in)
+    close_opt_devbuf_u32(move out_signs)
+}
+
+pub fn PackedDev.close(move w: PackedDev) needs { engine.hip.HipRt } {
+    let PackedDev { is_t6, streams, s_row, unit, sign_in, out_signs, rows, cols, rot_in, rot_out } = w
+    let _ = is_t6
+    let _ = unit
+    let _ = rows
+    let _ = cols
+    let _ = rot_in
+    let _ = rot_out
+    engine.hip.DevBuf.close(move streams)
+    engine.hip.DevBuf.close(move s_row)
+    close_opt_devbuf_u32(move sign_in)
+    close_opt_devbuf_u32(move out_signs)
+}
+
+pub fn ProjDev.close(move p: ProjDev) needs { engine.hip.HipRt } {
+    match move p {
+        .Exact(w) => ExactDev.close(move w)
+        .Plain8(w) => Plain8Dev.close(move w)
+        .Packed(w) => PackedDev.close(move w)
+    }
+}
+
+pub fn PairedProj.close(move p: PairedProj) needs { engine.hip.HipRt } {
+    match move p {
+        .Concat(w) => ProjDev.close(move w)
+        .Split { first, second } => {
+            ProjDev.close(move first)
+            ProjDev.close(move second)
+        }
+    }
+}
+
+pub fn HcWeights.close(move w: HcWeights) needs { engine.hip.HipRt } {
+    let HcWeights { hc_norm, w_down, w_down_tiled, w_up, w_up_tiled, w_inject } = w
+    engine.hip.DevBuf.close(move hc_norm)
+    Plain8Dev.close(move w_down)
+    engine.hip.DevBuf.close(move w_down_tiled)
+    Plain8Dev.close(move w_up)
+    engine.hip.DevBuf.close(move w_up_tiled)
+    engine.hip.DevBuf.close(move w_inject)
+}
+
+pub fn ResidualWeights.close(move w: ResidualWeights) needs { engine.hip.HipRt } {
+    match move w {
+        .HyperConn(hc) => HcWeights.close(move hc)
+        .RmsNorm(n) => engine.hip.DevBuf.close(move n)
+    }
+}
+
+pub fn FinalHcWeights.close(move w: FinalHcWeights) needs { engine.hip.HipRt } {
+    let FinalHcWeights { hc_norm, w_down, w_up } = w
+    engine.hip.DevBuf.close(move hc_norm)
+    engine.hip.DevBuf.close(move w_down)
+    engine.hip.DevBuf.close(move w_up)
+}
+
+pub fn FinalNormWeights.close(move w: FinalNormWeights) needs { engine.hip.HipRt } {
+    match move w {
+        .HyperConn(f) => FinalHcWeights.close(move f)
+        .RmsNorm(n) => engine.hip.DevBuf.close(move n)
+    }
+}
+
+pub fn PleHostTable.close(move t: PleHostTable) needs { engine.hip.HipRt } {
+    let PleHostTable { unit, streams, scales } = t
+    let _ = unit
+    for b in move streams {
+        engine.hip.HostMappedBuf.close(move b)
+    }
+    for b in move scales {
+        engine.hip.HostMappedBuf.close(move b)
+    }
+}
+
+pub fn PleStorage.close(move s: PleStorage) needs { engine.hip.HipRt } {
+    match move s {
+        .Vram { _streams, _scales } => {
+            close_devbufs_u32(move _streams)
+            close_devbufs_u16(move _scales)
+        }
+        .HostMapped { _table } => {
+            match move _table {
+                .Some(t) => PleHostTable.close(move t)
+                .None => {}
+            }
+        }
+    }
+}
+
+pub fn PleWeights.close(move w: PleWeights) needs { engine.hip.HipRt } {
+    let PleWeights {
+        shard_base
+        n_local_shards
+        needs_allreduce
+        unit
+        _storage
+        shard_streams_ptrs
+        shard_scales_ptrs
+        key_proj
+        value_proj
+        norm_key
+        norm_query
+        norm_conv
+        conv1d
+    } = w
+    let _ = shard_base
+    let _ = n_local_shards
+    let _ = needs_allreduce
+    let _ = unit
+    PleStorage.close(move _storage)
+    engine.hip.DevBuf.close(move shard_streams_ptrs)
+    engine.hip.DevBuf.close(move shard_scales_ptrs)
+    Plain8Dev.close(move key_proj)
+    Plain8Dev.close(move value_proj)
+    engine.hip.DevBuf.close(move norm_key)
+    engine.hip.DevBuf.close(move norm_query)
+    engine.hip.DevBuf.close(move norm_conv)
+    engine.hip.DevBuf.close(move conv1d)
+}
+
+pub fn GdnWeights.close(move w: GdnWeights) needs { engine.hip.HipRt } {
+    let GdnWeights {
+        hk_local
+        hv_local
+        in_proj_qkvz
+        in_proj_ab
+        conv1d
+        a_log
+        dt_bias
+        norm_w
+        out_proj
+    } = w
+    let _ = hk_local
+    let _ = hv_local
+    ProjDev.close(move in_proj_qkvz)
+    engine.hip.DevBuf.close(move in_proj_ab)
+    engine.hip.DevBuf.close(move conv1d)
+    engine.hip.DevBuf.close(move a_log)
+    engine.hip.DevBuf.close(move dt_bias)
+    engine.hip.DevBuf.close(move norm_w)
+    ProjDev.close(move out_proj)
+}
+
+pub fn QsaIndexerWeights.close(move w: QsaIndexerWeights) needs { engine.hip.HipRt } {
+    let QsaIndexerWeights { qk_proj, q_norm, k_norm } = w
+    engine.hip.DevBuf.close(move qk_proj)
+    engine.hip.DevBuf.close(move q_norm)
+    engine.hip.DevBuf.close(move k_norm)
+}
+
+pub fn FullAttnWeights.close(move w: FullAttnWeights) needs { engine.hip.HipRt } {
+    let FullAttnWeights {
+        hq_local
+        hkv_local
+        q_head_start
+        kv_head_start
+        kv_group_size
+        q_proj
+        kv_proj
+        q_norm
+        k_norm
+        o_proj
+        indexer
+    } = w
+    let _ = hq_local
+    let _ = hkv_local
+    let _ = q_head_start
+    let _ = kv_head_start
+    let _ = kv_group_size
+    ProjDev.close(move q_proj)
+    PairedProj.close(move kv_proj)
+    engine.hip.DevBuf.close(move q_norm)
+    engine.hip.DevBuf.close(move k_norm)
+    ProjDev.close(move o_proj)
+    match move indexer {
+        .Some(ix) => QsaIndexerWeights.close(move ix)
+        .None => {}
+    }
+}
+
+pub fn AttnWeights.close(move w: AttnWeights) needs { engine.hip.HipRt } {
+    match move w {
+        .Gdn(g) => GdnWeights.close(move g)
+        .Full(f) => FullAttnWeights.close(move f)
+    }
+}
+
+pub fn SharedExpertWeights.close(move w: SharedExpertWeights) needs { engine.hip.HipRt } {
+    let SharedExpertWeights {
+        inter_local
+        gate_u8
+        gate_srow
+        up_u8
+        up_srow
+        down_u8
+        down_srow
+        down_rot_in_128
+        gate_proj
+    } = w
+    let _ = inter_local
+    let _ = down_rot_in_128
+    engine.hip.DevBuf.close(move gate_u8)
+    engine.hip.DevBuf.close(move gate_srow)
+    engine.hip.DevBuf.close(move up_u8)
+    engine.hip.DevBuf.close(move up_srow)
+    engine.hip.DevBuf.close(move down_u8)
+    engine.hip.DevBuf.close(move down_srow)
+    engine.hip.DevBuf.close(move gate_proj)
+}
+
+pub fn MoeWeights.close(move w: MoeWeights) needs { engine.hip.HipRt } {
+    let MoeWeights {
+        router
+        expert_offset
+        n_local_experts
+        inter_local
+        gu_rot_in
+        down_rot_in
+        gu_sign_in
+        gu_streams
+        gu_word_off
+        gu_is_t6
+        gu_srow
+        gu_units
+        gu_out_signs
+        down_in_signs
+        down_streams
+        down_word_off
+        down_is_t6
+        down_srow
+        down_units
+        down_out_signs
+        shared
+    } = w
+    let _ = expert_offset
+    let _ = n_local_experts
+    let _ = inter_local
+    let _ = gu_rot_in
+    let _ = down_rot_in
+    engine.hip.DevBuf.close(move router)
+    engine.hip.DevBuf.close(move gu_sign_in)
+    engine.hip.DevBuf.close(move gu_streams)
+    engine.hip.DevBuf.close(move gu_word_off)
+    engine.hip.DevBuf.close(move gu_is_t6)
+    engine.hip.DevBuf.close(move gu_srow)
+    engine.hip.DevBuf.close(move gu_units)
+    engine.hip.DevBuf.close(move gu_out_signs)
+    engine.hip.DevBuf.close(move down_in_signs)
+    engine.hip.DevBuf.close(move down_streams)
+    engine.hip.DevBuf.close(move down_word_off)
+    engine.hip.DevBuf.close(move down_is_t6)
+    engine.hip.DevBuf.close(move down_srow)
+    engine.hip.DevBuf.close(move down_units)
+    engine.hip.DevBuf.close(move down_out_signs)
+    match move shared {
+        .Some(sh) => SharedExpertWeights.close(move sh)
+        .None => {}
+    }
+}
+
+pub fn DenseSwiGluWeights.close(move w: DenseSwiGluWeights) needs { engine.hip.HipRt } {
+    let DenseSwiGluWeights { inter_local, gate_up, down } = w
+    let _ = inter_local
+    PairedProj.close(move gate_up)
+    ProjDev.close(move down)
+}
+
+pub fn FfnWeights.close(move w: FfnWeights) needs { engine.hip.HipRt } {
+    match move w {
+        .Moe(m) => MoeWeights.close(move m)
+        .DenseSwiGlu(d) => DenseSwiGluWeights.close(move d)
+    }
+}
+
+pub fn LayerWeights.close(move w: LayerWeights) needs { engine.hip.HipRt } {
+    let LayerWeights { ple, attn_res, attn, mlp_res, ffn } = w
+    match move ple {
+        .Some(p) => PleWeights.close(move p)
+        .None => {}
+    }
+    ResidualWeights.close(move attn_res)
+    AttnWeights.close(move attn)
+    ResidualWeights.close(move mlp_res)
+    FfnWeights.close(move ffn)
+}
+
+pub fn QwenRankWeights.close(move w: QwenRankWeights) needs { engine.hip.HipRt } {
+    let QwenRankWeights {
+        vocab0
+        vocab_n
+        embed_u8
+        embed_scale
+        layers
+        final_norm
+        lm_head
+        mtp
+    } = w
+    let _ = vocab0
+    let _ = vocab_n
+    engine.hip.DevBuf.close(move embed_u8)
+    engine.hip.DevBuf.close(move embed_scale)
+    for l in move layers {
+        LayerWeights.close(move l)
+    }
+    FinalNormWeights.close(move final_norm)
+    ProjDev.close(move lm_head)
+    match move mtp {
+        .Some(m) => MtpBlock.close(move m)
+        .None => {}
+    }
+}
+
+pub fn MtpBlock.close(move w: MtpBlock) needs { engine.hip.HipRt } {
+    let MtpBlock { fc, pre_fc_norm_embedding, pre_fc_norm_hidden, layer, norm } = w
+    ProjDev.close(move fc)
+    engine.hip.DevBuf.close(move pre_fc_norm_embedding)
+    engine.hip.DevBuf.close(move pre_fc_norm_hidden)
+    MtpLayerWeights.close(move layer)
+    engine.hip.DevBuf.close(move norm)
+}
+
+pub fn MtpLayerWeights.close(move w: MtpLayerWeights) needs { engine.hip.HipRt } {
+    let MtpLayerWeights { input_layernorm, attn, post_attention_layernorm, mlp } = w
+    engine.hip.DevBuf.close(move input_layernorm)
+    FullAttnWeights.close(move attn)
+    engine.hip.DevBuf.close(move post_attention_layernorm)
+    DenseSwiGluWeights.close(move mlp)
+}
+
+// ---------------------------------------------------------------------------
+// Small host-side helpers shared by the loaders.
+// ---------------------------------------------------------------------------
+
+priv fn shape_debug(shape: [u64]) -> str {
+    let out = "["
+    for i in 0..shape.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push_u64(shape[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, message: str) -> u64 fails { WeightsError } {
+    match try std.u64.checked_mul(a, b) {
+        .Ok(v) => v
+        .Err(_) => fail WeightsError.Message { message: message.clone() }
+    }
+}
+
+priv fn checked_add_u64(a: u64, b: u64, message: str) -> u64 fails { WeightsError } {
+    match try std.u64.checked_add(a, b) {
+        .Ok(v) => v
+        .Err(_) => fail WeightsError.Message { message: message.clone() }
+    }
+}
+
+priv fn bytes_to_u16(raw: [u8]) -> Vec<u16> {
+    let n = raw.len() / 2
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at = i * 2
+        out.push(raw[at].to_u16() | (raw[at + 1].to_u16() << 8))
+        i += 1
+    }
+    out
+}
+
+priv fn bytes_to_u32(raw: [u8]) -> Vec<u32> {
+    let n = raw.len() / 4
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at = i * 4
+        out.push(
+            raw[at].to_u32()
+            | (raw[at + 1].to_u32() << 8)
+            | (raw[at + 2].to_u32() << 16)
+            | (raw[at + 3].to_u32() << 24)
+        )
+        i += 1
+    }
+    out
+}
+
+/// Row count and flattened column width of a `[rows, cols…]` record. Rank-3 tensors
+/// such as `conv1d.weight` `[channels, 1, k]` flatten to `[channels, k]`; a 1-D
+/// `[rows]` record such as `A_log` reads as `[rows, 1]`.
+priv fn shape2(rec: engine.fitq.TensorRec, name: str) -> (u64, u64) fails { WeightsError } {
+    if rec.shape.len() == 0 {
+        fail WeightsError.Message { message: "$name: empty shape" }
+    }
+    let rows = rec.shape[0]
+    let cols: u64 = 1
+    for i in 1..rec.shape.len() {
+        cols = std.u64.wrapping_mul(cols, rec.shape[i])
+    }
+    if cols < 1 {
+        cols = 1
+    }
+    (rows, cols)
+}
+
+/// Reject a record whose declared shape cannot supply the rows/cols a shard plan slices.
+priv fn check_2d(
+    rec: engine.fitq.TensorRec,
+    name: str,
+    need_rows: u64,
+    cols: u64,
+) -> () fails { WeightsError } {
+    let (rows, got_cols) = shape2(rec, name)?
+    if got_cols != cols || rows < need_rows {
+        fail WeightsError.Message {
+            message: "$name: shape ${shape_debug(rec.shape)} cannot supply [$need_rows, $cols]"
+        }
+    }
+}
+
+/// Bounds-checked slice so a malformed container returns an error, not a trap.
+priv fn slice_range<T>(
+    v: [T],
+    r0: u64,
+    r1: u64,
+    name: str,
+    what: str,
+) -> [T] fails { WeightsError } {
+    if r0 > r1 || r1 > v.len() {
+        fail WeightsError.Message {
+            message: "$name: $what needs [$r0, $r1), record holds ${v.len()}"
+        }
+    }
+    v[r0..r1]
+}
+
+priv fn append_range<T: Copy>(
+    mut dst: Vec<T>,
+    src: [T],
+    r0: u64,
+    r1: u64,
+    name: str,
+    what: str,
+) -> () fails { WeightsError } {
+    let sub = slice_range(src, r0, r1, name, what)?
+    let i: u64 = 0
+    while i < sub.len() {
+        let x: T = sub[i]
+        dst.push(move x)
+        i += 1
+    }
+}
+
+priv fn expect_len(
+    span: engine.fitq.Span,
+    want: u64,
+    name: str,
+    what: str,
+) -> () fails { WeightsError } {
+    if span.len != want {
+        fail WeightsError.Message {
+            message: "$name: $what holds ${span.len} bytes, geometry needs $want"
+        }
+    }
+}
+
+priv fn get_tensor(fq: engine.fitq.Fitq, name: str) -> engine.fitq.TensorRec fails { WeightsError } {
+    for t in fq.tensors {
+        if t.name == name {
+            return t.clone()
+        }
+    }
+    fail WeightsError.Message { message: "missing FITQ tensor \"$name\"" }
+}
+
+priv fn fitq_has(fq: engine.fitq.Fitq, name: str) -> bool {
+    for t in fq.tensors {
+        if t.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_span_raw(
+    fq: engine.fitq.Fitq,
+    span: engine.fitq.Span,
+    ctx: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { WeightsError } {
+    match try engine.fitq.read_span(fq, span) {
+        .Ok(v) => v
+        .Err(e) => fail WeightsError.Message { message: "$ctx: ${e.format()}" }
+    }
+}
+
+priv fn read_exact_bf16(
+    fq: engine.fitq.Fitq,
+    name: str,
+) -> Vec<u16> needs { std.sys.Fs } fails { WeightsError } {
+    let rec = get_tensor(fq, name)?
+    let (dtype, data) = match rec.kind.clone() {
+        .Exact { dtype, data } => (dtype, data)
+        _ => fail WeightsError.Message { message: "$name: expected exact BF16" }
+    }
+    if dtype != "BF16" {
+        fail WeightsError.Message { message: "$name: expected BF16, got $dtype" }
+    }
+    let raw = read_span_raw(fq, data, name)?
+    let elems: u64 = 1
+    for d in rec.shape {
+        elems = std.u64.wrapping_mul(elems, d)
+    }
+    if elems < 1 {
+        elems = 1
+    }
+    if raw.len() != elems * 2 {
+        fail WeightsError.Message {
+            message: "$name: ${raw.len()} BF16 bytes for shape ${shape_debug(rec.shape)}"
+        }
+    }
+    bytes_to_u16(raw.view_of())
+}
+
+priv fn upload_bf16(
+    fq: engine.fitq.Fitq,
+    name: str,
+    s: engine.hip.Stream,
+) -> engine.hip.DevBuf<u16>
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let data = read_exact_bf16(fq, name)?
+    engine.hip.DevBuf.from_slice(data.view_of(), s)
+}
+
+priv fn upload_bf16_rows(
+    fq: engine.fitq.Fitq,
+    name: str,
+    row_ranges: [(u64, u64)],
+    cols: u64,
+    s: engine.hip.Stream,
+) -> engine.hip.DevBuf<u16>
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let need_rows: u64 = 0
+    for i in 0..row_ranges.len() {
+        let (_, b) = row_ranges[i]
+        if b > need_rows {
+            need_rows = b
+        }
+    }
+    let rec = get_tensor(fq, name)?
+    check_2d(rec, name, need_rows, cols)?
+    let full = read_exact_bf16(fq, name)?
+    let out: Vec<u16> = []
+    for i in 0..row_ranges.len() {
+        let (r0, r1) = row_ranges[i]
+        append_range(mut out, full.view_of(), r0 * cols, r1 * cols, name, "row range")?
+    }
+    engine.hip.DevBuf.from_slice(out.view_of(), s)
+}
+
+priv fn upload_bf16_cols(
+    fq: engine.fitq.Fitq,
+    name: str,
+    rows: u64,
+    cols: u64,
+    c0: u64,
+    c1: u64,
+    s: engine.hip.Stream,
+) -> engine.hip.DevBuf<u16>
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    check_2d(rec, name, rows, cols)?
+    if c1 < c0 || c1 > cols {
+        fail WeightsError.Message { message: "$name: column cut [$c0..$c1] outside $cols" }
+    }
+    let full = read_exact_bf16(fq, name)?
+    let sub_c = c1 - c0
+    let out: Vec<u16> = []
+    let r: u64 = 0
+    while r < rows {
+        append_range(mut out, full.view_of(), r * cols + c0, r * cols + c1, name, "column cut")?
+        r += 1
+    }
+    let _ = sub_c
+    engine.hip.DevBuf.from_slice(out.view_of(), s)
+}
+
+priv fn read_signs_u32(
+    fq: engine.fitq.Fitq,
+    name: str,
+) -> Vec<u32> needs { std.sys.Fs } fails { WeightsError } {
+    let rec = get_tensor(fq, name)?
+    let bits = match rec.kind.clone() {
+        .Signs { bits, .. } => bits
+        _ => fail WeightsError.Message { message: "$name: expected signs" }
+    }
+    let raw = read_span_raw(fq, bits, name)?
+    bytes_to_u32(raw.view_of())
+}
+
+priv fn read_span_u32(
+    fq: engine.fitq.Fitq,
+    span: engine.fitq.Span,
+    ctx: str,
+) -> Vec<u32> needs { std.sys.Fs } fails { WeightsError } {
+    let raw = read_span_raw(fq, span, ctx)?
+    bytes_to_u32(raw.view_of())
+}
+
+priv fn read_span_u16(
+    fq: engine.fitq.Fitq,
+    span: engine.fitq.Span,
+    ctx: str,
+) -> Vec<u16> needs { std.sys.Fs } fails { WeightsError } {
+    let raw = read_span_raw(fq, span, ctx)?
+    bytes_to_u16(raw.view_of())
+}
+
+/// Row-major `[rows, cols]` plain8 bytes tile-packed for IU8 WMMA (Rust `pack_plain8_tiled`).
+pub fn pack_plain8_tiled(u8_rm: [u8], rows: u64, cols: u64) -> Vec<u8> fails { WeightsError } {
+    if rows % 16 != 0 || cols % 32 != 0 {
+        fail WeightsError.Message {
+            message: "plain8 tile needs 16-aligned rows and 32-aligned cols, got [$rows, $cols]"
+        }
+    }
+    if u8_rm.len() != rows * cols {
+        fail WeightsError.Message {
+            message: "plain8 body holds ${u8_rm.len()} bytes for [$rows, $cols]"
+        }
+    }
+    let ntr = rows / 16
+    let nb = cols / 32
+    let out = Vec.filled<u8>(rows * cols, 0)
+    let out_slice = out.view_of_mut()
+    let tile: u64 = 0
+    while tile < ntr {
+        let blk: u64 = 0
+        while blk < nb {
+            let dst_base = (tile * nb + blk) * 512
+            let lane: u64 = 0
+            while lane < 32 {
+                let lo = lane & 15
+                let hi = lane >> 4
+                let src = (tile * 16 + lo) * cols + blk * 32 + hi * 8
+                let dst = dst_base + lane * 16
+                let a = std.bytes.load_u64_le(u8_rm, src) ^ 0x8080808080808080
+                let b = std.bytes.load_u64_le(u8_rm, src + 16) ^ 0x8080808080808080
+                std.bytes.store_u64_le_slice(mut out_slice, dst, a)
+                std.bytes.store_u64_le_slice(mut out_slice, dst + 8, b)
+                lane += 1
+            }
+            blk += 1
+        }
+        tile += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Projection validation and the exact / plain8 / packed loaders.
+// ---------------------------------------------------------------------------
+
+priv fn is_power_of_two(x: u64) -> bool {
+    x > 0 && (x & (x - 1)) == 0
+}
+
+priv fn code_name_debug(c: engine.fitq.CodeName) -> str {
+    match c {
+        .T2 => "T2"
+        .T2p5 => "T2p5"
+        .T3 => "T3"
+        .T3p5 => "T3p5"
+        .T4 => "T4"
+        .T5 => "T5"
+        .T6 => "T6"
+    }
+}
+
+priv fn code_eq(a: engine.fitq.CodeType, b: engine.fitq.CodeType) -> bool {
+    code_name_debug(a.name) == code_name_debug(b.name)
+        && a.v == b.v
+        && a.l == b.l
+        && a.ks == b.ks
+        && a.w == b.w
+        && a.c256 == b.c256
+        && a.ks_c == b.ks_c
+        && a.f_bits == b.f_bits
+        && a.is_q2 == b.is_q2
+        && a.sc == b.sc
+        && a.delta == b.delta
+}
+
+priv fn validate_quant_rot(
+    name: str,
+    rows: u64,
+    cols: u64,
+    rot_in: u64,
+    rot_out: u64,
+    has_out_signs: bool,
+) -> () fails { WeightsError } {
+    if rows % 16 != 0 || cols % 32 != 0 {
+        fail WeightsError.Message {
+            message: "$name: quantized projection needs 16-aligned rows and 32-aligned cols, got [$rows, $cols]"
+        }
+    }
+    let valid_rot_in = (rot_in == 1 && cols <= 8192)
+        || (is_power_of_two(rot_in) && rot_in >= 128 && rot_in <= 8192 && cols % rot_in == 0)
+    if !valid_rot_in {
+        fail WeightsError.Message { message: "$name: unsupported rot_in=$rot_in for cols=$cols" }
+    }
+    if rot_out != 1 && rot_out != 128 {
+        fail WeightsError.Message { message: "$name: unsupported rot_out=$rot_out" }
+    }
+    if rot_out > 1 && rows % rot_out != 0 {
+        fail WeightsError.Message {
+            message: "$name: rows=$rows is not a multiple of rot_out=$rot_out"
+        }
+    }
+    if rot_out == 128 && !has_out_signs {
+        fail WeightsError.Message { message: "$name: rot_out=128 requires out_signs" }
+    }
+    // out_signs carries one u32 per 32 rows and the kernel reads `out_signs[r >> 5]`,
+    // so a row count that is not a multiple of 32 leaves the last group unmapped.
+    if has_out_signs && rows % 32 != 0 {
+        fail WeightsError.Message {
+            message: "$name: rows=$rows is not a multiple of 32 for out_signs"
+        }
+    }
+}
+
+priv fn read_checked_sign_in(
+    fq: engine.fitq.Fitq,
+    sign_in_name: str,
+    cols: u64,
+    tensor_name: str,
+) -> Vec<u32> needs { std.sys.Fs } fails { WeightsError } {
+    let v = read_signs_u32(fq, sign_in_name)?
+    let need = cols / 32
+    if v.len() != need {
+        fail WeightsError.Message {
+            message: "$tensor_name: sign_in \"$sign_in_name\" has ${v.len()} u32s, expected $need for cols=$cols"
+        }
+    }
+    v
+}
+
+priv fn code_is_t6(name: str, code: engine.fitq.CodeType) -> bool fails { WeightsError } {
+    match code.name {
+        .T4 => false
+        .T6 => true
+        other => fail WeightsError.Message {
+            message: "$name: unsupported packed code ${code_name_debug(other)} (engine supports T4 and T6)"
+        }
+    }
+}
+
+/// Row-cut alignment a quantized projection can survive. The out_signs table
+/// indexes 32-row groups, and `fk_had_out128` rotates 128-row groups, so a cut
+/// that is not a multiple of `rot_out` would rotate rows the source tensor
+/// never grouped together.
+priv fn row_cut_align(rot_out: u64, has_out_signs: bool) -> u64 {
+    if rot_out > 1 {
+        std.num.max(rot_out, 32)
+    } else if has_out_signs {
+        32
+    } else {
+        16
+    }
+}
+
+/// `rows` comes from the file, so the derived span lengths are computed checked:
+/// a wrapping product would let `expect_len` pass against a short span.
+priv fn span_len(
+    name: str,
+    what: str,
+    rows: u64,
+    per_row: u64,
+) -> u64 fails { WeightsError } {
+    checked_mul_u64(rows, per_row, "$name: $what length overflows")?
+}
+
+priv fn validate_row_ranges(
+    name: str,
+    row_ranges: [(u64, u64)],
+    full_rows: u64,
+    align: u64,
+) -> u64 fails { WeightsError } {
+    let total: u64 = 0
+    for i in 0..row_ranges.len() {
+        let (r0, r1) = row_ranges[i]
+        if r1 < r0 || r1 > full_rows {
+            fail WeightsError.Message {
+                message: "$name: row cut [$r0..$r1] outside $full_rows rows"
+            }
+        }
+        if align > 1 && (r0 % align != 0 || r1 % align != 0) {
+            fail WeightsError.Message { message: "$name: row cut [$r0..$r1] not $align-aligned" }
+        }
+        total = checked_add_u64(total, r1 - r0, "$name: row total overflow")?
+    }
+    total
+}
+
+priv fn packed_streams_row_slice(
+    streams: [u32],
+    full_rows: u64,
+    cols: u64,
+    code_w: u64,
+    row_ranges: [(u64, u64)],
+    name: str,
+) -> Vec<u32> fails { WeightsError } {
+    let ntr_full = full_rows / 16
+    let ntc = cols / 16
+    let row_words = checked_mul_u64(ntc, code_w, "$name: packed row_words overflow")?
+    let need_words = checked_mul_u64(
+        ntr_full,
+        row_words,
+        "$name: packed streams size overflow",
+    )?
+    if streams.len() != need_words {
+        fail WeightsError.Message {
+            message: "$name: packed streams hold ${streams.len()} u32s, geometry needs $need_words"
+        }
+    }
+    let total_tiles: u64 = 0
+    for i in 0..row_ranges.len() {
+        let (a, b) = row_ranges[i]
+        total_tiles += (b - a) / 16
+    }
+    let _ = checked_mul_u64(total_tiles, row_words, "$name: packed output size overflow")?
+    let out: Vec<u32> = []
+    for i in 0..row_ranges.len() {
+        let (r0, r1) = row_ranges[i]
+        let tr0 = r0 / 16
+        let tr1 = r1 / 16
+        append_range(mut out, streams, tr0 * row_words, tr1 * row_words, name, "packed stream rows")?
+    }
+    out
+}
+
+priv fn packed_streams_col_slice(
+    streams: [u32],
+    rows: u64,
+    full_cols: u64,
+    code_w: u64,
+    col0: u64,
+    col1: u64,
+    name: str,
+) -> Vec<u32> fails { WeightsError } {
+    let ntr = rows / 16
+    let ntc_full = full_cols / 16
+    let tc0 = col0 / 16
+    let tc1 = col1 / 16
+    let row_words = checked_mul_u64(ntc_full, code_w, "$name: packed row_words overflow")?
+    let need_words = checked_mul_u64(ntr, row_words, "$name: packed streams size overflow")?
+    if streams.len() != need_words {
+        fail WeightsError.Message {
+            message: "$name: packed streams hold ${streams.len()} u32s, geometry needs $need_words"
+        }
+    }
+    let sub_words = checked_mul_u64(tc1 - tc0, code_w, "$name: packed col slice overflow")?
+    let _ = checked_mul_u64(ntr, sub_words, "$name: packed output size overflow")?
+    let out: Vec<u32> = []
+    let tr: u64 = 0
+    while tr < ntr {
+        let base = tr * row_words
+        append_range(
+            mut out
+            streams
+            base + tc0 * code_w
+            base + tc1 * code_w
+            name
+            "packed stream cols"
+        )?
+        tr += 1
+    }
+    out
+}
+
+priv fn load_plain8_full(
+    fq: engine.fitq.Fitq,
+    name: str,
+    load_sign_in: bool,
+    tiled: bool,
+    s: engine.hip.Stream,
+) -> Plain8Dev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let (rows, cols) = shape2(rec, name)?
+    let kind = rec.kind.clone()
+    let (rot_in, rot_out, sign_in, s_row_span, u8_span, out_signs) = match kind {
+        .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } =>
+            (rot_in, rot_out, sign_in, s_row, u8_part, out_signs)
+        _ => fail WeightsError.Message { message: "$name: expected plain8" }
+    }
+    expect_len(u8_span, span_len(name, "u8 body", rows, cols)?, name, "u8 body")?
+    expect_len(s_row_span, span_len(name, "s_row", rows, 2)?, name, "s_row")?
+    match out_signs {
+        .Some(sp) =>
+            expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?
+        .None => {}
+    }
+    let u8_raw = read_span_raw(fq, u8_span, name)?
+    let u8_up: Vec<u8> = if tiled {
+        pack_plain8_tiled(u8_raw.view_of(), rows, cols)?
+    } else {
+        u8_raw
+    }
+    let sr = read_span_u16(fq, s_row_span, name)?
+    let sin_host: Option<Vec<u32>> = if load_sign_in {
+        match sign_in {
+            .Some(sn) => .Some(read_signs_u32(fq, sn)?)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let os_host: Option<Vec<u32>> = match out_signs {
+        .Some(sp) => .Some(read_span_u32(fq, sp, name)?)
+        .None => .None
+    }
+    let u8_w = engine.hip.DevBuf.from_slice(u8_up.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = match os_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    Plain8Dev {
+        u8_w
+        s_row: s_row_db
+        sign_in: sin_db
+        out_signs: os_db
+        rows
+        cols
+        rot_in
+        rot_out
+    }
+}
+
+/// Load a `Plain8Dev` in row-major layout alongside a WMMA-tiled copy for `B > 16` prefill.
+priv fn load_plain8_dual(
+    fq: engine.fitq.Fitq,
+    name: str,
+    load_sign_in: bool,
+    s: engine.hip.Stream,
+) -> (Plain8Dev, engine.hip.DevBuf<u8>)
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let (rows, cols) = shape2(rec, name)?
+    let kind = rec.kind.clone()
+    let (rot_in, rot_out, sign_in, s_row_span, u8_span, out_signs) = match kind {
+        .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } =>
+            (rot_in, rot_out, sign_in, s_row, u8_part, out_signs)
+        _ => fail WeightsError.Message { message: "$name: expected plain8" }
+    }
+    expect_len(u8_span, span_len(name, "u8 body", rows, cols)?, name, "u8 body")?
+    expect_len(s_row_span, span_len(name, "s_row", rows, 2)?, name, "s_row")?
+    match out_signs {
+        .Some(sp) =>
+            expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?
+        .None => {}
+    }
+    let u8_raw = read_span_raw(fq, u8_span, name)?
+    let u8_tiled = pack_plain8_tiled(u8_raw.view_of(), rows, cols)?
+    let sr = read_span_u16(fq, s_row_span, name)?
+    let sin_host: Option<Vec<u32>> = if load_sign_in {
+        match sign_in {
+            .Some(sn) => .Some(read_signs_u32(fq, sn)?)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let os_host: Option<Vec<u32>> = match out_signs {
+        .Some(sp) => .Some(read_span_u32(fq, sp, name)?)
+        .None => .None
+    }
+    let u8_w = engine.hip.DevBuf.from_slice(u8_raw.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = match os_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let dev = Plain8Dev {
+        u8_w
+        s_row: s_row_db
+        sign_in: sin_db
+        out_signs: os_db
+        rows
+        cols
+        rot_in
+        rot_out
+    }
+    let tiled_db = engine.hip.DevBuf.from_slice(u8_tiled.view_of(), s)
+    (dev, tiled_db)
+}
+
+priv fn load_plain8_rows(
+    fq: engine.fitq.Fitq,
+    name: str,
+    row_ranges: [(u64, u64)],
+    cols: u64,
+    load_sign_in: bool,
+    tiled: bool,
+    s: engine.hip.Stream,
+) -> Plain8Dev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let need_rows: u64 = 0
+    for i in 0..row_ranges.len() {
+        let (_, b) = row_ranges[i]
+        if b > need_rows {
+            need_rows = b
+        }
+    }
+    check_2d(rec, name, need_rows, cols)?
+    let (full_rows, _) = shape2(rec, name)?
+    let kind = rec.kind.clone()
+    let (rot_in, rot_out, sign_in, s_row_span, u8_span, out_signs) = match kind {
+        .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } =>
+            (rot_in, rot_out, sign_in, s_row, u8_part, out_signs)
+        _ => fail WeightsError.Message { message: "$name: expected plain8" }
+    }
+    expect_len(u8_span, span_len(name, "u8 body", full_rows, cols)?, name, "u8 body")?
+    expect_len(s_row_span, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?
+    let has_os = out_signs is .Some(_)
+    match out_signs {
+        .Some(sp) =>
+            expect_len(sp, span_len(name, "out_signs", full_rows / 32, 4)?, name, "out_signs")?
+        .None => {}
+    }
+    let total_rows = validate_row_ranges(
+        name
+        row_ranges
+        full_rows
+        row_cut_align(rot_out, has_os)
+    )?
+    let u8_sub: Vec<u8> = []
+    let sr_sub: Vec<u16> = []
+    let sr_all = read_span_u16(fq, s_row_span, name)?
+    let os_all: Vec<u32> = match out_signs {
+        .Some(sp) => read_span_u32(fq, sp, name)?
+        .None => Vec.new<u32>()
+    }
+    let os_sub: Vec<u32> = []
+    for i in 0..row_ranges.len() {
+        let (r0, r1) = row_ranges[i]
+        let sub_span = engine.fitq.Span {
+            offset: u8_span.offset + r0 * cols
+            len: (r1 - r0) * cols
+        }
+        let chunk = read_span_raw(fq, sub_span, name)?
+        append_range(mut u8_sub, chunk.view_of(), 0, chunk.len(), name, "row range")?
+        append_range(mut sr_sub, sr_all.view_of(), r0, r1, name, "s_row rows")?
+        if has_os {
+            append_range(mut os_sub, os_all.view_of(), r0 / 32, r1 / 32, name, "out_signs rows")?
+        }
+    }
+    let u8_up: Vec<u8> = if tiled {
+        pack_plain8_tiled(u8_sub.view_of(), total_rows, cols)?
+    } else {
+        u8_sub
+    }
+    let sin_host: Option<Vec<u32>> = if load_sign_in {
+        match sign_in {
+            .Some(sn) => .Some(read_signs_u32(fq, sn)?)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let u8_w = engine.hip.DevBuf.from_slice(u8_up.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr_sub.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = if has_os {
+        .Some(engine.hip.DevBuf.from_slice(os_sub.view_of(), s))
+    } else {
+        .None
+    }
+    Plain8Dev {
+        u8_w
+        s_row: s_row_db
+        sign_in: sin_db
+        out_signs: os_db
+        rows: total_rows
+        cols
+        rot_in
+        rot_out
+    }
+}
+
+priv fn load_plain8_cols(
+    fq: engine.fitq.Fitq,
+    name: str,
+    col0: u64,
+    col1: u64,
+    tiled: bool,
+    s: engine.hip.Stream,
+) -> Plain8Dev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let (rows, cols) = shape2(rec, name)?
+    let kind = rec.kind.clone()
+    let (rot_in, rot_out, sign_in, s_row_span, u8_span, out_signs) = match kind {
+        .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } =>
+            (rot_in, rot_out, sign_in, s_row, u8_part, out_signs)
+        _ => fail WeightsError.Message { message: "$name: expected plain8" }
+    }
+    if col1 < col0 || col1 > cols {
+        fail WeightsError.Message { message: "$name: column cut [$col0..$col1] outside $cols" }
+    }
+    let sub_cols = col1 - col0
+    if rot_in > 1 && (col0 % rot_in != 0 || sub_cols % rot_in != 0) {
+        fail WeightsError.Message {
+            message: "$name: column cut [$col0..$col1] crosses rot_in=$rot_in"
+        }
+    }
+    expect_len(u8_span, span_len(name, "u8 body", rows, cols)?, name, "u8 body")?
+    expect_len(s_row_span, span_len(name, "s_row", rows, 2)?, name, "s_row")?
+    match out_signs {
+        .Some(sp) =>
+            expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?
+        .None => {}
+    }
+    let u8_all = read_span_raw(fq, u8_span, name)?
+    let u8_sub: Vec<u8> = []
+    let r: u64 = 0
+    while r < rows {
+        append_range(mut u8_sub, u8_all.view_of(), r * cols + col0, r * cols + col1, name, "column cut")?
+        r += 1
+    }
+    let u8_up: Vec<u8> = if tiled {
+        pack_plain8_tiled(u8_sub.view_of(), rows, sub_cols)?
+    } else {
+        u8_sub
+    }
+    let sr = read_span_u16(fq, s_row_span, name)?
+    let sin_host: Option<Vec<u32>> = match sign_in {
+        .Some(sn) => {
+            let full = read_signs_u32(fq, sn)?
+            if col0 % 32 != 0 || sub_cols % 32 != 0 {
+                fail WeightsError.Message {
+                    message: "$name: column cut [$col0..$col1] not 32-aligned for sign_in"
+                }
+            }
+            let sub: Vec<u32> = []
+            append_range(mut sub, full.view_of(), col0 / 32, col1 / 32, name, "sign_in cols")?
+            let out: Option<Vec<u32>> = .Some(sub)
+            out
+        }
+        .None => .None
+    }
+    let os_host: Option<Vec<u32>> = match out_signs {
+        .Some(sp) => .Some(read_span_u32(fq, sp, name)?)
+        .None => .None
+    }
+    let u8_w = engine.hip.DevBuf.from_slice(u8_up.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = match os_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    Plain8Dev {
+        u8_w
+        s_row: s_row_db
+        sign_in: sin_db
+        out_signs: os_db
+        rows
+        cols: sub_cols
+        rot_in
+        rot_out
+    }
+}
+
+priv struct ConcatSpec {
+    name: str
+    ranges: Vec<(u64, u64)>
+}
+
+priv fn concat_spec(name: str, ranges: [(u64, u64)]) -> ConcatSpec {
+    let v: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let r = ranges[i]
+        v.push(move r)
+        i += 1
+    }
+    ConcatSpec { name: name.clone(), ranges: v }
+}
+
+priv fn load_plain8_concat_rows(
+    fq: engine.fitq.Fitq,
+    specs: [ConcatSpec],
+    cols: u64,
+    s: engine.hip.Stream,
+) -> Plain8Dev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    if specs.len() == 0 {
+        fail WeightsError.Message { message: "plain8 concat requires at least one spec" }
+    }
+    let first_name = specs[0].name.clone()
+    let u8_cat: Vec<u8> = []
+    let sr_cat: Vec<u16> = []
+    let os_cat: Vec<u32> = []
+    let has_os_cat: bool = false
+    let sign_in_name: Option<str> = .None
+    let rot_in: u64 = 0
+    let rot_out: u64 = 0
+    let total_rows: u64 = 0
+    for si in 0..specs.len() {
+        let name = specs[si].name.clone()
+        let ranges = specs[si].ranges.view_of()
+        let rec = get_tensor(fq, name)?
+        let kind = rec.kind.clone()
+        let (ri, ro, sgn, s_row_span, u8_span, out_signs) = match kind {
+            .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } =>
+                (rot_in, rot_out, sign_in, s_row, u8_part, out_signs)
+            _ => fail WeightsError.Message { message: "$name: expected plain8" }
+        }
+        let this_has_os = out_signs is .Some(_)
+        if rot_in == 0 {
+            rot_in = ri
+            rot_out = ro
+            sign_in_name = sgn
+            if this_has_os {
+                has_os_cat = true
+            }
+        } else if rot_in != ri
+            || rot_out != ro
+            || sign_in_name != sgn
+            || has_os_cat != this_has_os {
+            fail WeightsError.Message { message: "$name: incompatible sign_in/rot in concat" }
+        }
+        let (full_rows, full_cols) = shape2(rec, name)?
+        if full_cols != cols {
+            fail WeightsError.Message {
+                message: "$name: concat needs $cols columns, record has $full_cols"
+            }
+        }
+        let u8_bytes = checked_mul_u64(full_rows, cols, "$name: u8 body size overflow")?
+        let sr_bytes = checked_mul_u64(full_rows, 2, "$name: s_row size overflow")?
+        expect_len(u8_span, u8_bytes, name, "u8 body")?
+        expect_len(s_row_span, sr_bytes, name, "s_row")?
+        match out_signs {
+            .Some(sp) => expect_len(
+                sp
+                span_len(name, "out_signs", full_rows / 32, 4)?
+                name
+                "out_signs"
+            )?
+            .None => {}
+        }
+        let sr_all = read_span_u16(fq, s_row_span, name)?
+        let os_all: Vec<u32> = match out_signs {
+            .Some(sp) => read_span_u32(fq, sp, name)?
+            .None => Vec.new<u32>()
+        }
+        let sub_rows = validate_row_ranges(
+            name
+            ranges
+            full_rows
+            row_cut_align(ro, this_has_os)
+        )?
+        for ri_i in 0..ranges.len() {
+            let (r0, r1) = ranges[ri_i]
+            let byte_off = checked_mul_u64(r0, cols, "$name: row offset overflow")?
+            let sub_span = engine.fitq.Span {
+                offset: checked_add_u64(u8_span.offset, byte_off, "$name: span offset overflow")?
+                len: (r1 - r0) * cols
+            }
+            let chunk = read_span_raw(fq, sub_span, name)?
+            append_range(mut u8_cat, chunk.view_of(), 0, chunk.len(), name, "row range")?
+            append_range(mut sr_cat, sr_all.view_of(), r0, r1, name, "s_row rows")?
+            if this_has_os {
+                append_range(mut os_cat, os_all.view_of(), r0 / 32, r1 / 32, name, "out_signs rows")?
+            }
+        }
+        total_rows = checked_add_u64(total_rows, sub_rows, "$name: total rows overflow")?
+    }
+    validate_quant_rot(first_name, total_rows, cols, rot_in, rot_out, has_os_cat)?
+    let u8_tiled = pack_plain8_tiled(u8_cat.view_of(), total_rows, cols)?
+    let sin_host: Option<Vec<u32>> = match sign_in_name {
+        .Some(sn) => .Some(read_checked_sign_in(fq, sn, cols, first_name)?)
+        .None => .None
+    }
+    let u8_w = engine.hip.DevBuf.from_slice(u8_tiled.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr_cat.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = if has_os_cat {
+        .Some(engine.hip.DevBuf.from_slice(os_cat.view_of(), s))
+    } else {
+        .None
+    }
+    Plain8Dev {
+        u8_w
+        s_row: s_row_db
+        sign_in: sin_db
+        out_signs: os_db
+        rows: total_rows
+        cols
+        rot_in
+        rot_out
+    }
+}
+
+priv fn load_packed_rows(
+    fq: engine.fitq.Fitq,
+    name: str,
+    row_ranges: [(u64, u64)],
+    cols: u64,
+    load_sign_in: bool,
+    s: engine.hip.Stream,
+) -> PackedDev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let need_rows: u64 = 0
+    for i in 0..row_ranges.len() {
+        let (_, b) = row_ranges[i]
+        if b > need_rows {
+            need_rows = b
+        }
+    }
+    check_2d(rec, name, need_rows, cols)?
+    let (full_rows, _) = shape2(rec, name)?
+    let kind = rec.kind.clone()
+    let (code, unit, rot_in, rot_out, sign_in, s_row_span, streams_span, out_signs) = match kind {
+        .Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } =>
+            (code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs)
+        _ => fail WeightsError.Message { message: "$name: expected packed" }
+    }
+    let is_t6 = code_is_t6(name, code)?
+    let has_os = out_signs is .Some(_)
+    let total_rows = validate_row_ranges(
+        name
+        row_ranges
+        full_rows
+        row_cut_align(rot_out, has_os)
+    )?
+    validate_quant_rot(name, total_rows, cols, rot_in, rot_out, has_os)?
+    expect_len(s_row_span, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?
+    match out_signs {
+        .Some(sp) =>
+            expect_len(sp, span_len(name, "out_signs", full_rows / 32, 4)?, name, "out_signs")?
+        .None => {}
+    }
+    let st_all = read_span_u32(fq, streams_span, name)?
+    let st_sub = packed_streams_row_slice(st_all.view_of(), full_rows, cols, code.w, row_ranges, name)?
+    let sr_all = read_span_u16(fq, s_row_span, name)?
+    let sr_sub: Vec<u16> = []
+    let os_all: Vec<u32> = match out_signs {
+        .Some(sp) => read_span_u32(fq, sp, name)?
+        .None => Vec.new<u32>()
+    }
+    let os_sub: Vec<u32> = []
+    for i in 0..row_ranges.len() {
+        let (r0, r1) = row_ranges[i]
+        append_range(mut sr_sub, sr_all.view_of(), r0, r1, name, "s_row rows")?
+        if has_os {
+            append_range(mut os_sub, os_all.view_of(), r0 / 32, r1 / 32, name, "out_signs rows")?
+        }
+    }
+    let sin_host: Option<Vec<u32>> = if load_sign_in {
+        match sign_in {
+            .Some(sn) => .Some(read_checked_sign_in(fq, sn, cols, name)?)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let streams_db = engine.hip.DevBuf.from_slice(st_sub.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr_sub.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = if has_os {
+        .Some(engine.hip.DevBuf.from_slice(os_sub.view_of(), s))
+    } else {
+        .None
+    }
+    PackedDev {
+        is_t6
+        streams: streams_db
+        s_row: s_row_db
+        unit
+        sign_in: sin_db
+        out_signs: os_db
+        rows: total_rows
+        cols
+        rot_in
+        rot_out
+    }
+}
+
+priv fn load_packed_cols(
+    fq: engine.fitq.Fitq,
+    name: str,
+    col0: u64,
+    col1: u64,
+    s: engine.hip.Stream,
+) -> PackedDev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let (rows, cols) = shape2(rec, name)?
+    if col1 < col0 || col1 > cols {
+        fail WeightsError.Message { message: "$name: column cut [$col0..$col1] outside $cols" }
+    }
+    let sub_cols = col1 - col0
+    let kind = rec.kind.clone()
+    let (code, unit, rot_in, rot_out, sign_in, s_row_span, streams_span, out_signs) = match kind {
+        .Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } =>
+            (code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs)
+        _ => fail WeightsError.Message { message: "$name: expected packed" }
+    }
+    let is_t6 = code_is_t6(name, code)?
+    if col0 % 32 != 0 || sub_cols % 32 != 0 {
+        fail WeightsError.Message {
+            message: "$name: packed column cut [$col0..$col1] not 32-aligned"
+        }
+    }
+    if rot_in > 1 && (col0 % rot_in != 0 || sub_cols % rot_in != 0) {
+        fail WeightsError.Message {
+            message: "$name: column cut [$col0..$col1] crosses rot_in=$rot_in"
+        }
+    }
+    let has_os = out_signs is .Some(_)
+    validate_quant_rot(name, rows, sub_cols, rot_in, rot_out, has_os)?
+    expect_len(s_row_span, span_len(name, "s_row", rows, 2)?, name, "s_row")?
+    match out_signs {
+        .Some(sp) =>
+            expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?
+        .None => {}
+    }
+    let st_all = read_span_u32(fq, streams_span, name)?
+    let st_sub = packed_streams_col_slice(st_all.view_of(), rows, cols, code.w, col0, col1, name)?
+    let sr = read_span_u16(fq, s_row_span, name)?
+    let sin_host: Option<Vec<u32>> = match sign_in {
+        .Some(sn) => {
+            let full = read_signs_u32(fq, sn)?
+            let sub: Vec<u32> = []
+            append_range(mut sub, full.view_of(), col0 / 32, col1 / 32, name, "sign_in cols")?
+            let out: Option<Vec<u32>> = .Some(sub)
+            out
+        }
+        .None => .None
+    }
+    let os_host: Option<Vec<u32>> = match out_signs {
+        .Some(sp) => .Some(read_span_u32(fq, sp, name)?)
+        .None => .None
+    }
+    let streams_db = engine.hip.DevBuf.from_slice(st_sub.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = match os_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    PackedDev {
+        is_t6
+        streams: streams_db
+        s_row: s_row_db
+        unit
+        sign_in: sin_db
+        out_signs: os_db
+        rows
+        cols: sub_cols
+        rot_in
+        rot_out
+    }
+}
+
+priv fn load_packed_concat_rows(
+    fq: engine.fitq.Fitq,
+    specs: [ConcatSpec],
+    cols: u64,
+    s: engine.hip.Stream,
+) -> PackedDev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let st_cat: Vec<u32> = []
+    let sr_cat: Vec<u16> = []
+    let os_cat: Vec<u32> = []
+    let has_os_cat: bool = false
+    let sign_in_name: Option<str> = .None
+    let has_code: bool = false
+    let first_code: engine.fitq.CodeType = engine.fitq.CodeType {
+        name: engine.fitq.CodeName.T4
+        v: 4
+        l: 32
+        ks: 0
+        w: 0
+        c256: 0
+        ks_c: 0
+        f_bits: 0
+        is_q2: false
+        sc: 0
+        delta: 0
+    }
+    let unit: f32 = 0.0
+    let rot_in: u64 = 0
+    let rot_out: u64 = 0
+    let total_rows: u64 = 0
+    for si in 0..specs.len() {
+        let name = specs[si].name.clone()
+        let ranges = specs[si].ranges.view_of()
+        let rec = get_tensor(fq, name)?
+        let kind = rec.kind.clone()
+        let (code, u, ri, ro, sgn, s_row_span, streams_span, out_signs) = match kind {
+            .Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } =>
+                (code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs)
+            _ => fail WeightsError.Message { message: "$name: expected packed" }
+        }
+        let _ = code_is_t6(name, code)?
+        let this_has_os = out_signs is .Some(_)
+        if !has_code {
+            has_code = true
+            first_code = code
+            unit = u
+            rot_in = ri
+            rot_out = ro
+            sign_in_name = sgn
+            if this_has_os {
+                has_os_cat = true
+            }
+        } else if !code_eq(first_code, code)
+            || std.f32.to_bits(unit) != std.f32.to_bits(u)
+            || rot_in != ri
+            || rot_out != ro
+            || sign_in_name != sgn
+            || has_os_cat != this_has_os {
+            fail WeightsError.Message {
+                message: "$name: incompatible code/unit/sign_in/rot in packed concat"
+            }
+        }
+        let (full_rows, full_cols) = shape2(rec, name)?
+        if full_cols != cols {
+            fail WeightsError.Message {
+                message: "$name: concat needs $cols columns, record has $full_cols"
+            }
+        }
+        expect_len(s_row_span, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?
+        match out_signs {
+            .Some(sp) => expect_len(
+                sp
+                span_len(name, "out_signs", full_rows / 32, 4)?
+                name
+                "out_signs"
+            )?
+            .None => {}
+        }
+        let sub_rows = validate_row_ranges(
+            name
+            ranges
+            full_rows
+            row_cut_align(ro, this_has_os)
+        )?
+        let st_all = read_span_u32(fq, streams_span, name)?
+        let st_slice = packed_streams_row_slice(st_all.view_of(), full_rows, cols, code.w, ranges, name)?
+        append_range(mut st_cat, st_slice.view_of(), 0, st_slice.len(), name, "packed stream rows")?
+        let sr_all = read_span_u16(fq, s_row_span, name)?
+        let os_all: Vec<u32> = match out_signs {
+            .Some(sp) => read_span_u32(fq, sp, name)?
+            .None => Vec.new<u32>()
+        }
+        for ri_i in 0..ranges.len() {
+            let (r0, r1) = ranges[ri_i]
+            append_range(mut sr_cat, sr_all.view_of(), r0, r1, name, "s_row rows")?
+            if this_has_os {
+                append_range(mut os_cat, os_all.view_of(), r0 / 32, r1 / 32, name, "out_signs rows")?
+            }
+        }
+        total_rows = checked_add_u64(total_rows, sub_rows, "$name: total rows overflow")?
+    }
+    if !has_code {
+        fail WeightsError.Message { message: "packed concat requires at least one spec" }
+    }
+    let first_name = if specs.len() > 0 { specs[0].name.clone() } else { "packed_concat" }
+    let is_t6 = code_is_t6(first_name, first_code)?
+    validate_quant_rot(first_name, total_rows, cols, rot_in, rot_out, has_os_cat)?
+    let sin_host: Option<Vec<u32>> = match sign_in_name {
+        .Some(sn) => .Some(read_checked_sign_in(fq, sn, cols, first_name)?)
+        .None => .None
+    }
+    let streams_db = engine.hip.DevBuf.from_slice(st_cat.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(sr_cat.view_of(), s)
+    let sin_db: Option<engine.hip.DevBuf<u32>> = match sin_host {
+        .Some(v) => .Some(engine.hip.DevBuf.from_slice(v.view_of(), s))
+        .None => .None
+    }
+    let os_db: Option<engine.hip.DevBuf<u32>> = if has_os_cat {
+        .Some(engine.hip.DevBuf.from_slice(os_cat.view_of(), s))
+    } else {
+        .None
+    }
+    PackedDev {
+        is_t6
+        streams: streams_db
+        s_row: s_row_db
+        unit
+        sign_in: sin_db
+        out_signs: os_db
+        rows: total_rows
+        cols
+        rot_in
+        rot_out
+    }
+}
+
+priv fn load_proj_rows(
+    fq: engine.fitq.Fitq,
+    name: str,
+    row_ranges: [(u64, u64)],
+    cols: u64,
+    load_sign_in: bool,
+    s: engine.hip.Stream,
+) -> ProjDev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let kind = rec.kind.clone()
+    match kind {
+        .Exact { .. } => {
+            let (full_rows, full_cols) = shape2(rec, name)?
+            if full_cols != cols {
+                fail WeightsError.Message { message: "$name: expected $cols cols, got $full_cols" }
+            }
+            let total_rows = validate_row_ranges(name, row_ranges, full_rows, 1)?
+            let full = read_exact_bf16(fq, name)?
+            let out: Vec<u16> = []
+            for i in 0..row_ranges.len() {
+                let (r0, r1) = row_ranges[i]
+                append_range(mut out, full.view_of(), r0 * cols, r1 * cols, name, "row range")?
+            }
+            .Exact(ExactDev {
+                w: engine.hip.DevBuf.from_slice(out.view_of(), s)
+                rows: total_rows
+                cols
+            })
+        }
+        .Plain8 { .. } => {
+            let p = load_plain8_rows(fq, name, row_ranges, cols, load_sign_in, true, s)?
+            validate_quant_rot(name, p.rows, p.cols, p.rot_in, p.rot_out, p.out_signs is .Some(_))?
+            .Plain8(p)
+        }
+        .Packed { .. } => {
+            .Packed(load_packed_rows(fq, name, row_ranges, cols, load_sign_in, s)?)
+        }
+        _ => fail WeightsError.Message {
+            message: "$name: expected exact BF16, plain8, or packed T4/T6"
+        }
+    }
+}
+
+priv fn load_proj_cols(
+    fq: engine.fitq.Fitq,
+    name: str,
+    col0: u64,
+    col1: u64,
+    s: engine.hip.Stream,
+) -> ProjDev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let rec = get_tensor(fq, name)?
+    let kind = rec.kind.clone()
+    match kind {
+        .Exact { .. } => {
+            let (rows, cols) = shape2(rec, name)?
+            if col1 < col0 || col1 > cols {
+                fail WeightsError.Message {
+                    message: "$name: column cut [$col0..$col1] outside $cols"
+                }
+            }
+            let full = read_exact_bf16(fq, name)?
+            let sub_cols = col1 - col0
+            let out: Vec<u16> = []
+            let r: u64 = 0
+            while r < rows {
+                append_range(mut out, full.view_of(), r * cols + col0, r * cols + col1, name, "column cut")?
+                r += 1
+            }
+            .Exact(ExactDev {
+                w: engine.hip.DevBuf.from_slice(out.view_of(), s)
+                rows
+                cols: sub_cols
+            })
+        }
+        .Plain8 { .. } => {
+            let p = load_plain8_cols(fq, name, col0, col1, true, s)?
+            validate_quant_rot(name, p.rows, p.cols, p.rot_in, p.rot_out, p.out_signs is .Some(_))?
+            .Plain8(p)
+        }
+        .Packed { .. } => .Packed(load_packed_cols(fq, name, col0, col1, s)?)
+        _ => fail WeightsError.Message {
+            message: "$name: expected exact BF16, plain8, or packed T4/T6"
+        }
+    }
+}
+
+priv fn load_proj_concat_rows(
+    fq: engine.fitq.Fitq,
+    specs: [ConcatSpec],
+    cols: u64,
+    s: engine.hip.Stream,
+) -> ProjDev
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    if specs.len() == 0 {
+        fail WeightsError.Message { message: "load_proj_concat_rows requires at least one spec" }
+    }
+    let first_name = specs[0].name.clone()
+    let rec = get_tensor(fq, first_name)?
+    let kind = rec.kind.clone()
+    match kind {
+        .Exact { .. } => {
+            let out: Vec<u16> = []
+            let total_rows: u64 = 0
+            for si in 0..specs.len() {
+                let name = specs[si].name.clone()
+                let ranges = specs[si].ranges.view_of()
+                let r = get_tensor(fq, name)?
+                let (full_rows, full_cols) = shape2(r, name)?
+                if full_cols != cols {
+                    fail WeightsError.Message {
+                        message: "$name: expected $cols cols, got $full_cols"
+                    }
+                }
+                let sub_rows = validate_row_ranges(name, ranges, full_rows, 1)?
+                let full = read_exact_bf16(fq, name)?
+                for ri_i in 0..ranges.len() {
+                    let (r0, r1) = ranges[ri_i]
+                    append_range(mut out, full.view_of(), r0 * cols, r1 * cols, name, "row range")?
+                }
+                total_rows = checked_add_u64(total_rows, sub_rows, "$name: total rows overflow")?
+            }
+            .Exact(ExactDev {
+                w: engine.hip.DevBuf.from_slice(out.view_of(), s)
+                rows: total_rows
+                cols
+            })
+        }
+        .Plain8 { .. } => .Plain8(load_plain8_concat_rows(fq, specs, cols, s)?)
+        .Packed { .. } => .Packed(load_packed_concat_rows(fq, specs, cols, s)?)
+        _ => fail WeightsError.Message {
+            message: "$first_name: expected exact BF16, plain8, or packed T4/T6"
+        }
+    }
+}
+
+priv fn can_concat_kinds(a: engine.fitq.RecordKind, b: engine.fitq.RecordKind) -> bool {
+    match (a, b) {
+        (.Exact { dtype: da, .. }, .Exact { dtype: db, .. }) => da == "BF16" && db == "BF16"
+        (
+            .Plain8 { rot_in: ria, rot_out: roa, sign_in: sia, out_signs: osa, .. }
+            .Plain8 { rot_in: rib, rot_out: rob, sign_in: sib, out_signs: osb, .. }
+        ) => ria == rib && roa == rob && sia == sib && (osa is .Some(_)) == (osb is .Some(_))
+        (
+            .Packed {
+                code: ca
+                unit: ua
+                rot_in: ria
+                rot_out: roa
+                sign_in: sia
+                out_signs: osa
+                ..
+            }
+            .Packed {
+                code: cb
+                unit: ub
+                rot_in: rib
+                rot_out: rob
+                sign_in: sib
+                out_signs: osb
+                ..
+            }
+        ) => code_eq(ca, cb)
+            && std.f32.to_bits(ua) == std.f32.to_bits(ub)
+            && ria == rib
+            && roa == rob
+            && sia == sib
+            && (osa is .Some(_)) == (osb is .Some(_))
+        _ => false
+    }
+}
+
+/// Load a paired row-sharded projection (`k_proj` + `v_proj` or `gate_proj` + `up_proj`).
+/// Concatenates into a single GEMM when both tensors share compatible encoding/rotation
+/// metadata; otherwise keeps them split (e.g. when `v_proj` uses onesided `rot_out=1`
+/// while `k_proj` uses `rot_out=128`).
+priv fn load_paired_proj(
+    fq: engine.fitq.Fitq,
+    first_name: str,
+    second_name: str,
+    r0: u64,
+    r1: u64,
+    cols: u64,
+    s: engine.hip.Stream,
+) -> PairedProj
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let ra = get_tensor(fq, first_name)?
+    let rb = get_tensor(fq, second_name)?
+    let range: [(u64, u64)] = [(r0, r1)]
+    if can_concat_kinds(ra.kind, rb.kind) {
+        let specs: Vec<ConcatSpec> = [
+            concat_spec(first_name, range)
+            concat_spec(second_name, range)
+        ]
+        PairedProj.Concat(load_proj_concat_rows(fq, specs.view_of(), cols, s)?)
+    } else {
+        let first = load_proj_rows(fq, first_name, range, cols, true, s)?
+        errdefer ProjDev.close(move first)
+        let second = load_proj_rows(fq, second_name, range, cols, true, s)?
+        PairedProj.Split { first, second }
+    }
+}
+
+priv fn upload_bf16_concat_rows(
+    fq: engine.fitq.Fitq,
+    specs: [ConcatSpec],
+    cols: u64,
+    s: engine.hip.Stream,
+) -> engine.hip.DevBuf<u16>
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let out: Vec<u16> = []
+    for si in 0..specs.len() {
+        let name = specs[si].name.clone()
+        let ranges = specs[si].ranges.view_of()
+        let rec = get_tensor(fq, name)?
+        for ri_i in 0..ranges.len() {
+            let (_, r1) = ranges[ri_i]
+            check_2d(rec, name, r1, cols)?
+        }
+        let full = read_exact_bf16(fq, name)?
+        for ri_i in 0..ranges.len() {
+            let (r0, r1) = ranges[ri_i]
+            append_range(mut out, full.view_of(), r0 * cols, r1 * cols, name, "row range")?
+        }
+    }
+    engine.hip.DevBuf.from_slice(out.view_of(), s)
+}
+
+// ---------------------------------------------------------------------------
+// Shared-expert quantization helpers (Rust `moe.rs`).
+// ---------------------------------------------------------------------------
+
+priv fn bf16_to_f32(b: u16) -> f32 {
+    std.f32.from_bits(b.to_u32() << 16)
+}
+
+priv fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = std.f32.to_bits(v)
+    let sign: u16 = ((bits >> 16) & 0x8000).to_u16()
+    let exp_raw: i32 = ((bits >> 23) & 0xff).to_i32()
+    let exp: i32 = exp_raw - 127 + 15
+    let frac: u32 = bits & 0x7fffff
+    if exp <= 0 {
+        if exp < -10 {
+            return sign
+        }
+        let mant: u32 = (frac | 0x800000) >> (1 - exp).to_u32()
+        let round: u32 = (mant + 0x1000) >> 13
+        return sign | round.to_u16()
+    }
+    if exp >= 31 {
+        return sign | 0x7bff
+    }
+    let round: u32 = frac + 0x1000
+    if round >= 0x800000 {
+        if exp + 1 >= 31 {
+            return sign | 0x7bff
+        }
+        return sign | ((exp + 1).to_u16() << 10)
+    }
+    sign | (exp.to_u16() << 10) | (round >> 13).to_u16()
+}
+
+priv fn pow2_i32(exp: i32) -> f32 {
+    // Only called with exponents in -14..=15 (normal half floats and 2^-14).
+    let biased = exp + 127
+    std.f32.from_bits(biased.to_u32() << 23)
+}
+
+priv fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign: f32 = if (h & 0x8000) != 0 { -1.0 } else { 1.0 }
+    let exp: u32 = ((h >> 10) & 0x1f).to_u32()
+    let frac: u32 = (h & 0x3ff).to_u32()
+    let v: f32 = if exp == 0 {
+        (frac.to_f32() / 1024.0) * pow2_i32(-14)
+    } else if exp == 31 {
+        if frac == 0 {
+            std.f32.INFINITY
+        } else {
+            std.f32.NAN
+        }
+    } else {
+        (1.0 + frac.to_f32() / 1024.0) * pow2_i32(exp.to_i32() - 15)
+    }
+    sign * v
+}
+
+priv fn fwht_inplace(mut x: [f32]) {
+    let n = x.len()
+    let h: u64 = 1
+    while h < n {
+        let base: u64 = 0
+        while base < n {
+            let j: u64 = 0
+            while j < h {
+                let a = x[base + j]
+                let b = x[base + j + h]
+                x[base + j] = a + b
+                x[base + j + h] = a - b
+                j += 1
+            }
+            base += h * 2
+        }
+        h <<= 1
+    }
+    let sc = 1.0 / std.f32.sqrt(n.to_f32())
+    let i: u64 = 0
+    while i < n {
+        x[i] = x[i] * sc
+        i += 1
+    }
+}
+
+priv fn sign_flipped(sign_in: Option<[u32]>, c: u64) -> bool {
+    match sign_in {
+        .Some(sb) => {
+            let w: u32 = sb[c >> 5]
+            ((w >> (c & 31).to_u32()) & 1) != 0
+        }
+        .None => false
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` BF16 matrix into `plain8` (`u8`, `s_row`), optionally
+/// tile-packed for IU8 WMMA, with optional input sign-flip + block-FWHT of width `rot_in`.
+priv fn quantize_bf16_to_plain8(
+    bf16_rm: [u16],
+    rows: u64,
+    cols: u64,
+    rot_in: u64,
+    sign_in: Option<[u32]>,
+    tiled: bool,
+    s: engine.hip.Stream,
+) -> (engine.hip.DevBuf<u8>, engine.hip.DevBuf<u16>)
+    needs { engine.hip.HipRt }
+    fails { WeightsError }
+{
+    if bf16_rm.len() < rows * cols {
+        fail WeightsError.Message { message: "quantize: bf16 body too short" }
+    }
+    let u8_rm = Vec.filled<u8>(rows * cols, 128)
+    let s_row = Vec.filled<u16>(rows, 0)
+    let row_f = Vec.filled<f32>(cols, 0.0)
+    let r: u64 = 0
+    while r < rows {
+        let row_base = r * cols
+        let c0: u64 = 0
+        while c0 < cols {
+            let v = bf16_to_f32(bf16_rm[row_base + c0])
+            if sign_flipped(sign_in, c0) {
+                v = - v
+            }
+            row_f[c0] = v
+            c0 += 1
+        }
+        if rot_in > 1 {
+            let blk: u64 = 0
+            while blk + rot_in <= cols {
+                fwht_inplace(mut row_f[blk..blk + rot_in])
+                blk += rot_in
+            }
+        }
+        let amax: f32 = 0.0
+        let i: u64 = 0
+        while i < cols {
+            amax = std.f32.max(amax, std.f32.abs(row_f[i]))
+            i += 1
+        }
+        let scale_f = amax / 127.0
+        let scale_h = f32_to_f16_bits(scale_f)
+        s_row[r] = scale_h
+        let s_eff = f16_bits_to_f32(scale_h)
+        let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 }
+        let c: u64 = 0
+        while c < cols {
+            let qf = std.f32.round(row_f[c] * inv_s)
+            let qi = qf.to_i32()
+            let q = if qi < -127 { -127 } else if qi > 127 { 127 } else { qi }
+            u8_rm[row_base + c] = (q + 128).to_u8()
+            c += 1
+        }
+        r += 1
+    }
+    let body: Vec<u8> = if tiled {
+        pack_plain8_tiled(u8_rm.view_of(), rows, cols)?
+    } else {
+        u8_rm
+    }
+    let body_db = engine.hip.DevBuf.from_slice(body.view_of(), s)
+    let s_row_db = engine.hip.DevBuf.from_slice(s_row.view_of(), s)
+    (body_db, s_row_db)
+}
+
+priv fn close_opt_shared_expert(move o: Option<SharedExpertWeights>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(sh) => SharedExpertWeights.close(move sh)
+        .None => {}
+    }
+}
+
+priv fn close_opt_indexer(move o: Option<QsaIndexerWeights>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(ix) => QsaIndexerWeights.close(move ix)
+        .None => {}
+    }
+}
+
+priv fn load_hc(
+    fq: engine.fitq.Fitq,
+    prefix: str,
+    s: engine.hip.Stream,
+) -> HcWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let down_name = "${prefix}input_mix_weight_down.weight"
+    let (w_down, w_down_tiled) = load_plain8_dual(fq, down_name, true, s)?
+    errdefer Plain8Dev.close(move w_down)
+    errdefer engine.hip.DevBuf.close(move w_down_tiled)
+    let up_name = "${prefix}input_mix_weight_up.weight"
+    let (w_up, w_up_tiled) = load_plain8_dual(fq, up_name, true, s)?
+    errdefer Plain8Dev.close(move w_up)
+    errdefer engine.hip.DevBuf.close(move w_up_tiled)
+    let hc_norm = upload_bf16(fq, "${prefix}hc_norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move hc_norm)
+    let w_inject = upload_bf16(fq, "${prefix}block_inject_weight.weight", s)?
+    errdefer engine.hip.DevBuf.close(move w_inject)
+    HcWeights { hc_norm, w_down, w_down_tiled, w_up, w_up_tiled, w_inject }
+}
+
+priv fn load_gdn(
+    fq: engine.fitq.Fitq,
+    l: u64,
+    geom: engine.qwen.geom.QwenGeom,
+    plan: engine.qwen.geom.ShardPlan,
+    s: engine.hip.Stream,
+) -> GdnWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let p = "${geom.tensor_prefix}layers.${l}.linear_attn."
+    let hk = geom.gdn_hk
+    let hd = geom.gdn_d
+    let hk_local = plan.gdn_hk_local
+    let hv_local = plan.gdn_hv_local
+    let k0 = plan.gdn_hk_start * hd
+    let k1 = k0 + hk_local * hd
+    let v0 = plan.gdn_hv_start * hd
+    let v1 = v0 + hv_local * hd
+
+    let qkv_ranges: [(u64, u64)] = [
+        (k0, k1)
+        (hk * hd + k0, hk * hd + k1)
+        (2 * hk * hd + v0, 2 * hk * hd + v1)
+    ]
+    let z_ranges: [(u64, u64)] = [(v0, v1)]
+    let vh0 = plan.gdn_hv_start
+    let vh1 = vh0 + hv_local
+
+    let qkv_name = "${p}in_proj_qkv.weight"
+    let z_name = "${p}in_proj_z.weight"
+    let a_name = "${p}in_proj_a.weight"
+    let b_name = "${p}in_proj_b.weight"
+    let qkvz_specs: Vec<ConcatSpec> = [
+        concat_spec(qkv_name, qkv_ranges)
+        concat_spec(z_name, z_ranges)
+    ]
+    let in_proj_qkvz = load_proj_concat_rows(fq, qkvz_specs.view_of(), geom.hidden, s)?
+    errdefer ProjDev.close(move in_proj_qkvz)
+    let ab_specs: Vec<ConcatSpec> = [
+        concat_spec(a_name, [(vh0, vh1)])
+        concat_spec(b_name, [(vh0, vh1)])
+    ]
+    let in_proj_ab = upload_bf16_concat_rows(fq, ab_specs.view_of(), geom.hidden, s)?
+    errdefer engine.hip.DevBuf.close(move in_proj_ab)
+    let conv1d = upload_bf16_rows(fq, "${p}conv1d.weight", qkv_ranges, geom.gdn_conv_k, s)?
+    errdefer engine.hip.DevBuf.close(move conv1d)
+    let a_log = upload_bf16_rows(fq, "${p}A_log", [(vh0, vh1)], 1, s)?
+    errdefer engine.hip.DevBuf.close(move a_log)
+    let dt_bias = upload_bf16_rows(fq, "${p}dt_bias", [(vh0, vh1)], 1, s)?
+    errdefer engine.hip.DevBuf.close(move dt_bias)
+    let norm_w = upload_bf16(fq, "${p}norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move norm_w)
+    let out_proj = load_proj_cols(fq, "${p}out_proj.weight", v0, v1, s)?
+    errdefer ProjDev.close(move out_proj)
+    GdnWeights {
+        hk_local
+        hv_local
+        in_proj_qkvz
+        in_proj_ab
+        conv1d
+        a_log
+        dt_bias
+        norm_w
+        out_proj
+    }
+}
+
+priv fn load_full_attn(
+    fq: engine.fitq.Fitq,
+    prefix: str,
+    geom: engine.qwen.geom.QwenGeom,
+    plan: engine.qwen.geom.ShardPlan,
+    s: engine.hip.Stream,
+) -> FullAttnWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let p = prefix
+    let d = geom.head_dim
+    let hq_local = plan.hq_local
+    let hkv_local = plan.hkv_local
+    let qg0 = plan.hq_start * (2 * d)
+    let qg1 = qg0 + hq_local * (2 * d)
+    let kv0 = plan.hkv_start * d
+    let kv1 = kv0 + hkv_local * d
+    let o0 = plan.hq_start * d
+    let o1 = o0 + hq_local * d
+
+    let k_name = "${p}k_proj.weight"
+    let v_name = "${p}v_proj.weight"
+
+    let indexer: Option<QsaIndexerWeights> = match geom.attn {
+        .Qsa { .. } => {
+            let qk_proj = upload_bf16(fq, "${p}indexer.index_qk_proj.weight", s)?
+            errdefer engine.hip.DevBuf.close(move qk_proj)
+            let q_norm = upload_bf16(fq, "${p}indexer.q_layernorm.weight", s)?
+            errdefer engine.hip.DevBuf.close(move q_norm)
+            let k_norm = upload_bf16(fq, "${p}indexer.k_layernorm.weight", s)?
+            errdefer engine.hip.DevBuf.close(move k_norm)
+            .Some(QsaIndexerWeights { qk_proj, q_norm, k_norm })
+        }
+        .DenseGqa => .None
+    }
+    errdefer close_opt_indexer(move indexer)
+
+    let q_proj = load_proj_rows(fq, "${p}q_proj.weight", [(qg0, qg1)], geom.hidden, true, s)?
+    errdefer ProjDev.close(move q_proj)
+    let kv_proj = load_paired_proj(fq, k_name, v_name, kv0, kv1, geom.hidden, s)?
+    errdefer PairedProj.close(move kv_proj)
+    let q_norm_db = upload_bf16(fq, "${p}q_norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move q_norm_db)
+    let k_norm_db = upload_bf16(fq, "${p}k_norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move k_norm_db)
+    let o_proj = load_proj_cols(fq, "${p}o_proj.weight", o0, o1, s)?
+    errdefer ProjDev.close(move o_proj)
+    FullAttnWeights {
+        hq_local
+        hkv_local
+        q_head_start: plan.hq_start
+        kv_head_start: plan.hkv_start
+        kv_group_size: plan.kv_group_size
+        q_proj
+        kv_proj
+        q_norm: q_norm_db
+        k_norm: k_norm_db
+        o_proj
+        indexer
+    }
+}
+
+priv fn load_dense_swiglu(
+    fq: engine.fitq.Fitq,
+    prefix: str,
+    geom: engine.qwen.geom.QwenGeom,
+    plan: engine.qwen.geom.ShardPlan,
+    s: engine.hip.Stream,
+) -> DenseSwiGluWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let p = prefix
+    let i0 = plan.dense_inter_start
+    let i1 = plan.dense_inter_end
+    let gate_name = "${p}gate_proj.weight"
+    let up_name = "${p}up_proj.weight"
+    let gate_up = load_paired_proj(fq, gate_name, up_name, i0, i1, geom.hidden, s)?
+    errdefer PairedProj.close(move gate_up)
+    let down = load_proj_cols(fq, "${p}down_proj.weight", i0, i1, s)?
+    errdefer ProjDev.close(move down)
+    DenseSwiGluWeights { inter_local: i1 - i0, gate_up, down }
+}
+
+priv fn load_moe(
+    fq: engine.fitq.Fitq,
+    l: u64,
+    geom: engine.qwen.geom.QwenGeom,
+    plan: engine.qwen.geom.ShardPlan,
+    s: engine.hip.Stream,
+) -> MoeWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let p = "${geom.tensor_prefix}layers.${l}.mlp."
+    let (moe_inter, shared_inter) = match geom.ffn {
+        .Moe { moe_inter, shared_inter, .. } => (moe_inter, shared_inter)
+        .DenseSwiGlu { .. } => fail WeightsError.Message { message: "layer $l: expected MoE" }
+    }
+    let hidden = geom.hidden
+    let owned = plan.moe_mode == engine.qwen.geom.MoeShardMode.OwnedExperts
+
+    let i0: u64 = 0
+    let i1: u64 = 0
+    if owned {
+        i0 = 0
+        i1 = moe_inter
+    } else {
+        let inter_split = moe_inter / plan.tp
+        i0 = plan.rank * inter_split
+        i1 = (plan.rank + 1) * inter_split
+    }
+    let inter_local = i1 - i0
+    let tr_i0 = i0 / 16
+    let tr_i1 = i1 / 16
+    let tr_u0 = (moe_inter + i0) / 16
+    let tr_u1 = (moe_inter + i1) / 16
+    let nt_c_gu = hidden / 16
+
+    let tc_d0 = i0 / 16
+    let tc_d1 = i1 / 16
+    let nt_c_dn = moe_inter / 16
+    let nt_r_dn = hidden / 16
+
+    let n_local = plan.expert_end - plan.expert_start
+
+    let gu_sign_name = "L${l}.in.mlp.experts.gate_up"
+    let gu_sign_in_host = read_signs_u32(fq, gu_sign_name)?
+    let gu_sign_in = engine.hip.DevBuf.from_slice(gu_sign_in_host.view_of(), s)
+    errdefer engine.hip.DevBuf.close(move gu_sign_in)
+
+    let gu_streams: Vec<u32> = []
+    let gu_word_off: Vec<i64> = []
+    let gu_is_t6: Vec<u8> = []
+    let gu_srow: Vec<u16> = []
+    let gu_units: Vec<f32> = []
+    let gu_out_signs: Vec<u32> = []
+    let down_in_signs: Vec<u32> = []
+    let down_streams: Vec<u32> = []
+    let down_word_off: Vec<i64> = []
+    let down_is_t6: Vec<u8> = []
+    let down_srow: Vec<u16> = []
+    let down_units: Vec<f32> = []
+    let down_out_signs: Vec<u32> = []
+    let gu_rot_in: u64 = 0
+    let down_rot_in: u64 = 0
+
+    let e = plan.expert_start
+    while e < plan.expert_end {
+        let gu_name = "${p}experts.${e}.gate_up"
+        let rec = get_tensor(fq, gu_name)?
+        let kind = rec.kind.clone()
+        let (code, unit, rot_in, s_row_span, streams_span, out_signs) = match kind {
+            .Packed { code, unit, rot_in, s_row, streams, out_signs, .. } =>
+                (code, unit, rot_in, s_row, streams, out_signs)
+            _ => fail WeightsError.Message { message: "$gu_name: expected packed" }
+        }
+        gu_rot_in = rot_in
+        let is_t6: u8 = match code.name {
+            .T6 => 1
+            .T4 => 0
+            other => fail WeightsError.Message {
+                message: "$gu_name: unsupported code ${code_name_debug(other)}"
+            }
+        }
+        let w = code.w
+        gu_word_off.push(gu_streams.len().to_i64())
+        gu_is_t6.push(is_t6)
+        gu_units.push(unit)
+
+        let all_st = read_span_u32(fq, streams_span, gu_name)?
+        let row_words = nt_c_gu * w
+        append_range(mut gu_streams, all_st.view_of(), tr_i0 * row_words, tr_i1 * row_words, gu_name, "gate streams")?
+        append_range(mut gu_streams, all_st.view_of(), tr_u0 * row_words, tr_u1 * row_words, gu_name, "up streams")?
+
+        let sr = read_span_u16(fq, s_row_span, gu_name)?
+        expect_len(s_row_span, 2 * moe_inter * 2, gu_name, "s_row")?
+        append_range(mut gu_srow, sr.view_of(), i0, i1, gu_name, "gate s_row")?
+        append_range(mut gu_srow, sr.view_of(), moe_inter + i0, moe_inter + i1, gu_name, "up s_row")?
+
+        let os_span = match out_signs {
+            .Some(sp) => sp
+            .None => fail WeightsError.Message { message: "$gu_name: missing out_signs" }
+        }
+        expect_len(os_span, (2 * moe_inter / 32) * 4, gu_name, "out_signs")?
+        let os = read_span_u32(fq, os_span, gu_name)?
+        append_range(mut gu_out_signs, os.view_of(), i0 / 32, i1 / 32, gu_name, "gate signs")?
+        append_range(
+            mut gu_out_signs
+            os.view_of()
+            (moe_inter + i0) / 32
+            (moe_inter + i1) / 32
+            gu_name
+            "up signs"
+        )?
+
+        let dn_name = "${p}experts.${e}.down"
+        let rec_dn = get_tensor(fq, dn_name)?
+        let kind_dn = rec_dn.kind.clone()
+        let (dcode, dunit, drot_in, sign_in, ds_row, dstreams, dout_signs) = match kind_dn {
+            .Packed { code, unit, rot_in, sign_in, s_row, streams, out_signs, .. } =>
+                (code, unit, rot_in, sign_in, s_row, streams, out_signs)
+            _ => fail WeightsError.Message { message: "$dn_name: expected packed" }
+        }
+        if drot_in > 1 && (i0 % drot_in != 0 || inter_local % drot_in != 0) {
+            fail WeightsError.Message {
+                message: "$dn_name: TP col cut [$i0..$i1] crosses rot_in=$drot_in"
+            }
+        }
+        down_rot_in = drot_in
+        let dn_is_t6: u8 = match dcode.name {
+            .T6 => 1
+            .T4 => 0
+            other => fail WeightsError.Message {
+                message: "$dn_name: unsupported code ${code_name_debug(other)}"
+            }
+        }
+        let dw = dcode.w
+        down_word_off.push(down_streams.len().to_i64())
+        down_is_t6.push(dn_is_t6)
+        down_units.push(dunit)
+
+        let dst_all = read_span_u32(fq, dstreams, dn_name)?
+        let tr: u64 = 0
+        while tr < nt_r_dn {
+            let base = (tr * nt_c_dn + tc_d0) * dw
+            let len = (tc_d1 - tc_d0) * dw
+            append_range(mut down_streams, dst_all.view_of(), base, base + len, dn_name, "down streams")?
+            tr += 1
+        }
+        let dsr = read_span_u16(fq, ds_row, dn_name)?
+        append_range(mut down_srow, dsr.view_of(), 0, dsr.len(), dn_name, "s_row rows")?
+        let dos_span = match dout_signs {
+            .Some(sp) => sp
+            .None => fail WeightsError.Message { message: "$dn_name: missing out_signs" }
+        }
+        let dos = read_span_u32(fq, dos_span, dn_name)?
+        append_range(mut down_out_signs, dos.view_of(), 0, dos.len(), dn_name, "out_signs rows")?
+        let sin_name = match sign_in {
+            .Some(sn) => sn
+            .None => fail WeightsError.Message { message: "$dn_name: missing sign_in" }
+        }
+        let sin = read_signs_u32(fq, sin_name)?
+        append_range(mut down_in_signs, sin.view_of(), i0 / 32, i1 / 32, dn_name, "down sign_in")?
+        e += 1
+    }
+
+    let shared: Option<SharedExpertWeights> = if owned && plan.rank != 0 {
+        .None
+    } else {
+        let sh0: u64 = 0
+        let sh1: u64 = 0
+        if owned {
+            sh0 = 0
+            sh1 = shared_inter
+        } else {
+            let sh_local_split = shared_inter / plan.tp
+            sh0 = plan.rank * sh_local_split
+            sh1 = (plan.rank + 1) * sh_local_split
+        }
+        let sh_local = sh1 - sh0
+        let gate_name = "${p}shared_expert.gate_proj.weight"
+        let up_name = "${p}shared_expert.up_proj.weight"
+        let down_name = "${p}shared_expert.down_proj.weight"
+
+        check_2d(get_tensor(fq, gate_name)?, gate_name, sh1, hidden)?
+        let gate_full = read_exact_bf16(fq, gate_name)?
+        let gate_sub = slice_range(gate_full.view_of(), sh0 * hidden, sh1 * hidden, gate_name, "rows")?
+        let (gate_u8, gate_srow) = quantize_bf16_to_plain8(
+            gate_sub
+            sh_local
+            hidden
+            gu_rot_in
+            .Some(gu_sign_in_host.view_of())
+            false
+            s
+        )?
+        errdefer engine.hip.DevBuf.close(move gate_u8)
+        errdefer engine.hip.DevBuf.close(move gate_srow)
+
+        check_2d(get_tensor(fq, up_name)?, up_name, sh1, hidden)?
+        let up_full = read_exact_bf16(fq, up_name)?
+        let up_sub = slice_range(up_full.view_of(), sh0 * hidden, sh1 * hidden, up_name, "rows")?
+        let (up_u8, up_srow) = quantize_bf16_to_plain8(
+            up_sub
+            sh_local
+            hidden
+            gu_rot_in
+            .Some(gu_sign_in_host.view_of())
+            false
+            s
+        )?
+        errdefer engine.hip.DevBuf.close(move up_u8)
+        errdefer engine.hip.DevBuf.close(move up_srow)
+
+        check_2d(get_tensor(fq, down_name)?, down_name, hidden, shared_inter)?
+        let down_full = read_exact_bf16(fq, down_name)?
+        let down_sub: Vec<u16> = []
+        let r: u64 = 0
+        while r < hidden {
+            append_range(
+                mut down_sub
+                down_full.view_of()
+                r * shared_inter + sh0
+                r * shared_inter + sh1
+                down_name
+                "cols"
+            )?
+            r += 1
+        }
+        let down_rot_in_128 = sh_local % 128 == 0
+        let down_rot = if down_rot_in_128 { 128 } else { 1 }
+        let (down_u8, down_srow) = quantize_bf16_to_plain8(
+            down_sub.view_of()
+            hidden
+            sh_local
+            down_rot
+            .None
+            true
+            s
+        )?
+        errdefer engine.hip.DevBuf.close(move down_u8)
+        errdefer engine.hip.DevBuf.close(move down_srow)
+        let gate_proj = upload_bf16(fq, "${p}shared_expert_gate.weight", s)?
+        errdefer engine.hip.DevBuf.close(move gate_proj)
+        .Some(SharedExpertWeights {
+            inter_local: sh_local
+            gate_u8
+            gate_srow
+            up_u8
+            up_srow
+            down_u8
+            down_srow
+            down_rot_in_128
+            gate_proj
+        })
+    }
+    errdefer close_opt_shared_expert(move shared)
+
+    let router = upload_bf16(fq, "${p}gate.weight", s)?
+    errdefer engine.hip.DevBuf.close(move router)
+
+    let gu_streams_db = engine.hip.DevBuf.from_slice(gu_streams.view_of(), s)
+    let gu_word_off_db = engine.hip.DevBuf.from_slice(gu_word_off.view_of(), s)
+    let gu_is_t6_db = engine.hip.DevBuf.from_slice(gu_is_t6.view_of(), s)
+    let gu_srow_db = engine.hip.DevBuf.from_slice(gu_srow.view_of(), s)
+    let gu_units_db = engine.hip.DevBuf.from_slice(gu_units.view_of(), s)
+    let gu_out_signs_db = engine.hip.DevBuf.from_slice(gu_out_signs.view_of(), s)
+    let down_in_signs_db = engine.hip.DevBuf.from_slice(down_in_signs.view_of(), s)
+    let down_streams_db = engine.hip.DevBuf.from_slice(down_streams.view_of(), s)
+    let down_word_off_db = engine.hip.DevBuf.from_slice(down_word_off.view_of(), s)
+    let down_is_t6_db = engine.hip.DevBuf.from_slice(down_is_t6.view_of(), s)
+    let down_srow_db = engine.hip.DevBuf.from_slice(down_srow.view_of(), s)
+    let down_units_db = engine.hip.DevBuf.from_slice(down_units.view_of(), s)
+    let down_out_signs_db = engine.hip.DevBuf.from_slice(down_out_signs.view_of(), s)
+
+    MoeWeights {
+        router
+        expert_offset: plan.expert_start
+        n_local_experts: n_local
+        inter_local
+        gu_rot_in
+        down_rot_in
+        gu_sign_in
+        gu_streams: gu_streams_db
+        gu_word_off: gu_word_off_db
+        gu_is_t6: gu_is_t6_db
+        gu_srow: gu_srow_db
+        gu_units: gu_units_db
+        gu_out_signs: gu_out_signs_db
+        down_in_signs: down_in_signs_db
+        down_streams: down_streams_db
+        down_word_off: down_word_off_db
+        down_is_t6: down_is_t6_db
+        down_srow: down_srow_db
+        down_units: down_units_db
+        down_out_signs: down_out_signs_db
+        shared
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PLE (per-layer embedding) shard loading: VRAM shards and the host-mapped table.
+// ---------------------------------------------------------------------------
+
+pub fn load_ple_host_table(
+    fq: engine.fitq.Fitq,
+    prefix: str,
+    ple: engine.qwen.geom.PleConfig,
+) -> PleHostTable
+    needs { std.sys.Fs, engine.hip.HipRt, std.Unsafe }
+    fails { WeightsError }
+{
+    let base = "${prefix}layers.${ple.layer}.ple."
+    let streams: Vec<engine.hip.HostMappedBuf<u32>> = []
+    errdefer close_host_mapped_u32(move streams)
+    let scales: Vec<engine.hip.HostMappedBuf<u16>> = []
+    errdefer close_host_mapped_u16(move scales)
+    let unit: f32 = 0.0
+    let sh: u64 = 0
+    while sh < ple.n_shards {
+        let name = "${base}ple_embedding.ngram_embedding.shard_${sh}.weight"
+        let rec = get_tensor(fq, name)?
+        let kind = rec.kind.clone()
+        let (code, u, scale_span, streams_span) = match kind {
+            .PackedRow { code, unit, scale, streams, .. } => (code, unit, scale, streams)
+            _ => fail WeightsError.Message { message: "$name: expected packedrow" }
+        }
+        if code_name_debug(code.name) != "T4" {
+            fail WeightsError.Message {
+                message: "$name: expected t4, got ${code_name_debug(code.name)}"
+            }
+        }
+        unit = u
+        let st_host = read_span_u32(fq, streams_span, name)?
+        let sc_host = read_span_u16(fq, scale_span, name)?
+        let hst = match try engine.hip.HostMappedBuf.from_slice(st_host.view_of()) {
+            .Ok(x) => x
+            .Err(e) => fail WeightsError.Hip { error: e }
+        }
+        errdefer engine.hip.HostMappedBuf.close(move hst)
+        let hsc = match try engine.hip.HostMappedBuf.from_slice(sc_host.view_of()) {
+            .Ok(x) => x
+            .Err(e) => fail WeightsError.Hip { error: e }
+        }
+        errdefer engine.hip.HostMappedBuf.close(move hsc)
+        streams.push(move hst)
+        scales.push(move hsc)
+        sh += 1
+    }
+    PleHostTable { unit, streams, scales }
+}
+
+priv fn close_host_mapped_u32(move v: Vec<engine.hip.HostMappedBuf<u32>>) needs { engine.hip.HipRt } {
+    for b in move v {
+        engine.hip.HostMappedBuf.close(move b)
+    }
+}
+
+priv fn close_host_mapped_u16(move v: Vec<engine.hip.HostMappedBuf<u16>>) needs { engine.hip.HipRt } {
+    for b in move v {
+        engine.hip.HostMappedBuf.close(move b)
+    }
+}
+
+priv struct PleHostData {
+    stream_ptrs: Vec<u64>
+    scale_ptrs: Vec<u64>
+    unit: f32
+}
+
+priv struct PleBuilt {
+    shard_base: u64
+    n_local_shards: u64
+    needs_allreduce: bool
+    unit: f32
+    storage: PleStorage
+    st_ptrs: Vec<u64>
+    sc_ptrs: Vec<u64>
+}
+
+priv fn make_host_data(table: PleHostTable) -> PleHostData needs { engine.hip.HipRt, std.Unsafe } fails { WeightsError } {
+    let stream_ptrs: Vec<u64> = []
+    let i: u64 = 0
+    while i < table.streams.len() {
+        let p = match try engine.hip.HostMappedBuf.dev_ptr(table.streams[i]) {
+            .Ok(x) => x
+            .Err(e) => fail WeightsError.Hip { error: e }
+        }
+        stream_ptrs.push(std.ffi.Ptr.raw(p))
+        i += 1
+    }
+    let scale_ptrs: Vec<u64> = []
+    let j: u64 = 0
+    while j < table.scales.len() {
+        let p = match try engine.hip.HostMappedBuf.dev_ptr(table.scales[j]) {
+            .Ok(x) => x
+            .Err(e) => fail WeightsError.Hip { error: e }
+        }
+        scale_ptrs.push(std.ffi.Ptr.raw(p))
+        j += 1
+    }
+    PleHostData { stream_ptrs, scale_ptrs, unit: table.unit }
+}
+
+priv fn empty_host_data() -> PleHostData {
+    PleHostData { stream_ptrs: Vec.new<u64>(), scale_ptrs: Vec.new<u64>(), unit: 0.0 }
+}
+
+priv fn close_opt_host_table(move o: Option<PleHostTable>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(t) => PleHostTable.close(move t)
+        .None => {}
+    }
+}
+
+priv fn load_ple(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    ple: engine.qwen.geom.PleConfig,
+    plan: engine.qwen.geom.ShardPlan,
+    host_data: PleHostData,
+    move host_owner: Option<PleHostTable>,
+    s: engine.hip.Stream,
+) -> PleWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let base = "${geom.tensor_prefix}layers.${ple.layer}.ple."
+    let built = match ple.placement {
+        .HostMapped => {
+            if host_data.stream_ptrs.len() == 0 && ple.n_shards != 0 {
+                close_opt_host_table(move host_owner)
+                fail WeightsError.Message { message: "missing shared PleHostTable" }
+            }
+            let sp: Vec<u64> = []
+            let cp: Vec<u64> = []
+            let sh: u64 = 0
+            while sh < ple.n_shards {
+                sp.push(host_data.stream_ptrs[sh])
+                cp.push(host_data.scale_ptrs[sh])
+                sh += 1
+            }
+            let unit = host_data.unit
+            let n_shards = ple.n_shards
+            PleBuilt {
+                shard_base: 0
+                n_local_shards: n_shards
+                needs_allreduce: false
+                unit
+                storage: PleStorage.HostMapped { _table: host_owner }
+                st_ptrs: sp
+                sc_ptrs: cp
+            }
+        }
+        .Vram => {
+            close_opt_host_table(move host_owner)
+            let shard_base = plan.ple_shard_start
+            let n_local = plan.ple_shard_end - plan.ple_shard_start
+            let streams: Vec<engine.hip.DevBuf<u32>> = []
+            errdefer close_devbufs_u32(move streams)
+            let scales: Vec<engine.hip.DevBuf<u16>> = []
+            errdefer close_devbufs_u16(move scales)
+            let sp: Vec<u64> = []
+            let cp: Vec<u64> = []
+            let unit: f32 = 0.0
+            let sh = shard_base
+            while sh < shard_base + n_local {
+                let name = "${base}ple_embedding.ngram_embedding.shard_${sh}.weight"
+                let rec = get_tensor(fq, name)?
+                let kind = rec.kind.clone()
+                let (code, u, scale_span, streams_span) = match kind {
+                    .PackedRow { code, unit, scale, streams, .. } => (code, unit, scale, streams)
+                    _ => fail WeightsError.Message { message: "$name: expected packedrow" }
+                }
+                if code_name_debug(code.name) != "T4" {
+                    fail WeightsError.Message {
+                        message: "$name: expected t4, got ${code_name_debug(code.name)}"
+                    }
+                }
+                unit = u
+                let st_host = read_span_u32(fq, streams_span, name)?
+                let sc_host = read_span_u16(fq, scale_span, name)?
+                let db_st = engine.hip.DevBuf.from_slice(st_host.view_of(), s)
+                errdefer engine.hip.DevBuf.close(move db_st)
+                let db_sc = engine.hip.DevBuf.from_slice(sc_host.view_of(), s)
+                errdefer engine.hip.DevBuf.close(move db_sc)
+                sp.push(std.ffi.MutPtr.raw(engine.hip.DevBuf.ptr(db_st)))
+                cp.push(std.ffi.MutPtr.raw(engine.hip.DevBuf.ptr(db_sc)))
+                streams.push(move db_st)
+                scales.push(move db_sc)
+                sh += 1
+            }
+            PleBuilt {
+                shard_base
+                n_local_shards: n_local
+                needs_allreduce: plan.tp > 1
+                unit
+                storage: PleStorage.Vram { _streams: streams, _scales: scales }
+                st_ptrs: sp
+                sc_ptrs: cp
+            }
+        }
+    }
+    let PleBuilt {
+        shard_base
+        n_local_shards
+        needs_allreduce
+        unit
+        storage
+        st_ptrs
+        sc_ptrs
+    } = built
+    errdefer PleStorage.close(move storage)
+
+    let shard_streams_ptrs = engine.hip.DevBuf.from_slice(st_ptrs.view_of(), s)
+    errdefer engine.hip.DevBuf.close(move shard_streams_ptrs)
+    let shard_scales_ptrs = engine.hip.DevBuf.from_slice(sc_ptrs.view_of(), s)
+    errdefer engine.hip.DevBuf.close(move shard_scales_ptrs)
+    let key_proj = load_plain8_full(fq, "${base}key_proj.weight", true, true, s)?
+    errdefer Plain8Dev.close(move key_proj)
+    let value_proj = load_plain8_full(fq, "${base}value_proj.weight", false, true, s)?
+    errdefer Plain8Dev.close(move value_proj)
+    let norm_key = upload_bf16(fq, "${base}norm_key.weight", s)?
+    errdefer engine.hip.DevBuf.close(move norm_key)
+    let norm_query = upload_bf16(fq, "${base}norm_query.weight", s)?
+    errdefer engine.hip.DevBuf.close(move norm_query)
+    let norm_conv = upload_bf16(fq, "${base}norm_conv.weight", s)?
+    errdefer engine.hip.DevBuf.close(move norm_conv)
+    let conv1d = upload_bf16(fq, "${base}conv1d.weight", s)?
+    errdefer engine.hip.DevBuf.close(move conv1d)
+    PleWeights {
+        shard_base
+        n_local_shards
+        needs_allreduce
+        unit
+        _storage: storage
+        shard_streams_ptrs
+        shard_scales_ptrs
+        key_proj
+        value_proj
+        norm_key
+        norm_query
+        norm_conv
+        conv1d
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in 1-layer MTP block (Rust `mtp.rs`).
+// ---------------------------------------------------------------------------
+
+priv fn attn_kind_debug(a: engine.qwen.geom.AttnKind) -> str {
+    match a {
+        .DenseGqa => "DenseGqa"
+        .Qsa { budget, idx_hq, idx_dim, idx_group } =>
+            "Qsa { budget: $budget, idx_hq: $idx_hq, idx_dim: $idx_dim, idx_group: $idx_group }"
+    }
+}
+
+priv fn ffn_kind_debug(f: engine.qwen.geom.FfnKind) -> str {
+    match f {
+        .Moe { n_experts, top_k, moe_inter, shared_inter } =>
+            "Moe { n_experts: $n_experts, top_k: $top_k, moe_inter: $moe_inter, shared_inter: $shared_inter }"
+        .DenseSwiGlu { inter } => "DenseSwiGlu { inter: $inter }"
+    }
+}
+
+@derive(Copy)
+priv struct MtpShapes {
+    hidden: u64
+    head_dim: u64
+    q_rows: u64
+    kv_rows: u64
+    o_cols: u64
+    inter: u64
+}
+
+priv fn mtp_shapes(geom: engine.qwen.geom.QwenGeom) -> MtpShapes fails { WeightsError } {
+    if geom.attn != engine.qwen.geom.AttnKind.DenseGqa {
+        fail WeightsError.Message {
+            message: "built-in mtp block requires dense GQA attention, target has ${attn_kind_debug(geom.attn)}"
+        }
+    }
+    let inter: u64 = match geom.ffn {
+        .DenseSwiGlu { inter } => inter
+        .Moe { .. } => fail WeightsError.Message {
+            message: "built-in mtp block requires a dense SwiGLU mlp, target has ${ffn_kind_debug(geom.ffn)}"
+        }
+    }
+    let head_dim = geom.head_dim
+    let q_rows = checked_mul_u64(geom.hq, 2 * head_dim, "mtp q_proj row count overflows")?
+    let kv_rows = checked_mul_u64(geom.hkv, head_dim, "mtp kv_proj row count overflows")?
+    let o_cols = checked_mul_u64(geom.hq, head_dim, "mtp o_proj column count overflows")?
+    MtpShapes { hidden: geom.hidden, head_dim, q_rows, kv_rows, o_cols, inter }
+}
+
+priv fn shape_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn expect_exact_bf16(
+    fq: engine.fitq.Fitq,
+    name: str,
+    want_shape: [u64],
+) -> () fails { WeightsError } {
+    let rec = get_tensor(fq, name)?
+    if !shape_eq(rec.shape.view_of(), want_shape) {
+        fail WeightsError.Message {
+            message: "$name: shape ${shape_debug(rec.shape)} != ${shape_debug(want_shape)}"
+        }
+    }
+    let (dtype, data) = match rec.kind.clone() {
+        .Exact { dtype, data } => (dtype, data)
+        _ => fail WeightsError.Message { message: "$name: expected exact BF16" }
+    }
+    if dtype != "BF16" {
+        fail WeightsError.Message { message: "$name: expected BF16, got $dtype" }
+    }
+    let elems: u64 = 1
+    for d in want_shape {
+        elems = checked_mul_u64(
+            elems
+            d
+            "$name: shape ${shape_debug(want_shape)} overflows"
+        )?
+    }
+    let bytes = checked_mul_u64(elems, 2, "$name: byte length overflows")?
+    if data.len != bytes {
+        fail WeightsError.Message {
+            message: "$name: exact payload holds ${data.len} bytes, expected $bytes for ${shape_debug(want_shape)}"
+        }
+    }
+}
+
+priv fn expect_span_len(
+    name: str,
+    part: str,
+    span: engine.fitq.Span,
+    want: u64,
+) -> () fails { WeightsError } {
+    if span.len != want {
+        fail WeightsError.Message {
+            message: "$name: $part holds ${span.len} bytes, expected $want"
+        }
+    }
+}
+
+priv fn expect_signs(
+    fq: engine.fitq.Fitq,
+    proj: str,
+    sign_name: str,
+    cols: u64,
+) -> () fails { WeightsError } {
+    let rec = match try get_tensor(fq, sign_name) {
+        .Ok(r) => r
+        .Err(e) => fail WeightsError.Message { message: "$proj: ${e.format()}" }
+    }
+    let bits = match rec.kind.clone() {
+        .Signs { bits, .. } => bits
+        _ => fail WeightsError.Message {
+            message: "$sign_name: expected signs record for $proj"
+        }
+    }
+    let need = checked_mul_u64(cols / 32, 4, "$sign_name: sign byte length overflows")?
+    if bits.len != need {
+        fail WeightsError.Message {
+            message: "$proj: sign_in \"$sign_name\" holds ${bits.len} bytes, expected $need for cols=$cols"
+        }
+    }
+}
+
+priv fn check_quant_parts(
+    fq: engine.fitq.Fitq,
+    name: str,
+    rows: u64,
+    cols: u64,
+    rot_in: u64,
+    rot_out: u64,
+    sign_in: Option<str>,
+    s_row: engine.fitq.Span,
+    out_signs: Option<engine.fitq.Span>,
+) -> () fails { WeightsError } {
+    validate_quant_rot(name, rows, cols, rot_in, rot_out, out_signs is .Some(_))?
+    let s_row_bytes = checked_mul_u64(rows, 2, "$name: s_row size overflows")?
+    expect_span_len(name, "s_row", s_row, s_row_bytes)?
+    match out_signs {
+        .Some(sp) => {
+            let os_bytes = checked_mul_u64(rows / 32, 4, "$name: out_signs size overflows")?
+            expect_span_len(name, "out_signs", sp, os_bytes)?
+        }
+        .None => {}
+    }
+    if rot_in > 1 {
+        let sn = match sign_in {
+            .Some(s) => s
+            .None => fail WeightsError.Message {
+                message: "$name: rot_in=$rot_in requires sign_in"
+            }
+        }
+        expect_signs(fq, name, sn, cols)?
+    }
+}
+
+priv fn expect_proj(
+    fq: engine.fitq.Fitq,
+    name: str,
+    want_rows: u64,
+    want_cols: u64,
+) -> () fails { WeightsError } {
+    let rec = get_tensor(fq, name)?
+    if rec.shape.len() != 2 || rec.shape[0] != want_rows || rec.shape[1] != want_cols {
+        fail WeightsError.Message {
+            message: "$name: shape ${shape_debug(rec.shape)} != [$want_rows, $want_cols]"
+        }
+    }
+    let kind = rec.kind.clone()
+    match kind {
+        .Exact { dtype, data } => {
+            if dtype != "BF16" {
+                fail WeightsError.Message { message: "$name: expected BF16, got $dtype" }
+            }
+            let elems = checked_mul_u64(
+                want_rows
+                want_cols
+                "$name: shape [$want_rows, $want_cols] overflows"
+            )?
+            let bytes = checked_mul_u64(elems, 2, "$name: byte length overflows")?
+            if data.len != bytes {
+                fail WeightsError.Message {
+                    message: "$name: exact payload holds ${data.len} bytes, expected $bytes"
+                }
+            }
+        }
+        .Packed { code, rot_in, rot_out, sign_in, s_row, streams, out_signs, .. } => {
+            let cn = code_name_debug(code.name)
+            if cn != "T4" && cn != "T6" {
+                fail WeightsError.Message {
+                    message: "$name: unsupported packed code $cn (engine supports T4 and T6)"
+                }
+            }
+            check_quant_parts(
+                fq
+                name
+                want_rows
+                want_cols
+                rot_in
+                rot_out
+                sign_in
+                s_row
+                out_signs
+            )?
+            let row_words = checked_mul_u64(want_cols / 16, code.w, "$name: packed row_words overflows")?
+            let words = checked_mul_u64(want_rows / 16, row_words, "$name: packed streams size overflows")?
+            let bytes = checked_mul_u64(words, 4, "$name: packed byte size overflows")?
+            if streams.len != bytes {
+                fail WeightsError.Message {
+                    message: "$name: packed streams hold ${streams.len} bytes, expected $bytes"
+                }
+            }
+        }
+        .Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } => {
+            check_quant_parts(
+                fq
+                name
+                want_rows
+                want_cols
+                rot_in
+                rot_out
+                sign_in
+                s_row
+                out_signs
+            )?
+            let bytes = checked_mul_u64(want_rows, want_cols, "$name: u8 body size overflows")?
+            if u8_part.len != bytes {
+                fail WeightsError.Message {
+                    message: "$name: u8 body holds ${u8_part.len} bytes, expected $bytes"
+                }
+            }
+        }
+        _ => fail WeightsError.Message {
+            message: "$name: expected exact BF16, plain8, or packed T4/T6"
+        }
+    }
+}
+
+priv fn find_mtp_prefix_first(fq: engine.fitq.Fitq) -> Option<str> {
+    let found: bool = false
+    let best: str = ""
+    for t in fq.tensors {
+        if t.name.starts_with(MTP_ROOT) {
+            if !found || t.name < best {
+                best = t.name.clone()
+                found = true
+            }
+        }
+    }
+    if found {
+        .Some(best)
+    } else {
+        .None
+    }
+}
+
+priv fn fitq_meta(fq: engine.fitq.Fitq) -> std.json.Value needs { std.sys.Fs } fails { WeightsError } {
+    let h_len = fq.payload_offset - 16
+    let fd = match try std.sys.Fs.open(fq.path, std.sys.OpenHow.Read) {
+        .Ok(f) => f
+        .Err(_) => fail WeightsError.Message { message: "open ${fq.path}: I/O error" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = match try std.sys.Fs.read_exact_at(fd, 16, h_len) {
+        .Ok(v) => v
+        .Err(_) => fail WeightsError.Message { message: "read header: I/O error" }
+    }
+    let n = raw.len()
+    while n > 0 && raw[n - 1] == ' ' {
+        n -= 1
+    }
+    let header = match try std.json.Value.parse_bytes(raw.view_of()[0..n]) {
+        .Ok(v) => v
+        .Err(e) => fail WeightsError.Message { message: "header JSON: ${e.format()}" }
+    }
+    match try std.json.Value.get(header, "meta") {
+        .Ok(v) => v
+        .Err(_) => fail WeightsError.Message { message: "missing meta" }
+    }
+}
+
+/// Validate the built-in MTP block if the checkpoint carries one. Returns `.None` when no
+/// `mtp.*` tensors are present, so checkpoints without an MTP block keep loading unchanged.
+pub fn validate_mtp(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+) -> Option<()> needs { std.sys.Fs } fails { WeightsError } {
+    if !fitq_has(fq, MTP_PROBE) {
+        match find_mtp_prefix_first(fq) {
+            .Some(other) => fail WeightsError.Message {
+                message: "checkpoint has mtp tensor \"$other\" but not \"$MTP_PROBE\": incomplete built-in mtp block"
+            }
+            .None => {}
+        }
+        return .None
+    }
+    let shapes = mtp_shapes(geom)?
+    let target = match geom.target_anchor.clone() {
+        .Some(t) => t
+        .None => fail WeightsError.Message {
+            message: "target geometry carries no config.json anchor, cannot verify the built-in mtp block"
+        }
+    }
+    let meta = fitq_meta(fq)?
+    let origin = fq.path.clone()
+    let declared = match try engine.qwen.geom.declared_anchor(meta, ["model"], origin) {
+        .Ok(a) => a
+        .Err(e) => fail WeightsError.Geom { error: e }
+    }
+    match try engine.qwen.geom.require_matching_anchor("built-in mtp block", declared, target) {
+        .Ok(_) => {}
+        .Err(e) => fail WeightsError.Geom { error: e }
+    }
+
+    let fc_cols = checked_mul_u64(shapes.hidden, 2, "mtp fc column count overflows")?
+    expect_exact_bf16(fq, "${MTP_ROOT}pre_fc_norm_embedding.weight", [shapes.hidden])?
+    expect_exact_bf16(fq, "${MTP_ROOT}pre_fc_norm_hidden.weight", [shapes.hidden])?
+    expect_proj(fq, MTP_PROBE, shapes.hidden, fc_cols)?
+    expect_exact_bf16(fq, "${MTP_LAYER}input_layernorm.weight", [shapes.hidden])?
+    expect_proj(fq, "${MTP_LAYER}self_attn.q_proj.weight", shapes.q_rows, shapes.hidden)?
+    expect_proj(fq, "${MTP_LAYER}self_attn.k_proj.weight", shapes.kv_rows, shapes.hidden)?
+    expect_proj(fq, "${MTP_LAYER}self_attn.v_proj.weight", shapes.kv_rows, shapes.hidden)?
+    expect_proj(fq, "${MTP_LAYER}self_attn.o_proj.weight", shapes.hidden, shapes.o_cols)?
+    expect_exact_bf16(fq, "${MTP_LAYER}self_attn.q_norm.weight", [shapes.head_dim])?
+    expect_exact_bf16(fq, "${MTP_LAYER}self_attn.k_norm.weight", [shapes.head_dim])?
+    expect_exact_bf16(fq, "${MTP_LAYER}post_attention_layernorm.weight", [shapes.hidden])?
+    expect_proj(fq, "${MTP_LAYER}mlp.gate_proj.weight", shapes.inter, shapes.hidden)?
+    expect_proj(fq, "${MTP_LAYER}mlp.up_proj.weight", shapes.inter, shapes.hidden)?
+    expect_proj(fq, "${MTP_LAYER}mlp.down_proj.weight", shapes.hidden, shapes.inter)?
+    expect_exact_bf16(fq, "${MTP_ROOT}norm.weight", [shapes.hidden])?
+    .Some(())
+}
+
+/// Load this rank's shard of the built-in MTP block, if the checkpoint carries one.
+pub fn load_mtp_block(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    plan: engine.qwen.geom.ShardPlan,
+    s: engine.hip.Stream,
+) -> Option<MtpBlock>
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let validated = validate_mtp(fq, geom)?
+    if validated.is_none() {
+        return .None
+    }
+    let fc_cols = checked_mul_u64(geom.hidden, 2, "mtp fc column count overflows")?
+    let fc = load_proj_rows(fq, MTP_PROBE, [(0, geom.hidden)], fc_cols, true, s)?
+    errdefer ProjDev.close(move fc)
+    let pre_fc_norm_embedding = upload_bf16(fq, "${MTP_ROOT}pre_fc_norm_embedding.weight", s)?
+    errdefer engine.hip.DevBuf.close(move pre_fc_norm_embedding)
+    let pre_fc_norm_hidden = upload_bf16(fq, "${MTP_ROOT}pre_fc_norm_hidden.weight", s)?
+    errdefer engine.hip.DevBuf.close(move pre_fc_norm_hidden)
+    let input_layernorm = upload_bf16(fq, "${MTP_LAYER}input_layernorm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move input_layernorm)
+    let attn = load_full_attn(fq, "${MTP_LAYER}self_attn.", geom, plan, s)?
+    errdefer FullAttnWeights.close(move attn)
+    let post_attention_layernorm = upload_bf16(
+        fq
+        "${MTP_LAYER}post_attention_layernorm.weight"
+        s
+    )?
+    errdefer engine.hip.DevBuf.close(move post_attention_layernorm)
+    let mlp = load_dense_swiglu(fq, "${MTP_LAYER}mlp.", geom, plan, s)?
+    errdefer DenseSwiGluWeights.close(move mlp)
+    let norm = upload_bf16(fq, "${MTP_ROOT}norm.weight", s)?
+    errdefer engine.hip.DevBuf.close(move norm)
+    let layer = MtpLayerWeights { input_layernorm, attn, post_attention_layernorm, mlp }
+    errdefer MtpLayerWeights.close(move layer)
+    .Some(MtpBlock { fc, pre_fc_norm_embedding, pre_fc_norm_hidden, layer, norm })
+}
+
+priv fn close_layers(move layers: Vec<LayerWeights>) needs { engine.hip.HipRt } {
+    for l in move layers {
+        LayerWeights.close(move l)
+    }
+}
+
+priv fn close_opt_ple(move o: Option<PleWeights>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(p) => PleWeights.close(move p)
+        .None => {}
+    }
+}
+
+priv fn close_opt_mtp(move o: Option<MtpBlock>) needs { engine.hip.HipRt } {
+    match move o {
+        .Some(m) => MtpBlock.close(move m)
+        .None => {}
+    }
+}
+
+priv fn load_one_rank(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    plan: engine.qwen.geom.ShardPlan,
+    host_data: PleHostData,
+    move host_owner: Option<PleHostTable>,
+    s: engine.hip.Stream,
+) -> QwenRankWeights
+    needs { std.sys.Fs, engine.hip.HipRt }
+    fails { WeightsError }
+{
+    let p = geom.tensor_prefix
+    let emb_name = "${p}embed_tokens.weight"
+    let emb_rec = get_tensor(fq, emb_name)?
+    let (scale_span, u8_span) = match emb_rec.kind.clone() {
+        .Int8Row { scale, u8_part } => (scale, u8_part)
+        _ => fail WeightsError.Message { message: "embed_tokens: expected int8row" }
+    }
+    let embed_u8_host = read_span_raw(fq, u8_span, "embed u8")?
+    let embed_scale_host = read_span_u16(fq, scale_span, "embed scale")?
+    let embed_u8 = engine.hip.DevBuf.from_slice(embed_u8_host.view_of(), s)
+    errdefer engine.hip.DevBuf.close(move embed_u8)
+    let embed_scale = engine.hip.DevBuf.from_slice(embed_scale_host.view_of(), s)
+    errdefer engine.hip.DevBuf.close(move embed_scale)
+
+    let layers: Vec<LayerWeights> = []
+    errdefer close_layers(move layers)
+    let l: u64 = 0
+    while l < geom.n_layers {
+        let lp = "${p}layers.${l}."
+        let ple: Option<PleWeights> = match geom.ple {
+            .Some(pc) => if pc.layer == l {
+                let owner = std.mem.replace(mut host_owner, Option.None)
+                .Some(load_ple(fq, geom, pc, plan, host_data, move owner, s)?)
+            } else {
+                .None
+            }
+            .None => .None
+        }
+        errdefer close_opt_ple(move ple)
+        let attn_res: ResidualWeights = match geom.residual {
+            .HyperConn4 { .. } =>
+                ResidualWeights.HyperConn(load_hc(fq, "${lp}attn_hyper_connection.", s)?)
+            .RmsNorm =>
+                ResidualWeights.RmsNorm(upload_bf16(fq, "${lp}input_layernorm.weight", s)?)
+        }
+        errdefer ResidualWeights.close(move attn_res)
+        let attn: AttnWeights = if geom.is_full_attn(l) {
+            AttnWeights.Full(load_full_attn(fq, "${lp}self_attn.", geom, plan, s)?)
+        } else {
+            AttnWeights.Gdn(load_gdn(fq, l, geom, plan, s)?)
+        }
+        errdefer AttnWeights.close(move attn)
+        let mlp_res: ResidualWeights = match geom.residual {
+            .HyperConn4 { .. } =>
+                ResidualWeights.HyperConn(load_hc(fq, "${lp}mlp_hyper_connection.", s)?)
+            .RmsNorm => ResidualWeights.RmsNorm(
+                upload_bf16(fq, "${lp}post_attention_layernorm.weight", s)?
+            )
+        }
+        errdefer ResidualWeights.close(move mlp_res)
+        let ffn: FfnWeights = match geom.ffn {
+            .Moe { .. } => FfnWeights.Moe(load_moe(fq, l, geom, plan, s)?)
+            .DenseSwiGlu { .. } => FfnWeights.DenseSwiGlu(
+                load_dense_swiglu(fq, "${lp}mlp.", geom, plan, s)?
+            )
+        }
+        errdefer FfnWeights.close(move ffn)
+        layers.push(LayerWeights { ple, attn_res, attn, mlp_res, ffn })
+        l += 1
+    }
+
+    let final_norm: FinalNormWeights = match geom.residual {
+        .HyperConn4 { .. } => {
+            let fhc = "${p}hyper_connection_mixer."
+            let hc_norm = upload_bf16(fq, "${fhc}hc_norm.weight", s)?
+            errdefer engine.hip.DevBuf.close(move hc_norm)
+            let w_down = upload_bf16(fq, "${fhc}input_mix_weight_down.weight", s)?
+            errdefer engine.hip.DevBuf.close(move w_down)
+            let w_up = upload_bf16(fq, "${fhc}input_mix_weight_up.weight", s)?
+            errdefer engine.hip.DevBuf.close(move w_up)
+            FinalNormWeights.HyperConn(FinalHcWeights { hc_norm, w_down, w_up })
+        }
+        .RmsNorm => FinalNormWeights.RmsNorm(upload_bf16(fq, "${p}norm.weight", s)?)
+    }
+    errdefer FinalNormWeights.close(move final_norm)
+
+    let vocab0 = plan.vocab_start
+    let vocab_n = plan.vocab_len()
+    let lm_head = load_proj_rows(
+        fq
+        "lm_head.weight"
+        [(vocab0, vocab0 + vocab_n)]
+        geom.hidden
+        true
+        s
+    )?
+    errdefer ProjDev.close(move lm_head)
+    let mtp = load_mtp_block(fq, geom, plan, s)?
+    errdefer close_opt_mtp(move mtp)
+
+    QwenRankWeights {
+        vocab0
+        vocab_n
+        embed_u8
+        embed_scale
+        layers
+        final_norm
+        lm_head
+        mtp
+    }
+}
+
+pub fn close_loaded_ranks(
+    move ranks: Vec<(u64, engine.hip.Stream, QwenRankWeights)>,
+) needs { engine.hip.HipRt, std.Unsafe } {
+    for item in move ranks {
+        let (dev, s, w) = item
+        engine.hip.set_device(dev)
+        QwenRankWeights.close(move w)
+        engine.hip.stream_destroy(s)
+    }
+}
+
+pub fn load_all_ranks(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    plans: [engine.qwen.geom.ShardPlan],
+    devs: [u64],
+) -> Vec<(u64, engine.hip.Stream, QwenRankWeights)>
+    needs { engine.hip.HipRt, std.sys.Fs, std.Unsafe }
+    fails { WeightsError }
+{
+    if devs.len() == 0 || devs.len() != plans.len() {
+        fail WeightsError.Message { message: "device/plan count mismatch" }
+    }
+    let tp = devs.len()
+    match try geom.validate_tp(fq, tp, plans) {
+        .Ok(_) => {}
+        .Err(e) => fail WeightsError.Geom { error: e }
+    }
+    let _ = validate_mtp(fq, geom)?
+
+    let host_pc: Option<engine.qwen.geom.PleConfig> = match geom.ple {
+        .Some(pc) => if pc.placement == engine.qwen.geom.PlePlacement.HostMapped {
+            .Some(pc)
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let host_table_slot: Option<PleHostTable> = .None
+    let host_data: PleHostData = if host_pc is .Some(pc) {
+        let table = load_ple_host_table(fq, geom.tensor_prefix, pc)?
+        let d = make_host_data(table)?
+        host_table_slot = .Some(table)
+        d
+    } else {
+        empty_host_data()
+    }
+    errdefer close_opt_host_table(move host_table_slot)
+
+    let loaded: Vec<(u64, engine.hip.Stream, QwenRankWeights)> = []
+    errdefer close_loaded_ranks(move loaded)
+    let r: u64 = 0
+    while r < devs.len() {
+        let dev = devs[r]
+        engine.hip.set_device(dev)
+        let s = engine.hip.stream_create()
+        let owner = std.mem.replace(mut host_table_slot, Option.None)
+        match try load_one_rank(fq, geom, plans[r], host_data, move owner, s) {
+            .Ok(w) => {
+                engine.hip.sync(s)
+                loaded.push((dev, s, w))
+            }
+            .Err(e) => {
+                engine.hip.stream_destroy(s)
+                fail e
+            }
+        }
+        r += 1
+    }
+    loaded
+}
+
+priv fn bytes_opt_dev_u32(o: Option<engine.hip.DevBuf<u32>>) -> u64 {
+    match o {
+        .Some(b) => engine.hip.DevBuf.len(b) * 4
+        .None => 0
+    }
+}
+
+priv fn bytes_proj_dev(p: ProjDev) -> u64 {
+    match p {
+        .Exact(w) => engine.hip.DevBuf.len(w.w) * 2
+        .Plain8(w) => bytes_plain8_dev(w)
+        .Packed(w) => engine.hip.DevBuf.len(w.streams) * 4
+            + engine.hip.DevBuf.len(w.s_row) * 2
+            + bytes_opt_dev_u32(w.sign_in)
+            + bytes_opt_dev_u32(w.out_signs)
+    }
+}
+
+priv fn bytes_plain8_dev(w: Plain8Dev) -> u64 {
+    engine.hip.DevBuf.len(w.u8_w)
+        + engine.hip.DevBuf.len(w.s_row) * 2
+        + bytes_opt_dev_u32(w.sign_in)
+        + bytes_opt_dev_u32(w.out_signs)
+}
+
+priv fn bytes_paired_dev(p: PairedProj) -> u64 {
+    match p {
+        .Concat(inner) => bytes_proj_dev(inner)
+        .Split { first, second } => bytes_proj_dev(first) + bytes_proj_dev(second)
+    }
+}
+
+priv fn bytes_hc_dev(w: HcWeights) -> u64 {
+    engine.hip.DevBuf.len(w.hc_norm) * 2
+        + bytes_plain8_dev(w.w_down)
+        + engine.hip.DevBuf.len(w.w_down_tiled)
+        + bytes_plain8_dev(w.w_up)
+        + engine.hip.DevBuf.len(w.w_up_tiled)
+        + engine.hip.DevBuf.len(w.w_inject) * 2
+}
+
+priv fn bytes_residual_dev(w: ResidualWeights) -> u64 {
+    match w {
+        .HyperConn(hc) => bytes_hc_dev(hc)
+        .RmsNorm(n) => engine.hip.DevBuf.len(n) * 2
+    }
+}
+
+priv fn bytes_final_norm_dev(w: FinalNormWeights) -> u64 {
+    match w {
+        .HyperConn(f) => (engine.hip.DevBuf.len(f.hc_norm)
+            + engine.hip.DevBuf.len(f.w_down)
+            + engine.hip.DevBuf.len(f.w_up)) * 2
+        .RmsNorm(n) => engine.hip.DevBuf.len(n) * 2
+    }
+}
+
+priv fn bytes_gdn_dev(w: GdnWeights) -> u64 {
+    bytes_proj_dev(w.in_proj_qkvz)
+        + (engine.hip.DevBuf.len(w.in_proj_ab)
+            + engine.hip.DevBuf.len(w.conv1d)
+            + engine.hip.DevBuf.len(w.a_log)
+            + engine.hip.DevBuf.len(w.dt_bias)
+            + engine.hip.DevBuf.len(w.norm_w)) * 2
+        + bytes_proj_dev(w.out_proj)
+}
+
+priv fn bytes_full_attn_dev(w: FullAttnWeights) -> u64 {
+    let ix: u64 = match w.indexer {
+        .Some(x) => (engine.hip.DevBuf.len(x.qk_proj)
+            + engine.hip.DevBuf.len(x.q_norm)
+            + engine.hip.DevBuf.len(x.k_norm)) * 2
+        .None => 0
+    }
+    bytes_proj_dev(w.q_proj)
+        + bytes_paired_dev(w.kv_proj)
+        + (engine.hip.DevBuf.len(w.q_norm) + engine.hip.DevBuf.len(w.k_norm)) * 2
+        + bytes_proj_dev(w.o_proj)
+        + ix
+}
+
+priv fn bytes_attn_dev(w: AttnWeights) -> u64 {
+    match w {
+        .Gdn(g) => bytes_gdn_dev(g)
+        .Full(f) => bytes_full_attn_dev(f)
+    }
+}
+
+priv fn bytes_shared_dev(w: SharedExpertWeights) -> u64 {
+    engine.hip.DevBuf.len(w.gate_u8)
+        + engine.hip.DevBuf.len(w.gate_srow) * 2
+        + engine.hip.DevBuf.len(w.up_u8)
+        + engine.hip.DevBuf.len(w.up_srow) * 2
+        + engine.hip.DevBuf.len(w.down_u8)
+        + engine.hip.DevBuf.len(w.down_srow) * 2
+        + engine.hip.DevBuf.len(w.gate_proj) * 2
+}
+
+priv fn bytes_moe_dev(w: MoeWeights) -> u64 {
+    let sh: u64 = match w.shared {
+        .Some(s) => bytes_shared_dev(s)
+        .None => 0
+    }
+    engine.hip.DevBuf.len(w.router) * 2
+        + engine.hip.DevBuf.len(w.gu_sign_in) * 4
+        + engine.hip.DevBuf.len(w.gu_streams) * 4
+        + engine.hip.DevBuf.len(w.gu_word_off) * 8
+        + engine.hip.DevBuf.len(w.gu_is_t6)
+        + engine.hip.DevBuf.len(w.gu_srow) * 2
+        + engine.hip.DevBuf.len(w.gu_units) * 4
+        + engine.hip.DevBuf.len(w.gu_out_signs) * 4
+        + engine.hip.DevBuf.len(w.down_in_signs) * 4
+        + engine.hip.DevBuf.len(w.down_streams) * 4
+        + engine.hip.DevBuf.len(w.down_word_off) * 8
+        + engine.hip.DevBuf.len(w.down_is_t6)
+        + engine.hip.DevBuf.len(w.down_srow) * 2
+        + engine.hip.DevBuf.len(w.down_units) * 4
+        + engine.hip.DevBuf.len(w.down_out_signs) * 4
+        + sh
+}
+
+priv fn bytes_dense_dev(w: DenseSwiGluWeights) -> u64 {
+    bytes_paired_dev(w.gate_up) + bytes_proj_dev(w.down)
+}
+
+priv fn bytes_ffn_dev(w: FfnWeights) -> u64 {
+    match w {
+        .Moe(m) => bytes_moe_dev(m)
+        .DenseSwiGlu(d) => bytes_dense_dev(d)
+    }
+}
+
+priv fn bytes_ple_dev(w: PleWeights) -> u64 {
+    let stor: u64 = match w._storage {
+        .Vram { _streams, _scales } => {
+            let s: u64 = 0
+            let i: u64 = 0
+            while i < _streams.len() {
+                s += engine.hip.DevBuf.len(_streams[i]) * 4
+                i += 1
+            }
+            let t: u64 = 0
+            let j: u64 = 0
+            while j < _scales.len() {
+                t += engine.hip.DevBuf.len(_scales[j]) * 2
+                j += 1
+            }
+            s + t
+        }
+        .HostMapped { .. } => 0
+    }
+    stor + (engine.hip.DevBuf.len(w.shard_streams_ptrs)
+        + engine.hip.DevBuf.len(w.shard_scales_ptrs)) * 8
+        + bytes_plain8_dev(w.key_proj)
+        + bytes_plain8_dev(w.value_proj)
+        + (engine.hip.DevBuf.len(w.norm_key)
+            + engine.hip.DevBuf.len(w.norm_query)
+            + engine.hip.DevBuf.len(w.norm_conv)
+            + engine.hip.DevBuf.len(w.conv1d)) * 2
+}
+
+priv fn bytes_mtp_layer_dev(w: MtpLayerWeights) -> u64 {
+    engine.hip.DevBuf.len(w.input_layernorm) * 2
+        + bytes_full_attn_dev(w.attn)
+        + engine.hip.DevBuf.len(w.post_attention_layernorm) * 2
+        + bytes_dense_dev(w.mlp)
+}
+
+priv fn bytes_mtp_dev(w: MtpBlock) -> u64 {
+    bytes_proj_dev(w.fc)
+        + (engine.hip.DevBuf.len(w.pre_fc_norm_embedding)
+            + engine.hip.DevBuf.len(w.pre_fc_norm_hidden)) * 2
+        + bytes_mtp_layer_dev(w.layer)
+        + engine.hip.DevBuf.len(w.norm) * 2
+}
+
+priv fn bytes_layer_dev(w: LayerWeights) -> u64 {
+    let ple: u64 = match w.ple {
+        .Some(p) => bytes_ple_dev(p)
+        .None => 0
+    }
+    ple + bytes_residual_dev(w.attn_res)
+        + bytes_attn_dev(w.attn)
+        + bytes_residual_dev(w.mlp_res)
+        + bytes_ffn_dev(w.ffn)
+}
+
+/// Total device bytes owned by a rank's weight structs (the sum of every `DevBuf`
+/// allocation this loader made for the rank; host-mapped PLE tables are host memory
+/// and are not counted).
+pub fn QwenRankWeights.device_bytes(w: QwenRankWeights) -> u64 {
+    let mtp: u64 = match w.mtp {
+        .Some(m) => bytes_mtp_dev(m)
+        .None => 0
+    }
+    let layers_bytes: u64 = 0
+    let i: u64 = 0
+    while i < w.layers.len() {
+        layers_bytes += bytes_layer_dev(w.layers[i])
+        i += 1
+    }
+    engine.hip.DevBuf.len(w.embed_u8)
+        + engine.hip.DevBuf.len(w.embed_scale) * 2
+        + layers_bytes
+        + bytes_final_norm_dev(w.final_norm)
+        + bytes_proj_dev(w.lm_head)
+        + mtp
+}
+
+// __APPEND__

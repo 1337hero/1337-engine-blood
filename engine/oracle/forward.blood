@@ -1,0 +1,1557 @@
+namespace engine.oracle.forward
+
+// fp32 CPU reference forward pass, ported from `src/oracle/forward.rs`. This is the ground
+// truth the GPU path is checked against, so every loop keeps Rust's accumulation order and
+// the f32/f64 split is Rust's. `std.f32.{cos,sin,pow,exp,log1p}` are Blood's own
+// implementations rather than libm, so the rotary tables and the activations they feed
+// (`sigmoid`, `silu`, `softplus`, `softmax`) can differ from the Rust reference by one ULP.
+
+priv const PLE_CONV_DILATION: u64 = 3
+priv const PLE_CONV_TAPS: u64 = 4
+priv const PERTURB_AFTER_LAYER: u64 = 3
+priv const PERTURB_SEED: u64 = 1234
+
+pub enum ForwardError {
+    /// `fq.get` / `fq.decode_*` failure, rendered with `FitqError.format`.
+    Fitq { error: engine.fitq.FitqError }
+    /// `load_ple_hash_meta_at` failure.
+    Weights { error: engine.qwen.weights.WeightsError }
+    /// `Mat::from_vec` failure Rust passes through bare.
+    Math { error: engine.oracle.math.MathError }
+    /// `Mat::from_vec` failure inside a loader, which Rust prefixes with the tensor name.
+    NamedMath {
+        name: str
+        error: engine.oracle.math.MathError
+    }
+    PleHeadVocabSize { size: i64 }
+    PleRowOutOfRange { row: str }
+    WeightRows {
+        name: str
+        values: u64
+        rows: u64
+    }
+    VectorLen {
+        name: str
+        want: u64
+        got: u64
+    }
+    Shape {
+        name: str
+        rows: u64
+        cols: u64
+        want_rows: u64
+        want_cols: u64
+    }
+    PleHeads {
+        got: u64
+        want: u64
+    }
+}
+
+pub fn ForwardError.format(move e: ForwardError) -> str {
+    match e {
+        .Fitq { error } => error.format()
+        .Weights { error } => error.format()
+        .Math { error } => error.format()
+        .NamedMath { name, error } => "$name: ${error.format()}"
+        .PleHeadVocabSize { size } => "PLE head vocab size $size must be positive"
+        .PleRowOutOfRange { row } => "PLE row $row out of range"
+        .WeightRows { name, values, rows } =>
+            "$name: $values values do not split into $rows rows"
+        .VectorLen { name, want, got } => "$name: expected $want values, got $got"
+        .Shape { name, rows, cols, want_rows, want_cols } =>
+            "$name: expected ${want_rows}x${want_cols}, got ${rows}x${cols}"
+        .PleHeads { got, want } => "PLE oracle supports $want heads, got $got"
+    }
+}
+
+/// The checkpoints `forward` reports while it runs. Rust hands out `&Mat` / `&Selection`
+/// borrows; Blood enum payloads carry the same borrows as `view`.
+@derive(Copy)
+pub enum Tap {
+    Embed {
+        hidden: view engine.oracle.math.Mat
+    }
+    AfterPle {
+        layer: u64
+        hidden: view engine.oracle.math.Mat
+    }
+    Indexer {
+        layer: u64
+        sel: view Selection
+    }
+    AttnOut {
+        layer: u64
+        out: view engine.oracle.math.Mat
+    }
+    AfterAttn {
+        layer: u64
+        hidden: view engine.oracle.math.Mat
+    }
+    LayerDone {
+        layer: u64
+        hidden: view engine.oracle.math.Mat
+    }
+}
+
+@derive(Copy)
+pub struct Perturb {
+    pub rel_rms: f32
+}
+
+pub struct Selection {
+    pub groups: Vec<Vec<u32>>
+    pub kc: engine.oracle.math.Mat
+    pub group: u64
+    pub budget: u64
+}
+
+pub fn Selection.token_row_into(sel: Selection, t: u64, mut row: Vec<i32>) {
+    topk_token_row_into(mut row, sel.groups[t], t, sel.group, sel.budget)
+}
+
+pub fn Selection.token_row(sel: Selection, t: u64) -> Vec<i32> {
+    let row: Vec<i32> = Vec.with_capacity<i32>(sel.budget + sel.group - 1)
+    sel.token_row_into(t, mut row)
+    row
+}
+
+/// Rust's `i32::try_from(idx).expect(..)`: a trap, not an error.
+priv fn to_token_i32(idx: u64) -> i32 {
+    assert idx <= 2147483647
+    idx.to_i32()
+}
+
+/// Rust's `u32::try_from(g).expect(..)`.
+priv fn to_group_u32(g: u64) -> u32 {
+    assert g <= 4294967295
+    g.to_u32()
+}
+
+/// Rust's `checked_mul(..).expect("group base token index overflows")`.
+priv fn mul_expect(a: u64, b: u64) -> u64 {
+    match try std.u64.checked_mul(a, b) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+pub fn topk_token_row_into(mut row: Vec<i32>, groups: [u32], t: u64, group: u64, budget: u64) {
+    row.clear()
+    for g in groups {
+        let base = mul_expect(g.to_u64(), group)
+        for o in 0..group {
+            row.push(to_token_i32(base + o))
+        }
+    }
+    if row.len() < budget {
+        row.reserve(budget - row.len())
+        while row.len() < budget {
+            row.push(-1)
+        }
+    } else if row.len() > budget {
+        row.truncate(budget)
+    }
+    let tail_start = (t + 1) / group * group
+    let i = tail_start
+    while i + 1 < tail_start + group {
+        if i <= t {
+            row.push(to_token_i32(i))
+        } else {
+            row.push(-1)
+        }
+        i += 1
+    }
+}
+
+pub fn select_groups(scores: [f32], budget_groups: u64) -> Vec<u32> {
+    let order = engine.oracle.math.argsort_desc(scores)
+    order.truncate(budget_groups)
+    let out: Vec<u32> = Vec.with_capacity<u32>(order.len())
+    for g in order {
+        out.push(to_group_u32(g))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// i128 arithmetic for `ngram_rows`. Rust mixes the n-gram tokens in `i128` so the products
+// cannot overflow an `i64`; Blood has no 128-bit integer, so the same two's-complement value
+// is kept as a (hi, lo) pair and the three operations that function needs are spelled out.
+
+@derive(Copy, Eq)
+priv struct I128 {
+    priv hi: u64
+    priv lo: u64
+}
+
+priv fn i128_of_i64(x: i64) -> I128 {
+    let hi: u64 = if x < 0 { 0xFFFF_FFFF_FFFF_FFFF } else { 0 }
+    I128 { hi, lo: x.to_u64() }
+}
+
+priv fn i128_is_negative(v: I128) -> bool {
+    (v.hi >> 63) != 0
+}
+
+priv fn i128_negate(v: I128) -> I128 {
+    let lo = std.u64.wrapping_add(v.lo ^ 0xFFFF_FFFF_FFFF_FFFF, 1)
+    let carry: u64 = if lo == 0 { 1 } else { 0 }
+    I128 { hi: std.u64.wrapping_add(v.hi ^ 0xFFFF_FFFF_FFFF_FFFF, carry), lo }
+}
+
+// Exact `i128::from(a) * i128::from(b)`.
+priv fn i128_mul_i64(a: i64, b: i64) -> I128 {
+    let ma: u64 = if a < 0 { std.u64.wrapping_sub(0, a.to_u64()) } else { a.to_u64() }
+    let mb: u64 = if b < 0 { std.u64.wrapping_sub(0, b.to_u64()) } else { b.to_u64() }
+    let wide = std.u64.mul_wide(ma, mb)
+    let product = I128 { hi: wide.hi, lo: wide.lo }
+    if (a < 0) != (b < 0) {
+        i128_negate(product)
+    } else {
+        product
+    }
+}
+
+priv fn i128_add(a: I128, b: I128) -> I128 {
+    let lo = std.u64.wrapping_add(a.lo, b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    I128 { hi: std.u64.wrapping_add(std.u64.wrapping_add(a.hi, b.hi), carry), lo }
+}
+
+priv fn add_mod(a: u64, b: u64, m: u64) -> u64 {
+    // a, b < m
+    if a >= m - b { a - (m - b) } else { a + b }
+}
+
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    // a, b < m
+    let result: u64 = 0
+    let addend = a % m
+    let i: u64 = 0
+    while i < 64 {
+        if (b >> i) & 1 == 1 {
+            result = add_mod(result, addend, m)
+        }
+        addend = add_mod(addend, addend, m)
+        i += 1
+    }
+    result
+}
+
+// `2^64 mod m` by doubling, so no 128-bit constant is needed.
+priv fn two_pow_64_mod(m: u64) -> u64 {
+    let r = 1 % m
+    let i: u64 = 0
+    while i < 64 {
+        r = add_mod(r, r, m)
+        i += 1
+    }
+    r
+}
+
+// (hi * 2^64 + lo) mod m for m > 0.
+priv fn u128_mod_u64(hi: u64, lo: u64, m: u64) -> u64 {
+    if hi == 0 {
+        return lo % m
+    }
+    let a = mul_mod(hi % m, two_pow_64_mod(m), m)
+    add_mod(a, lo % m, m)
+}
+
+// `i128::rem_euclid(m)` for m > 0: the result is in [0, m).
+priv fn i128_rem_euclid(v: I128, m: u64) -> u64 {
+    assert m > 0
+    if i128_is_negative(v) {
+        let mag = i128_negate(v)
+        let r = u128_mod_u64(mag.hi, mag.lo, m)
+        if r == 0 { 0 } else { m - r }
+    } else {
+        u128_mod_u64(v.hi, v.lo, m)
+    }
+}
+
+// `usize::try_from(v)`: `None` when v is negative or above `u64::MAX`.
+priv fn i128_to_usize(v: I128) -> Option<u64> {
+    if i128_is_negative(v) || v.hi != 0 {
+        return .None
+    }
+    .Some(v.lo)
+}
+
+priv fn i128_xor(a: I128, b: I128) -> I128 {
+    I128 { hi: a.hi ^ b.hi, lo: a.lo ^ b.lo }
+}
+
+// `format!("{v}")` for an i128, used only by the out-of-range error message.
+priv fn i128_decimal(v: I128) -> str {
+    let negative = i128_is_negative(v)
+    let mag = if negative { i128_negate(v) } else { v }
+    let cur_hi = mag.hi
+    let cur_lo = mag.lo
+    if cur_hi == 0 && cur_lo == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    while cur_hi != 0 || cur_lo != 0 {
+        // Restoring division of the 128-bit magnitude by 10, one bit at a time.
+        let q_hi: u64 = 0
+        let q_lo: u64 = 0
+        let r: u64 = 0
+        let i: u64 = 0
+        while i < 128 {
+            let bit = if i < 64 {
+                (cur_hi >> (63 - i)) & 1
+            } else {
+                (cur_lo >> (127 - i)) & 1
+            }
+            r = (r << 1) | bit
+            q_hi = (q_hi << 1) | (q_lo >> 63)
+            q_lo = q_lo << 1
+            if r >= 10 {
+                r -= 10
+                q_lo = q_lo | 1
+            }
+            i += 1
+        }
+        digits.push(r.to_u8())
+        cur_hi = q_hi
+        cur_lo = q_lo
+    }
+    let text = ""
+    if negative {
+        text.push("-")
+    }
+    let back = digits.len()
+    while back > 0 {
+        back -= 1
+        std.text.push_u64(mut text, digits[back].to_u64())
+    }
+    text
+}
+
+pub fn ngram_rows(
+    ids: [u32],
+    eos: i64,
+    mult: [i64; 3],
+    sizes: [i64; 16],
+    offs: [i64; 16],
+) -> Vec<u64> fails { ForwardError } {
+    for h in 0..16 {
+        if sizes[h] <= 0 {
+            fail ForwardError.PleHeadVocabSize { size: sizes[h] }
+        }
+    }
+    let hist: Vec<i64> = Vec.with_capacity<i64>(ids.len() + 2)
+    hist.push(eos)
+    hist.push(eos)
+    for tok in ids {
+        hist.push(tok.to_i64())
+    }
+    let shifted: Vec<[i64; 3]> = Vec.with_capacity<[i64; 3]>(hist.len())
+    let prev_eos: i64 = -1
+    for i in 0..hist.len() {
+        let tok = hist[i]
+        let in_seg = i.to_i64() - (prev_eos + 1)
+        let b1 = if in_seg >= 1 && i >= 1 { hist[i - 1] } else { eos }
+        let b2 = if in_seg >= 2 && i >= 2 { hist[i - 2] } else { eos }
+        shifted.push([tok, b1, b2])
+        if tok == eos {
+            prev_eos = i.to_i64()
+        }
+    }
+    let rows: Vec<u64> = Vec.with_capacity<u64>(ids.len() * engine.qwen.PLE_HEADS)
+    for s in 2..shifted.len() {
+        let win = shifted[s]
+        let mix2 = i128_xor(i128_mul_i64(win[0], mult[0]), i128_mul_i64(win[1], mult[1]))
+        let mix3 = i128_xor(mix2, i128_mul_i64(win[2], mult[2]))
+        for h in 0..engine.qwen.PLE_HEADS {
+            let mix = if h < engine.qwen.PLE_HEADS / 2 { mix2 } else { mix3 }
+            let rem = i128_rem_euclid(mix, sizes[h].to_u64())
+            let row = i128_add(i128_of_i64(rem.to_i64()), i128_of_i64(offs[h]))
+            match i128_to_usize(row) {
+                .Some(v) => rows.push(v)
+                .None => fail ForwardError.PleRowOutOfRange { row: i128_decimal(row) }
+            }
+        }
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// FITQ loaders. Rust returns `Result<_, String>`; every failure here carries the
+// `ForwardError` variant so `?` works across the module.
+
+priv fn fitq_get(fq: engine.fitq.Fitq, name: str) -> engine.fitq.TensorRec fails { ForwardError } {
+    match try engine.fitq.Fitq.get(fq, name) {
+        .Ok(v) => v
+        .Err(e) => fail ForwardError.Fitq { error: e }
+    }
+}
+
+priv fn decode_unrotated(
+    fq: engine.fitq.Fitq,
+    name: str,
+) -> Vec<f32> needs { std.sys.Fs } fails { ForwardError } {
+    match try engine.fitq.decode_unrotated_f32(fq, name) {
+        .Ok(v) => v
+        .Err(e) => fail ForwardError.Fitq { error: e }
+    }
+}
+
+priv fn decode_rows(
+    fq: engine.fitq.Fitq,
+    name: str,
+    selected: [u64],
+) -> Vec<f32> needs { std.sys.Fs } fails { ForwardError } {
+    match try engine.fitq.decode_table_rows(fq, name, selected) {
+        .Ok(v) => v
+        .Err(e) => fail ForwardError.Fitq { error: e }
+    }
+}
+
+priv fn weight(
+    fq: engine.fitq.Fitq,
+    name: str,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let rec = fitq_get(fq, name)?
+    let rows: u64 = match rec.shape.get_cloned(0) {
+        .Some(v) => v
+        .None => 1
+    }
+    let data = decode_unrotated(fq, name)?
+    if rows == 0 || data.len() % rows != 0 {
+        fail ForwardError.WeightRows { name: name.clone(), values: data.len(), rows }
+    }
+    let cols = data.len() / rows
+    match try engine.oracle.math.Mat.from_vec(rows, cols, move data) {
+        .Ok(m) => m
+        .Err(e) => fail ForwardError.NamedMath { name: name.clone(), error: e }
+    }
+}
+
+priv fn vector(
+    fq: engine.fitq.Fitq,
+    name: str,
+    len: u64,
+) -> Vec<f32> needs { std.sys.Fs } fails { ForwardError } {
+    let v = decode_unrotated(fq, name)?
+    if v.len() != len {
+        fail ForwardError.VectorLen { name: name.clone(), want: len, got: v.len() }
+    }
+    v
+}
+
+priv fn expect_shape(
+    name: str,
+    m: engine.oracle.math.Mat,
+    rows: u64,
+    cols: u64,
+) -> () fails { ForwardError } {
+    if m.rows != rows || m.cols != cols {
+        fail ForwardError.Shape {
+            name: name.clone()
+            rows: m.rows
+            cols: m.cols
+            want_rows: rows
+            want_cols: cols
+        }
+    }
+}
+
+priv fn load(
+    fq: engine.fitq.Fitq,
+    name: str,
+    rows: u64,
+    cols: u64,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let m = weight(fq, name)?
+    expect_shape(name, m, rows, cols)?
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Rotary embedding table.
+
+priv struct Rope {
+    priv dim: u64
+    priv cos: engine.oracle.math.Mat
+    priv sin: engine.oracle.math.Mat
+}
+
+priv fn rope_new(len: u64, dim: u64, theta: f32) -> Rope {
+    assert dim % 2 == 0
+    let half = dim / 2
+    let inv_freq: Vec<f32> = Vec.with_capacity<f32>(half)
+    for i in 0..half {
+        inv_freq.push(1.0 / std.f32.pow(theta, (2 * i).to_f32() / dim.to_f32()))
+    }
+    let cos = engine.oracle.math.Mat.zeros(len, dim)
+    let sin = engine.oracle.math.Mat.zeros(len, dim)
+    for p in 0..len {
+        let cos_row = cos.row_mut(p)
+        let sin_row = sin.row_mut(p)
+        for i in 0..half {
+            let angle = p.to_f32() * inv_freq[i]
+            let c = std.f32.cos(angle)
+            let s = std.f32.sin(angle)
+            cos_row[i] = c
+            sin_row[i] = s
+            cos_row[i + half] = c
+            sin_row[i + half] = s
+        }
+    }
+    Rope { dim, cos, sin }
+}
+
+priv fn rope_apply(rope: Rope, pos: u64, mut head: [f32]) {
+    let cos = rope.cos.row(pos)
+    let sin = rope.sin.row(pos)
+    let half = rope.dim / 2
+    for i in 0..half {
+        let x1 = head[i]
+        let x2 = head[i + half]
+        head[i] = x1 * cos[i] - x2 * sin[i]
+        head[i + half] = x2 * cos[i + half] + x1 * sin[i + half]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hyper-connection sublayer wiring.
+
+priv fn hc_mix(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    hc_rank: u64,
+    prefix: str,
+    hidden: engine.oracle.math.Mat,
+) -> (engine.oracle.math.Mat, engine.oracle.math.Mat) needs { std.sys.Fs } fails { ForwardError } {
+    let h = geom.hidden
+    let streams = geom.hc_streams()
+    let hc_dim = geom.hc_dim()
+    let norm_w = vector(fq, "${prefix}hc_norm.weight", hc_dim)?
+    let w_down = load(fq, "${prefix}input_mix_weight_down.weight", hc_rank, hc_dim)?
+    let w_up = load(fq, "${prefix}input_mix_weight_up.weight", hc_dim, hc_rank)?
+
+    let normed = hidden.clone()
+    engine.oracle.math.rms_norm_eps(
+        mut normed.data.view_of_mut(),
+        norm_w,
+        h,
+        .ZeroCentered,
+        geom.rms_norm_eps,
+    )
+
+    let inv_streams = 1.0 / streams.to_f32()
+    let lora = engine.oracle.math.linear(normed, w_down)
+    for i in 0..lora.data.len() {
+        lora.data[i] = engine.oracle.math.silu(lora.data[i] * inv_streams)
+    }
+    let mix_w = engine.oracle.math.linear(lora, w_up)
+    for i in 0..mix_w.data.len() {
+        mix_w.data[i] = engine.oracle.math.sigmoid(mix_w.data[i])
+    }
+
+    let mixed = engine.oracle.math.Mat.zeros(hidden.rows, h)
+    for t in 0..hidden.rows {
+        let w = mix_w.row(t)
+        let n = normed.row(t)
+        let out = mixed.row_mut(t)
+        for d in 0..h {
+            let sum: f32 = 0.0
+            for s in 0..streams {
+                sum += w[s * h + d] * n[s * h + d]
+            }
+            out[d] = sum * inv_streams
+        }
+    }
+    (mixed, normed)
+}
+
+priv fn hc_gains(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    prefix: str,
+    normed: engine.oracle.math.Mat,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let streams = geom.hc_streams()
+    let hc_dim = geom.hc_dim()
+    let w_inj = load(fq, "${prefix}block_inject_weight.weight", streams, hc_dim)?
+    let inv_streams = 1.0 / streams.to_f32()
+    let gains = engine.oracle.math.linear(normed, w_inj)
+    for i in 0..gains.data.len() {
+        gains.data[i] = 2.0 * engine.oracle.math.sigmoid(gains.data[i] * inv_streams)
+    }
+    gains
+}
+
+priv fn hc_inject(
+    mut hidden: engine.oracle.math.Mat,
+    sub_out: engine.oracle.math.Mat,
+    gains: engine.oracle.math.Mat,
+    h: u64,
+) {
+    for t in 0..hidden.rows {
+        let out = sub_out.row(t)
+        let g = gains.row(t)
+        let row = hidden.row_mut(t)
+        for s in 0..(row.len() / h) {
+            for j in 0..h {
+                row[s * h + j] += out[j] * g[s]
+            }
+        }
+    }
+}
+
+priv fn rms_norm_sublayer(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    weight_name: str,
+    hidden: engine.oracle.math.Mat,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let nw = vector(fq, weight_name, geom.hidden)?
+    let out = hidden.clone()
+    engine.oracle.math.rms_norm_eps(
+        mut out.data.view_of_mut(),
+        nw,
+        geom.hidden,
+        .ZeroCentered,
+        geom.rms_norm_eps,
+    )
+    out
+}
+
+priv fn add_residual(mut hidden: engine.oracle.math.Mat, sub_out: engine.oracle.math.Mat) {
+    for i in 0..hidden.data.len() {
+        hidden.data[i] += sub_out.data[i]
+    }
+}
+
+/// A causal depthwise convolution over time followed by SiLU, applied per channel.
+priv fn causal_conv_silu(
+    x: engine.oracle.math.Mat,
+    w: engine.oracle.math.Mat,
+    dilation: u64,
+) -> engine.oracle.math.Mat {
+    let taps = w.cols
+    let out = engine.oracle.math.Mat.zeros(x.rows, x.cols)
+    for k in 0..taps {
+        let shift = (taps - 1 - k) * dilation
+        for t in shift..x.rows {
+            let src = x.row(t - shift)
+            let dst = out.row_mut(t)
+            for c in 0..dst.len() {
+                dst[c] += src[c] * w.row(c)[k]
+            }
+        }
+    }
+    for i in 0..out.data.len() {
+        out.data[i] = engine.oracle.math.silu(out.data[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PLE
+
+@derive(Eq)
+priv struct ShardSlots {
+    priv shard: u64
+    priv slots: Vec<(u64, u64)>
+}
+
+priv fn ple_embeddings(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    ple_cfg: engine.qwen.geom.PleConfig,
+    ids: [u32],
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    if ple_cfg.n_heads != engine.qwen.PLE_HEADS {
+        fail ForwardError.PleHeads { got: ple_cfg.n_heads, want: engine.qwen.PLE_HEADS }
+    }
+    let meta = match try engine.qwen.weights.load_ple_hash_meta_at(
+        fq,
+        geom.tensor_prefix,
+        ple_cfg.layer,
+    ) {
+        .Ok(m) => m
+        .Err(e) => fail ForwardError.Weights { error: e }
+    }
+    let rows = ngram_rows(
+        ids,
+        geom.eos_token_id.to_i64(),
+        meta.mult,
+        meta.sizes,
+        meta.offs,
+    )?
+    // Rust collects into a BTreeMap, so shards are visited in ascending order.
+    let shards: Vec<ShardSlots> = []
+    for slot in 0..rows.len() {
+        let row = rows[slot]
+        let shard = row / ple_cfg.shard_rows
+        let local = row % ple_cfg.shard_rows
+        let at: u64 = std.u64.MAX
+        for i in 0..shards.len() {
+            if shards[i].shard == shard {
+                at = i
+            }
+        }
+        if at == std.u64.MAX {
+            let fresh: Vec<(u64, u64)> = []
+            fresh.push((slot, local))
+            let put = shards.len()
+            for i in 0..shards.len() {
+                if shards[i].shard > shard && put == shards.len() {
+                    put = i
+                }
+            }
+            shards.push(ShardSlots { shard, slots: fresh })
+            let at2 = shards.len() - 1
+            while at2 > put {
+                shards.swap(at2, at2 - 1)
+                at2 -= 1
+            }
+        } else {
+            shards[at].slots.push((slot, local))
+        }
+    }
+    let ple_dim = ple_cfg.embed_dim / ple_cfg.n_heads
+    let emb = engine.oracle.math.Mat.zeros(ids.len(), ple_cfg.embed_dim)
+    for si in 0..shards.len() {
+        let shard = shards[si].shard
+        let slots = shards[si].slots
+        let name = "${geom.tensor_prefix}layers.${ple_cfg.layer}.ple.ple_embedding.ngram_embedding.shard_${shard}.weight"
+        let local: Vec<u64> = Vec.with_capacity<u64>(slots.len())
+        for i in 0..slots.len() {
+            local.push(slots[i].1)
+        }
+        let vals = decode_rows(fq, name, local)?
+        let shard_mat = match try engine.oracle.math.Mat.from_vec(
+            slots.len(),
+            ple_dim,
+            move vals,
+        ) {
+            .Ok(m) => m
+            .Err(e) => fail ForwardError.NamedMath { name: name.clone(), error: e }
+        }
+        for i in 0..slots.len() {
+            let slot = slots[i].0
+            let src = shard_mat.row(i)
+            for j in 0..ple_dim {
+                emb.data[slot * ple_dim + j] = src[j]
+            }
+        }
+    }
+    emb
+}
+
+priv fn ple(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    ple_cfg: engine.qwen.geom.PleConfig,
+    hidden: engine.oracle.math.Mat,
+    ids: [u32],
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let h = geom.hidden
+    let hc_dim = geom.hc_dim()
+    let streams = geom.hc_streams()
+    let p = "${geom.tensor_prefix}layers.${ple_cfg.layer}.ple."
+    let emb = ple_embeddings(fq, geom, ple_cfg, ids)?
+    let w_key = load(fq, "${p}key_proj.weight", hc_dim, ple_cfg.embed_dim)?
+    let w_val = load(fq, "${p}value_proj.weight", h, ple_cfg.embed_dim)?
+    let n_key = vector(fq, "${p}norm_key.weight", hc_dim)?
+    let n_qry = vector(fq, "${p}norm_query.weight", hc_dim)?
+    let n_conv = vector(fq, "${p}norm_conv.weight", hc_dim)?
+    let conv_w = load(fq, "${p}conv1d.weight", hc_dim, PLE_CONV_TAPS)?
+
+    let key = engine.oracle.math.linear(emb, w_key)
+    engine.oracle.math.rms_norm_eps(
+        mut key.data.view_of_mut(),
+        n_key,
+        h,
+        .ZeroCentered,
+        geom.rms_norm_eps,
+    )
+    let val = engine.oracle.math.linear(emb, w_val)
+    let qry = hidden.clone()
+    engine.oracle.math.rms_norm_eps(
+        mut qry.data.view_of_mut(),
+        n_qry,
+        h,
+        .ZeroCentered,
+        geom.rms_norm_eps,
+    )
+
+    let inv_sqrt = 1.0 / std.f32.sqrt(h.to_f32())
+    let gated = engine.oracle.math.Mat.zeros(hidden.rows, hc_dim)
+    for t in 0..hidden.rows {
+        for s in 0..streams {
+            let lo = s * h
+            let hi = (s + 1) * h
+            let key_row = key.row(t)
+            let qry_row = qry.row(t)
+            let g = engine.oracle.math.dot(key_row[lo..hi], qry_row[lo..hi]) * inv_sqrt
+            let g2 = std.f32.sqrt(std.f32.max(std.f32.abs(g), 1e-6))
+                * engine.oracle.math.sign_zero_preserving(g)
+            let gate = engine.oracle.math.sigmoid(g2)
+            let val_row = val.row(t)
+            let out_row = gated.row_mut(t)
+            for d in 0..h {
+                out_row[lo + d] = gate * val_row[d]
+            }
+        }
+    }
+    let gv_norm = gated.clone()
+    engine.oracle.math.rms_norm_eps(
+        mut gv_norm.data.view_of_mut(),
+        n_conv,
+        h,
+        .ZeroCentered,
+        geom.rms_norm_eps,
+    )
+    let conv = causal_conv_silu(gv_norm, conv_w, PLE_CONV_DILATION)
+    for i in 0..gated.data.len() {
+        gated.data[i] += conv.data[i]
+    }
+    gated
+}
+
+// ---------------------------------------------------------------------------
+// Gated delta network.
+
+priv fn delta_rule_head(
+    q: engine.oracle.math.Mat,
+    k: engine.oracle.math.Mat,
+    v: engine.oracle.math.Mat,
+    decay: [f32],
+    beta: [f32],
+    d: u64,
+) -> engine.oracle.math.Mat {
+    let state: Vec<f32> = Vec.filled<f32>(d * d, 0.0)
+    let out = engine.oracle.math.Mat.zeros(q.rows, d)
+    let kv_mem: Vec<f32> = Vec.filled<f32>(d, 0.0)
+    for t in 0..q.rows {
+        let qt = q.row(t)
+        let kt = k.row(t)
+        let vt = v.row(t)
+        let dt = decay[t]
+        for i in 0..state.len() {
+            state[i] *= dt
+        }
+        for j in 0..d {
+            kv_mem[j] = 0.0
+        }
+        for i in 0..d {
+            let ki = kt[i]
+            for j in 0..d {
+                kv_mem[j] += state[i * d + j] * ki
+            }
+        }
+        let delta: Vec<f32> = Vec.with_capacity<f32>(d)
+        let bt = beta[t]
+        for j in 0..d {
+            delta.push((vt[j] - kv_mem[j]) * bt)
+        }
+        for i in 0..d {
+            let ki = kt[i]
+            for j in 0..d {
+                state[i * d + j] += ki * delta[j]
+            }
+        }
+        let o = out.row_mut(t)
+        for i in 0..d {
+            let qi = qt[i]
+            for j in 0..d {
+                o[j] += state[i * d + j] * qi
+            }
+        }
+    }
+    out
+}
+
+priv fn gdn_head_slice(
+    conv: engine.oracle.math.Mat,
+    t_len: u64,
+    d: u64,
+    off: u64,
+    head: u64,
+    scale: Option<f32>,
+) -> engine.oracle.math.Mat {
+    let m = engine.oracle.math.Mat.zeros(t_len, d)
+    for t in 0..t_len {
+        let src = conv.row(t)
+        let dst = m.row_mut(t)
+        let base = off + head * d
+        for j in 0..d {
+            dst[j] = src[base + j]
+        }
+        match scale {
+            .Some(s) => {
+                let sum: f32 = 0.0
+                for j in 0..d {
+                    sum += dst[j] * dst[j]
+                }
+                let inv = 1.0 / std.f32.sqrt(sum + 1e-6)
+                for j in 0..d {
+                    dst[j] *= inv * s
+                }
+            }
+            .None => {}
+        }
+    }
+    m
+}
+
+priv fn gdn(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    x: engine.oracle.math.Mat,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let h = geom.hidden
+    let hk = geom.gdn_hk
+    let hv = geom.gdn_hv
+    let d = geom.gdn_d
+    let p = "${geom.tensor_prefix}layers.${layer}.linear_attn."
+    let qk_dim = hk * d
+    let v_dim = hv * d
+    let conv_dim = 2 * qk_dim + v_dim
+    let w_qkv = load(fq, "${p}in_proj_qkv.weight", conv_dim, h)?
+    let w_z = load(fq, "${p}in_proj_z.weight", v_dim, h)?
+    let w_a = load(fq, "${p}in_proj_a.weight", hv, h)?
+    let w_b = load(fq, "${p}in_proj_b.weight", hv, h)?
+    let conv_w = load(fq, "${p}conv1d.weight", conv_dim, geom.gdn_conv_k)?
+    let a_log = vector(fq, "${p}A_log", hv)?
+    let dt_bias = vector(fq, "${p}dt_bias", hv)?
+    let norm_w = vector(fq, "${p}norm.weight", d)?
+    let w_out = load(fq, "${p}out_proj.weight", h, v_dim)?
+
+    let t_len = x.rows
+    let conv = causal_conv_silu(engine.oracle.math.linear(x, w_qkv), conv_w, 1)
+    let z = engine.oracle.math.linear(x, w_z)
+    let a = engine.oracle.math.linear(x, w_a)
+    let b = engine.oracle.math.linear(x, w_b)
+
+    let rep = hv / hk
+    let q_scale = 1.0 / std.f32.sqrt(d.to_f32())
+    let heads = engine.oracle.math.par_map(hv, { head => {
+        let q = gdn_head_slice(conv, t_len, d, 0, head / rep, .Some(q_scale))
+        let k = gdn_head_slice(conv, t_len, d, qk_dim, head / rep, .Some(1.0))
+        let v = gdn_head_slice(conv, t_len, d, 2 * qk_dim, head, .None)
+        let beta: Vec<f32> = Vec.with_capacity<f32>(t_len)
+        let decay: Vec<f32> = Vec.with_capacity<f32>(t_len)
+        for t in 0..t_len {
+            let b_row = b.row(t)
+            beta.push(engine.oracle.math.sigmoid(b_row[head]))
+            let a_row = a.row(t)
+            let sp = engine.oracle.math.softplus(a_row[head] + dt_bias[head])
+            let neg = - std.f32.exp(a_log[head]) * sp
+            decay.push(std.f32.exp(neg))
+        }
+        delta_rule_head(q, k, v, decay, beta, d)
+    } })
+
+    let core = engine.oracle.math.Mat.zeros(t_len, v_dim)
+    for head in 0..heads.len() {
+        let hmat = heads[head]
+        for t in 0..t_len {
+            let dst = core.row_mut(t)
+            let src = hmat.row(t)
+            for j in 0..d {
+                dst[head * d + j] = src[j]
+            }
+        }
+    }
+    engine.oracle.math.rms_norm_eps(
+        mut core.data.view_of_mut(),
+        norm_w,
+        d,
+        .Plain,
+        geom.rms_norm_eps,
+    )
+    match geom.gdn_gate_act {
+        .Sigmoid => {
+            for i in 0..core.data.len() {
+                core.data[i] *= engine.oracle.math.sigmoid(z.data[i])
+            }
+        }
+        .Silu => {
+            for i in 0..core.data.len() {
+                core.data[i] *= engine.oracle.math.silu(z.data[i])
+            }
+        }
+    }
+    engine.oracle.math.linear(core, w_out)
+}
+
+priv fn rms_norm_heads(mut m: engine.oracle.math.Mat, w: [f32], eps: f32) {
+    engine.oracle.math.rms_norm_eps(mut m.data.view_of_mut(), w, w.len(), .ZeroCentered, eps)
+}
+
+priv fn rope_heads(mut m: engine.oracle.math.Mat, rope: Rope, head_dim: u64) {
+    for t in 0..m.rows {
+        let row = m.row_mut(t)
+        std.slice.chunks_mut_each(mut row, head_dim, { _, mut chunk => {
+            rope_apply(rope, t, mut chunk)
+        } })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QSA indexer and full attention.
+
+/// Rust's `usize::div_ceil`.
+priv fn div_ceil_group(x: u64, d: u64) -> u64 {
+    let q = x / d
+    if x % d != 0 { q + 1 } else { q }
+}
+
+@derive(Copy)
+priv struct QsaCfg {
+    priv idx_hq: u64
+    priv idx_dim: u64
+    priv idx_group: u64
+    priv idx_budget: u64
+}
+
+priv fn indexer(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    x: engine.oracle.math.Mat,
+    rope: Rope,
+    cfg: QsaCfg,
+) -> Selection needs { std.sys.Fs } fails { ForwardError } {
+    let idx_hq = cfg.idx_hq
+    let idx_dim = cfg.idx_dim
+    let idx_group = cfg.idx_group
+    let idx_budget = cfg.idx_budget
+    let p = "${geom.tensor_prefix}layers.${layer}.self_attn.indexer."
+    let q_dim = idx_hq * idx_dim
+    let w_qk = load(fq, "${p}index_qk_proj.weight", q_dim + idx_dim, geom.hidden)?
+    let q_ln = vector(fq, "${p}q_layernorm.weight", idx_dim)?
+    let k_ln = vector(fq, "${p}k_layernorm.weight", idx_dim)?
+
+    let t_len = x.rows
+    let qk = engine.oracle.math.linear(x, w_qk)
+    let q = engine.oracle.math.Mat.zeros(t_len, q_dim)
+    for t in 0..t_len {
+        let src = qk.row(t)
+        let dst = q.row_mut(t)
+        for j in 0..q_dim {
+            dst[j] = src[j]
+        }
+    }
+    rms_norm_heads(mut q, q_ln, geom.rms_norm_eps)
+    rope_heads(mut q, rope, idx_dim)
+
+    let n_groups = div_ceil_group(t_len, idx_group)
+    let kc = engine.oracle.math.Mat.zeros(n_groups, idx_dim)
+    for g in 0..n_groups {
+        let row = kc.row_mut(g)
+        let end = std.num.min((g + 1) * idx_group, t_len)
+        for t in g * idx_group..end {
+            let k = qk.row(t)
+            for j in 0..idx_dim {
+                row[j] += k[q_dim + j]
+            }
+        }
+        let inv_group = idx_group.to_f32()
+        for j in 0..idx_dim {
+            row[j] /= inv_group
+        }
+        engine.oracle.math.rms_norm_eps(mut row, k_ln, idx_dim, .ZeroCentered, geom.rms_norm_eps)
+        rope_apply(rope, g * idx_group, mut row)
+    }
+
+    let inv_sqrt = 1.0 / std.f32.sqrt(idx_dim.to_f32())
+    let budget_groups = engine.qwen.geom.idx_budget_groups(idx_budget, idx_group)
+    let groups = engine.oracle.math.par_map(t_len, { t => {
+        let complete = (t + 1) / idx_group
+        let scores: Vec<f32> = Vec.with_capacity<f32>(complete)
+        for g in 0..complete {
+            let k = kc.row(g)
+            let q_row = q.row(t)
+            let relu_sum: f32 = 0.0
+            for h in 0..idx_hq {
+                let lo = h * idx_dim
+                relu_sum += std.f32.max(engine.oracle.math.dot(q_row[lo..lo + idx_dim], k), 0.0)
+            }
+            scores.push(relu_sum * inv_sqrt)
+        }
+        select_groups(scores, budget_groups)
+    } })
+    Selection { groups, kc, group: idx_group, budget: idx_budget }
+}
+
+priv fn full_attn(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    x: engine.oracle.math.Mat,
+    rope: Rope,
+    tap: Tap -> (),
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let h = geom.hidden
+    let hq = geom.hq
+    let hkv = geom.hkv
+    let hd = geom.head_dim
+    let p = "${geom.tensor_prefix}layers.${layer}.self_attn."
+    let q_dim = hq * hd
+    let kv_dim = hkv * hd
+    let w_q = load(fq, "${p}q_proj.weight", 2 * q_dim, h)?
+    let w_k = load(fq, "${p}k_proj.weight", kv_dim, h)?
+    let w_v = load(fq, "${p}v_proj.weight", kv_dim, h)?
+    let w_o = load(fq, "${p}o_proj.weight", h, q_dim)?
+    let q_nw = vector(fq, "${p}q_norm.weight", hd)?
+    let k_nw = vector(fq, "${p}k_norm.weight", hd)?
+
+    let t_len = x.rows
+    let qg = engine.oracle.math.linear(x, w_q)
+    let q = engine.oracle.math.Mat.zeros(t_len, q_dim)
+    for t in 0..t_len {
+        let qg_row = qg.row(t)
+        let dst = q.row_mut(t)
+        for head in 0..hq {
+            let base = head * 2 * hd
+            for j in 0..hd {
+                dst[head * hd + j] = qg_row[base + j]
+            }
+        }
+    }
+    let k = engine.oracle.math.linear(x, w_k)
+    let v = engine.oracle.math.linear(x, w_v)
+    rms_norm_heads(mut q, q_nw, geom.rms_norm_eps)
+    rms_norm_heads(mut k, k_nw, geom.rms_norm_eps)
+    rope_heads(mut q, rope, hd)
+    rope_heads(mut k, rope, hd)
+
+    let sel: Option<Selection> = match geom.attn {
+        .Qsa { budget, idx_hq, idx_dim, idx_group } => {
+            let s = indexer(
+                fq,
+                geom,
+                layer,
+                x,
+                rope,
+                QsaCfg { idx_hq, idx_dim, idx_group, idx_budget: budget },
+            )?
+            tap(Tap.Indexer { layer, sel: s })
+            .Some(s)
+        }
+        .DenseGqa => .None
+    }
+
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let gqa = hq / hkv
+    let rows_per_chunk: u64 = 16
+    let attn = engine.oracle.math.Mat.zeros(t_len, q_dim)
+    if sel is .Some(s) {
+        attn_chunks(mut attn, qg, q, k, v, s, true, hq, hd, gqa, scale, q_dim, rows_per_chunk)
+    } else {
+        // The dense branch never reads a selection row; the placeholder keeps the chunk
+        // body one function instead of duplicating Rust's loop.
+        let none_sel = Selection {
+            groups: Vec.new<Vec<u32>>()
+            kc: engine.oracle.math.Mat.zeros(0, 0)
+            group: 1
+            budget: 0
+        }
+        attn_chunks(
+            mut attn,
+            qg,
+            q,
+            k,
+            v,
+            none_sel,
+            false,
+            hq,
+            hd,
+            gqa,
+            scale,
+            q_dim,
+            rows_per_chunk,
+        )
+    }
+    let out = engine.oracle.math.linear(attn, w_o)
+    tap(Tap.AttnOut { layer, out })
+    out
+}
+
+/// One `par_chunks_mut` worker over `attn.data`: `rows_per_chunk` query rows at a time.
+/// `masked` picks Rust's `Some(sel)` arm (the QSA token row) over the dense `0..=t` causal list.
+priv fn attn_chunks(
+    mut attn: engine.oracle.math.Mat,
+    qg: engine.oracle.math.Mat,
+    q: engine.oracle.math.Mat,
+    k: engine.oracle.math.Mat,
+    v: engine.oracle.math.Mat,
+    sel: Selection,
+    masked: bool,
+    hq: u64,
+    hd: u64,
+    gqa: u64,
+    scale: f32,
+    q_dim: u64,
+    rows_per_chunk: u64,
+) {
+    engine.oracle.math.par_chunks_mut(
+        mut attn.data.view_of_mut(),
+        rows_per_chunk * q_dim,
+        { chunk_idx, mut chunk => {
+            let kv: Vec<u64> = []
+            let probs: Vec<f32> = []
+            let sel_row: Vec<i32> = []
+            let t0 = chunk_idx * rows_per_chunk
+            let rows_here = chunk.len() / q_dim
+            for off in 0..rows_here {
+                let t = t0 + off
+                kv.clear()
+                if masked {
+                    sel.token_row_into(t, mut sel_row)
+                    for i in 0..sel_row.len() {
+                        if sel_row[i] >= 0 {
+                            kv.push(sel_row[i].to_u64())
+                        }
+                    }
+                } else {
+                    for i in 0..=t {
+                        kv.push(i)
+                    }
+                }
+                if probs.len() > kv.len() {
+                    probs.truncate(kv.len())
+                }
+                while probs.len() < kv.len() {
+                    probs.push(0.0)
+                }
+                let qg_row = qg.row(t)
+                let q_row = q.row(t)
+                for head in 0..hq {
+                    let span_lo = (head / gqa) * hd
+                    let qh = q_row[head * hd..(head + 1) * hd]
+                    for j in 0..kv.len() {
+                        let k_row = k.row(kv[j])
+                        probs[j] = engine.oracle.math.dot(qh, k_row[span_lo..span_lo + hd])
+                            * scale
+                    }
+                    engine.oracle.math.softmax_in_place(mut probs.view_of_mut())
+                    let out_base = off * q_dim + head * hd
+                    for j in 0..kv.len() {
+                        let v_row = v.row(kv[j])
+                        let pr = probs[j]
+                        for i in 0..hd {
+                            chunk[out_base + i] += pr * v_row[span_lo + i]
+                        }
+                    }
+                    let gate_base = head * 2 * hd + hd
+                    for i in 0..hd {
+                        chunk[out_base + i] *= engine.oracle.math.sigmoid(qg_row[gate_base + i])
+                    }
+                }
+            }
+        } },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Feed-forward blocks.
+
+priv fn expert_ffn(
+    fq: engine.fitq.Fitq,
+    p: str,
+    e: u64,
+    hidden: u64,
+    moe_inter: u64,
+    x: engine.oracle.math.Mat,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let w_gu = load(fq, "${p}experts.${e}.gate_up", 2 * moe_inter, hidden)?
+    let w_dn = load(fq, "${p}experts.${e}.down", hidden, moe_inter)?
+    let gu = engine.oracle.math.linear_serial(x, w_gu)
+    let act = engine.oracle.math.Mat.zeros(x.rows, moe_inter)
+    for t in 0..x.rows {
+        let gu_row = gu.row(t)
+        let dst = act.row_mut(t)
+        for j in 0..moe_inter {
+            dst[j] = engine.oracle.math.silu(gu_row[j]) * gu_row[moe_inter + j]
+        }
+    }
+    engine.oracle.math.linear_serial(act, w_dn)
+}
+
+@derive(Copy)
+priv struct MoeCfg {
+    priv n_experts: u64
+    priv top_k: u64
+    priv moe_inter: u64
+    priv shared_inter: u64
+}
+
+priv fn moe(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    x: engine.oracle.math.Mat,
+    cfg: MoeCfg,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let n_experts = cfg.n_experts
+    let top_k = cfg.top_k
+    let moe_inter = cfg.moe_inter
+    let shared_inter = cfg.shared_inter
+    let h = geom.hidden
+    let p = "${geom.tensor_prefix}layers.${layer}.mlp."
+    let w_router = load(fq, "${p}gate.weight", n_experts, h)?
+    let probs = engine.oracle.math.linear(x, w_router)
+    let routes: Vec<Vec<(u64, f32)>> = Vec.with_capacity<Vec<(u64, f32)>>(n_experts)
+    for _ in 0..n_experts {
+        routes.push(Vec.new<(u64, f32)>())
+    }
+    for t in 0..x.rows {
+        let row = probs.row_mut(t)
+        engine.oracle.math.softmax_in_place(mut row)
+        let order = engine.oracle.math.argsort_desc(row)
+        order.truncate(top_k)
+        let total: f32 = 0.0
+        for i in 0..order.len() {
+            total += row[order[i]]
+        }
+        for i in 0..order.len() {
+            let e = order[i]
+            routes[e].push((t, row[e] / total))
+        }
+    }
+
+    let active: Vec<u64> = Vec.with_capacity<u64>(n_experts)
+    for e in 0..n_experts {
+        if routes[e].len() > 0 {
+            active.push(e)
+        }
+    }
+    let out = engine.oracle.math.Mat.zeros(x.rows, h)
+    // Rust runs the per-expert FFN on a thread pool and folds the results back in
+    // `active` order; `par_map` here is serial, so the accumulation order is the same.
+    for ai in 0..active.len() {
+        let e = active[ai]
+        let xe = engine.oracle.math.Mat.zeros(routes[e].len(), h)
+        for r in 0..routes[e].len() {
+            let t = routes[e][r].0
+            let src = x.row(t)
+            let dst = xe.row_mut(r)
+            for j in 0..h {
+                dst[j] = src[j]
+            }
+        }
+        let ye = expert_ffn(fq, p, e, h, moe_inter, xe)?
+        for r in 0..routes[e].len() {
+            let t = routes[e][r].0
+            let w = routes[e][r].1
+            let ye_row = ye.row(r)
+            let out_row = out.row_mut(t)
+            for j in 0..h {
+                out_row[j] += ye_row[j] * w
+            }
+        }
+    }
+
+    let w_sg = load(fq, "${p}shared_expert.gate_proj.weight", shared_inter, h)?
+    let w_su = load(fq, "${p}shared_expert.up_proj.weight", shared_inter, h)?
+    let w_sd = load(fq, "${p}shared_expert.down_proj.weight", h, shared_inter)?
+    let w_sgate = load(fq, "${p}shared_expert_gate.weight", 1, h)?
+    let act = engine.oracle.math.linear(x, w_sg)
+    let up = engine.oracle.math.linear(x, w_su)
+    for i in 0..act.data.len() {
+        act.data[i] = engine.oracle.math.silu(act.data[i]) * up.data[i]
+    }
+    let shared = engine.oracle.math.linear(act, w_sd)
+    let gate = engine.oracle.math.linear(x, w_sgate)
+    for t in 0..x.rows {
+        let g = engine.oracle.math.sigmoid(gate.row(t)[0])
+        let shared_row = shared.row(t)
+        let out_row = out.row_mut(t)
+        for j in 0..h {
+            out_row[j] += g * shared_row[j]
+        }
+    }
+    out
+}
+
+priv fn dense_swiglu(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    x: engine.oracle.math.Mat,
+    inter: u64,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let h = geom.hidden
+    let p = "${geom.tensor_prefix}layers.${layer}.mlp."
+    let w_gate = load(fq, "${p}gate_proj.weight", inter, h)?
+    let w_up = load(fq, "${p}up_proj.weight", inter, h)?
+    let w_down = load(fq, "${p}down_proj.weight", h, inter)?
+    let act = engine.oracle.math.linear(x, w_gate)
+    let up = engine.oracle.math.linear(x, w_up)
+    for i in 0..act.data.len() {
+        act.data[i] = engine.oracle.math.silu(act.data[i]) * up.data[i]
+    }
+    engine.oracle.math.linear(act, w_down)
+}
+
+// ---------------------------------------------------------------------------
+// Layer loop.
+
+priv fn perturb(mut hidden: engine.oracle.math.Mat, p: Perturb) {
+    let noise = engine.oracle.math.Gaussian.new(PERTURB_SEED)
+    for t in 0..hidden.rows {
+        let row = hidden.row_mut(t)
+        let sum: f32 = 0.0
+        for i in 0..row.len() {
+            sum += row[i] * row[i]
+        }
+        let rms = std.f32.sqrt(sum / row.len().to_f32())
+        for i in 0..row.len() {
+            row[i] += p.rel_rms * rms * noise.sample()
+        }
+    }
+}
+
+/// Runs one sublayer over `hidden` and folds the result back in. Only the
+/// normalization and residual wiring depend on `ResidualKind`; the body does not.
+priv fn sublayer(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    mut hidden: engine.oracle.math.Mat,
+    hyper: str,
+    norm: str,
+    body: engine.oracle.math.Mat -> Result<engine.oracle.math.Mat, ForwardError>,
+) -> () needs { std.sys.Fs } fails { ForwardError } {
+    let lp = "${geom.tensor_prefix}layers.${layer}."
+    match geom.residual {
+        .HyperConn4 { rank } => {
+            let p = "${lp}${hyper}"
+            let (mixed, normed) = hc_mix(fq, geom, rank, p, hidden)?
+            let gains = hc_gains(fq, geom, p, normed)?
+            let out = body(mixed)?
+            hc_inject(mut hidden, out, gains, geom.hidden)
+        }
+        .RmsNorm => {
+            let mixed = rms_norm_sublayer(fq, geom, "${lp}${norm}", hidden)?
+            let out = body(mixed)?
+            add_residual(mut hidden, out)
+        }
+    }
+}
+
+priv fn ffn(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    layer: u64,
+    x: engine.oracle.math.Mat,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    match geom.ffn {
+        .Moe { n_experts, top_k, moe_inter, shared_inter } => moe(
+            fq,
+            geom,
+            layer,
+            x,
+            MoeCfg { n_experts, top_k, moe_inter, shared_inter },
+        )?
+        .DenseSwiGlu { inter } => dense_swiglu(fq, geom, layer, x, inter)?
+    }
+}
+
+pub fn forward(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    ids: [u32],
+    perturbation: Option<Perturb>,
+    tap: Tap -> (),
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { ForwardError } {
+    let t_len = ids.len()
+    let h = geom.hidden
+    let rope = rope_new(t_len, geom.rotary_dim, geom.rope_theta)
+    let rows: Vec<u64> = Vec.with_capacity<u64>(t_len)
+    for i in 0..t_len {
+        rows.push(ids[i].to_u64())
+    }
+    let embed_data = decode_rows(fq, "${geom.tensor_prefix}embed_tokens.weight", rows)?
+    let embed = match try engine.oracle.math.Mat.from_vec(t_len, h, move embed_data) {
+        .Ok(m) => m
+        .Err(e) => fail ForwardError.Math { error: e }
+    }
+    tap(Tap.Embed { hidden: embed })
+
+    let hidden = engine.oracle.math.Mat.zeros(t_len, geom.hc_dim())
+    for t in 0..t_len {
+        let row = hidden.row_mut(t)
+        let src = embed.row(t)
+        for s in 0..(row.len() / h) {
+            for j in 0..h {
+                row[s * h + j] = src[j]
+            }
+        }
+    }
+
+    for layer in 0..geom.n_layers {
+        match geom.ple {
+            .Some(ple_cfg) => {
+                if ple_cfg.layer == layer {
+                    let ple_out = ple(fq, geom, ple_cfg, hidden, ids)?
+                    add_residual(mut hidden, ple_out)
+                    tap(Tap.AfterPle { layer, hidden })
+                }
+            }
+            .None => {}
+        }
+        sublayer(
+            fq,
+            geom,
+            layer,
+            mut hidden,
+            "attn_hyper_connection.",
+            "input_layernorm.weight",
+            { mixed => {
+                if geom.is_full_attn(layer) {
+                    try full_attn(fq, geom, layer, mixed, rope, tap)
+                } else {
+                    try gdn(fq, geom, layer, mixed)
+                }
+            } },
+        )?
+        match perturbation {
+            .Some(p) => {
+                if layer == PERTURB_AFTER_LAYER {
+                    perturb(mut hidden, p)
+                }
+            }
+            .None => {}
+        }
+        tap(Tap.AfterAttn { layer, hidden })
+        sublayer(
+            fq,
+            geom,
+            layer,
+            mut hidden,
+            "mlp_hyper_connection.",
+            "post_attention_layernorm.weight",
+            { mixed => try ffn(fq, geom, layer, mixed) },
+        )?
+        tap(Tap.LayerDone { layer, hidden })
+    }
+
+    match geom.residual {
+        .HyperConn4 { rank } => {
+            let (final_mix, normed) = hc_mix(
+                fq,
+                geom,
+                rank,
+                "${geom.tensor_prefix}hyper_connection_mixer.",
+                hidden,
+            )?
+            final_mix
+        }
+        .RmsNorm => rms_norm_sublayer(fq, geom, "${geom.tensor_prefix}norm.weight", hidden)?
+    }
+}

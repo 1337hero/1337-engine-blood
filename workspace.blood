@@ -1,0 +1,3 @@
+Workspace {
+    members: ["engine", "probes/hip", "probes/parser", "probes/sched"]
+}

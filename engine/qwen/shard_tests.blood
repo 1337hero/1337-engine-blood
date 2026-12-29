@@ -1,0 +1,800 @@
+namespace engine.qwen.geom
+
+// Host-only shard checker: reassemble the per-rank views of TP=1/2/3 back into the
+// whole tensors and prove every shard cut is an exact partition. Ported from the
+// saber-engine pattern (`tools/pack/check_tp1_vs_tp2.py`), adapted to a single FITQ
+// container plus `ShardPlan`s: instead of comparing pack files, this walks every
+// record each rank consumes and checks the byte intervals of the whole-tensor
+// record they slice out of — per rank, per part — cover the record exactly once
+// (sharded) or once per rank (replicated). No GPU, no payload reads: header spans
+// and the plan ranges are the entire input.
+//
+// The interval arithmetic mirrors the slicing in `weights/plain8.rs` and
+// `weights/moe.rs` (row spans `r0*cols`, 16-row packed stream tiles, 32-row
+// out_signs groups, `/32` sign_in column groups, per-row-tile stream column
+// chunks). The GPU oracle stays the authority that those slices compute correctly;
+// this test's job is the partition arithmetic the oracle cannot see through: the
+// 128-aligned vocab/inter cuts, the uneven (6,5,5) GDN k-head split, the
+// (171,171,170) expert split, replicated-vs-partitioned KV heads, and PLE shards.
+
+priv const CFG_QWEN4: str = r#"{"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text", "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320, "hc_lowrank": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid", "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4, "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8, "ngram_size": 3, "split_ngram_parts": 128, "full_attention_interval": 4, "partial_rotary_factor": 0.25, "rope_parameters": {"rope_theta": 10000000.0}}}"#
+priv const CFG_QWEN35: str = r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320, "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256, "intermediate_size": 17408, "full_attention_interval": 4, "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}}}"#
+// Qwen3.8-Flash-Next: MoE-512 with a 16-head GDN and PLE, no checkpoint on disk yet.
+// Keep in sync with `geom_tests::flash_cfg`.
+priv const CFG_FLASH_NEXT: str = r#"{"text_config": {"model_type": "qwen4_exp_text", "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 262144, "hc_lowrank": 320, "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid", "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048, "indexer_compress_ratio": 4, "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640, "full_attention_interval": 4, "partial_rotary_factor": 0.25, "rope_parameters": {"rope_theta": 10000000.0}}}"#
+
+priv fn cfg_qwen4() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(CFG_QWEN4)?
+}
+
+priv fn cfg_qwen35() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(CFG_QWEN35)?
+}
+
+priv fn cfg_flash_next() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(CFG_FLASH_NEXT)?
+}
+
+priv fn plans(geom: QwenGeom, tp: u64) -> Option<Vec<ShardPlan>> {
+    match try ShardPlan.new(geom, tp, 0) {
+        .Err(_) => return .None
+        .Ok(_) => {}
+    }
+    let out: Vec<ShardPlan> = []
+    for r in 0..tp {
+        let plan = match try ShardPlan.new(geom, tp, r) {
+            .Ok(p) => p
+            .Err(_) => {
+                assert false
+                return .None
+            }
+        }
+        out.push(plan)
+    }
+    .Some(out)
+}
+
+/// Assert `ranges` (one per rank, in rank order) exactly tile `[0, total)` in order.
+priv fn assert_tiles(_what: str, total: u64, ranges: [(u64, u64)]) {
+    let cursor: u64 = 0
+    for r in 0..ranges.len() {
+        let s = ranges[r].0
+        let e = ranges[r].1
+        assert s == cursor
+        assert e >= s && e <= total
+        cursor = e
+    }
+    assert cursor == total
+}
+
+/// Byte-interval ledger over whole-record spans: each add() records the source
+/// interval a rank uses out of one record part; verify() proves every byte of the
+/// part is used exactly `want` times across all ranks.
+priv struct Part {
+    key: str
+    len: u64
+    want: u64
+    events: Vec<(i64, i64)>
+    bad: Option<str>
+}
+
+priv struct Cover {
+    parts: Vec<Part>
+}
+
+priv fn Cover.new() -> Cover {
+    Cover { parts: Vec.new() }
+}
+
+priv fn Cover.add(
+    mut cov: Cover,
+    key: str,
+    len: u64,
+    want: u64,
+    start: u64,
+    end: u64,
+) {
+    let idx: Option<u64> = .None
+    for i in 0..cov.parts.len() {
+        if cov.parts[i].key == key {
+            idx = .Some(i)
+        }
+    }
+    if idx is .Some(found) {
+        if cov.parts[found].want != want {
+            let old_want = cov.parts[found].want
+            cov.parts[found].bad =
+                .Some("$key: expected by want=$old_want and want=$want in the same plan")
+        }
+        cov.parts[found].events.push((start.to_i64(), 1i64))
+        cov.parts[found].events.push((end.to_i64(), -1i64))
+    } else {
+        let events: Vec<(i64, i64)> = []
+        events.push((start.to_i64(), 1i64))
+        events.push((end.to_i64(), -1i64))
+        cov.parts.push(Part {
+            key: key.clone()
+            len
+            want
+            events
+            bad: .None
+        })
+    }
+}
+
+priv fn Cover.verify(mut cov: Cover) -> Vec<str> {
+    let faults: Vec<str> = []
+    for p in mut cov.parts {
+        let part_bad = std.mem.take(mut p.bad)
+        if part_bad is .Some(msg) {
+            faults.push(msg.clone())
+            continue
+        }
+        p.events.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+        let depth: i64 = 0
+        let pos: i64 = 0
+        let i: u64 = 0
+        let fail_msg: Option<str> = .None
+        while i < p.events.len() {
+            let at = p.events[i].0
+            if depth != p.want.to_i64() && at > pos {
+                fail_msg = .Some(
+                    "${p.key}: depth $depth over [$pos,$at), expected ${p.want}",
+                )
+                break
+            }
+            while i < p.events.len() && p.events[i].0 == at {
+                depth += p.events[i].1
+                i += 1
+            }
+            pos = at
+        }
+        if fail_msg is .None && (depth != 0 || pos != p.len.to_i64()) {
+            fail_msg = .Some(
+                "${p.key}: coverage ends at $pos depth $depth, want span ${p.len}",
+            )
+        }
+        if fail_msg is .Some(msg) {
+            faults.push(msg.clone())
+        }
+    }
+    faults
+}
+
+priv fn shape2(rec: engine.fitq.TensorRec) -> (u64, u64) {
+    assert rec.shape.len() > 0
+    let rows = rec.shape[0]
+    let prod: u64 = 1
+    for i in 1..rec.shape.len() {
+        prod *= rec.shape[i]
+    }
+    (rows, std.num.max(prod, 1))
+}
+
+priv fn exact_bytes(dtype: str) -> u64 {
+    if dtype == "BF16" || dtype == "F16" {
+        2
+    } else if dtype == "F32" {
+        4
+    } else {
+        assert false
+        0
+    }
+}
+
+priv fn signs_bits_len(fq: engine.fitq.Fitq, name: str) -> u64 fails { GeomError } {
+    let rec = fitq_get(fq, name)?
+    match rec.kind {
+        .Signs { bits, .. } => bits.len
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn require_tensor(fq: engine.fitq.Fitq, name: str) -> () fails { GeomError } {
+    let _ = fitq_get(fq, name)?
+}
+
+/// The rows `ranges` select out of every part of `name`, as intervals into the whole
+/// record. Mirrors `load_plain8_rows` / `load_packed_rows` / exact row slicing.
+priv fn add_rows(
+    fq: engine.fitq.Fitq,
+    mut cov: Cover,
+    name: str,
+    ranges: [(u64, u64)],
+    want: u64,
+) -> () fails { GeomError } {
+    let rec = fitq_get(fq, name)?
+    let pair = shape2(rec)
+    let cols = pair.1
+    match rec.kind {
+        .Exact { dtype, data } => {
+            let eb = exact_bytes(dtype)
+            for r in ranges {
+                cov.add(
+                    "${name}#data"
+                    data.len
+                    want
+                    r.0 * cols * eb
+                    r.1 * cols * eb
+                )
+            }
+        }
+        .Int8Row { scale, u8_part } => {
+            for r in ranges {
+                cov.add("${name}#u8", u8_part.len, want, r.0 * cols, r.1 * cols)
+                cov.add("${name}#scale", scale.len, want, r.0 * 2, r.1 * 2)
+            }
+        }
+        .Plain8 { s_row, u8_part, out_signs, .. } => {
+            for r in ranges {
+                cov.add("${name}#u8", u8_part.len, want, r.0 * cols, r.1 * cols)
+                cov.add("${name}#s_row", s_row.len, want, r.0 * 2, r.1 * 2)
+                if out_signs is .Some(os) {
+                    cov.add("${name}#out_signs", os.len, want, r.0 / 32 * 4, r.1 / 32 * 4)
+                }
+            }
+        }
+        .Packed { code, s_row, streams, out_signs, .. } => {
+            let rw = cols / 16 * code.w * 4
+            for r in ranges {
+                cov.add(
+                    "${name}#streams"
+                    streams.len
+                    want
+                    r.0 / 16 * rw
+                    r.1 / 16 * rw
+                )
+                cov.add("${name}#s_row", s_row.len, want, r.0 * 2, r.1 * 2)
+                if out_signs is .Some(os) {
+                    cov.add("${name}#out_signs", os.len, want, r.0 / 32 * 4, r.1 / 32 * 4)
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+/// Columns `[c0,c1)` out of every row of `name`, plus the per-row parts the loader
+/// re-reads whole on the column path (`s_row`, `out_signs`, `scale`) at `full_want`,
+/// plus the sign_in columns this rank now owns.
+priv fn add_cols(
+    fq: engine.fitq.Fitq,
+    mut cov: Cover,
+    name: str,
+    c0: u64,
+    c1: u64,
+    want: u64,
+    full_want: u64,
+) -> () fails { GeomError } {
+    let rec = fitq_get(fq, name)?
+    let pair = shape2(rec)
+    let rows = pair.0
+    let cols = pair.1
+    let sub = c1 - c0
+    match rec.kind {
+        .Exact { dtype, data } => {
+            let eb = exact_bytes(dtype)
+            for r in 0..rows {
+                let base = (r * cols + c0) * eb
+                cov.add("${name}#data", data.len, want, base, base + sub * eb)
+            }
+        }
+        .Int8Row { scale, u8_part } => {
+            for r in 0..rows {
+                let base = r * cols + c0
+                cov.add("${name}#u8", u8_part.len, want, base, base + sub)
+            }
+            cov.add("${name}#scale", scale.len, full_want, 0, scale.len)
+        }
+        .Plain8 { s_row, u8_part, out_signs, sign_in, .. } => {
+            for r in 0..rows {
+                let base = r * cols + c0
+                cov.add("${name}#u8", u8_part.len, want, base, base + sub)
+            }
+            cov.add("${name}#s_row", s_row.len, full_want, 0, s_row.len)
+            if out_signs is .Some(os) {
+                cov.add("${name}#out_signs", os.len, full_want, 0, os.len)
+            }
+            if sign_in is .Some(si) {
+                let bits = signs_bits_len(fq, si)?
+                cov.add("${si}#bits", bits, want, c0 / 32 * 4, c1 / 32 * 4)
+            }
+        }
+        .Packed { code, s_row, streams, out_signs, sign_in, .. } => {
+            let ntc = cols / 16
+            for tr in 0..rows / 16 {
+                let base = (tr * ntc + c0 / 16) * code.w * 4
+                cov.add(
+                    "${name}#streams"
+                    streams.len
+                    want
+                    base
+                    base + sub / 16 * code.w * 4
+                )
+            }
+            cov.add("${name}#s_row", s_row.len, full_want, 0, s_row.len)
+            if out_signs is .Some(os) {
+                cov.add("${name}#out_signs", os.len, full_want, 0, os.len)
+            }
+            if sign_in is .Some(si) {
+                let bits = signs_bits_len(fq, si)?
+                cov.add("${si}#bits", bits, want, c0 / 32 * 4, c1 / 32 * 4)
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+/// Every part of `name` used whole by `want` rank(s) (replicated or gathered records).
+priv fn add_whole(
+    fq: engine.fitq.Fitq,
+    mut cov: Cover,
+    name: str,
+    want: u64,
+) -> () fails { GeomError } {
+    let rec = fitq_get(fq, name)?
+    match rec.kind {
+        .Exact { data, .. } => cov.add("${name}#data", data.len, want, 0, data.len)
+        .Int8Row { scale, u8_part } => {
+            cov.add("${name}#u8", u8_part.len, want, 0, u8_part.len)
+            cov.add("${name}#scale", scale.len, want, 0, scale.len)
+        }
+        .Plain8 { s_row, u8_part, out_signs, .. } => {
+            cov.add("${name}#u8", u8_part.len, want, 0, u8_part.len)
+            cov.add("${name}#s_row", s_row.len, want, 0, s_row.len)
+            if out_signs is .Some(os) {
+                cov.add("${name}#out_signs", os.len, want, 0, os.len)
+            }
+        }
+        .Packed { s_row, streams, out_signs, .. } => {
+            cov.add("${name}#streams", streams.len, want, 0, streams.len)
+            cov.add("${name}#s_row", s_row.len, want, 0, s_row.len)
+            if out_signs is .Some(os) {
+                cov.add("${name}#out_signs", os.len, want, 0, os.len)
+            }
+        }
+        .PackedRow { scale, streams, .. } => {
+            cov.add("${name}#streams", streams.len, want, 0, streams.len)
+            cov.add("${name}#scale", scale.len, want, 0, scale.len)
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+/// One TP configuration's worth of per-rank reads: every sliced record must cover its
+/// span once across the ranks; whole-read records must match their replication degree.
+priv fn ledger_one_tp(
+    geom: QwenGeom,
+    fq: engine.fitq.Fitq,
+    tp: u64,
+) -> Vec<str> fails { GeomError } {
+    let ps = match plans(geom, tp) {
+        .Some(p) => p
+        .None => {
+            let empty: Vec<str> = []
+            return empty
+        }
+    }
+    geom.validate_tp(fq, tp, ps)?
+    let p: view str = geom.tensor_prefix
+    let kv_mult: u64 = if ps[0].hkv_local == geom.hkv { tp } else { 1 }
+    let d = geom.head_dim
+    let owned = ps[0].moe_mode == MoeShardMode.OwnedExperts
+    let cov = Cover.new()
+    for plan in ps {
+        add_whole(fq, mut cov, "${p}embed_tokens.weight", tp)?
+        add_rows(fq, mut cov, "lm_head.weight", [(plan.vocab_start, plan.vocab_end)], 1)?
+        for l in 0..geom.n_layers {
+            let lp = "${p}layers.$l."
+            if geom.is_full_attn(l) {
+                let qg = plan.hq_start * 2 * d
+                add_rows(
+                    fq
+                    mut cov
+                    "${lp}self_attn.q_proj.weight"
+                    [(qg, qg + plan.hq_local * 2 * d)]
+                    1
+                )?
+                let kv = (plan.hkv_start * d, (plan.hkv_start + plan.hkv_local) * d)
+                add_rows(fq, mut cov, "${lp}self_attn.k_proj.weight", [kv], kv_mult)?
+                add_rows(fq, mut cov, "${lp}self_attn.v_proj.weight", [kv], kv_mult)?
+                let o = (plan.hq_start * d, (plan.hq_start + plan.hq_local) * d)
+                add_cols(fq, mut cov, "${lp}self_attn.o_proj.weight", o.0, o.1, 1, tp)?
+            } else {
+                let hd = geom.gdn_d
+                let hk = geom.gdn_hk
+                let k = (plan.gdn_hk_start * hd, (plan.gdn_hk_start + plan.gdn_hk_local) * hd)
+                let v = (plan.gdn_hv_start * hd, (plan.gdn_hv_start + plan.gdn_hv_local) * hd)
+                let qkv = [
+                    k
+                    (hk * hd + k.0, hk * hd + k.1)
+                    (2 * hk * hd + v.0, 2 * hk * hd + v.1)
+                ]
+                add_rows(fq, mut cov, "${lp}linear_attn.in_proj_qkv.weight", qkv, 1)?
+                add_rows(fq, mut cov, "${lp}linear_attn.conv1d.weight", qkv, 1)?
+                add_rows(fq, mut cov, "${lp}linear_attn.in_proj_z.weight", [v], 1)?
+                let vh = (plan.gdn_hv_start, plan.gdn_hv_start + plan.gdn_hv_local)
+                let names = ["in_proj_a.weight", "in_proj_b.weight", "A_log", "dt_bias"]
+                for name in names {
+                    add_rows(fq, mut cov, "${lp}linear_attn.$name", [vh], 1)?
+                }
+                add_cols(fq, mut cov, "${lp}linear_attn.out_proj.weight", v.0, v.1, 1, tp)?
+            }
+
+            match geom.ffn {
+                .DenseSwiGlu { .. } => {
+                    let i = (plan.dense_inter_start, plan.dense_inter_end)
+                    add_rows(fq, mut cov, "${lp}mlp.gate_proj.weight", [i], 1)?
+                    add_rows(fq, mut cov, "${lp}mlp.up_proj.weight", [i], 1)?
+                    add_cols(fq, mut cov, "${lp}mlp.down_proj.weight", i.0, i.1, 1, tp)?
+                }
+                .Moe { moe_inter, shared_inter, .. } => {
+                    let i0: u64 = if owned { 0 } else { plan.rank * (moe_inter / tp) }
+                    let i1: u64 =
+                        if owned { moe_inter } else { (plan.rank + 1) * (moe_inter / tp) }
+                    let full_want: u64 = if owned { 1 } else { tp }
+                    for e in plan.expert_start..plan.expert_end {
+                        let gu = [(i0, i1), (moe_inter + i0, moe_inter + i1)]
+                        add_rows(fq, mut cov, "${lp}mlp.experts.$e.gate_up", gu, 1)?
+                        add_cols(
+                            fq
+                            mut cov
+                            "${lp}mlp.experts.$e.down"
+                            i0
+                            i1
+                            1
+                            full_want
+                        )?
+                    }
+                    if owned && plan.rank != 0 {
+                        // shared expert lives only on rank 0
+                    } else {
+                        // The shared expert is read whole per loading rank and sliced in
+                        // RAM before quantization, so its replication degree is the
+                        // number of loading ranks.
+                        let want: u64 = if owned { 1 } else { tp }
+                        let snames = ["gate_proj.weight", "up_proj.weight", "down_proj.weight"]
+                        for sname in snames {
+                            add_whole(
+                                fq
+                                mut cov
+                                "${lp}mlp.shared_expert.$sname"
+                                want
+                            )?
+                        }
+                    }
+                    let _ = shared_inter
+                }
+            }
+
+            let ple_opt = geom.ple
+            if ple_opt is .Some(ple) {
+                if l == ple.layer && ple.placement == PlePlacement.Vram {
+                    for sh in plan.ple_shard_start..plan.ple_shard_end {
+                        add_whole(
+                            fq
+                            mut cov
+                            "${lp}ple.ple_embedding.ngram_embedding.shard_${sh}.weight"
+                            1
+                        )?
+                    }
+                }
+            }
+        }
+    }
+    cov.verify()
+}
+
+priv fn fixture_dir(var: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(var) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+priv fn checkpoints() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let entries = [("Qwen4-35B-A3B", "QWEN4_MODEL_DIR"), ("Qwen3.8-27B", "QWEN38_MODEL_DIR")]
+    for entry in entries {
+        let dir_opt = fixture_dir(entry.1)
+        if dir_opt is .Some(d) {
+            let fitq_path = std.path.join(d, "model.fitq")
+            let exists = match try std.sys.Fs.exists(fitq_path) {
+                .Ok(b) => b
+                .Err(_) => false
+            }
+            if exists {
+                out.push((entry.0.clone(), d.clone()))
+            }
+        }
+    }
+    out
+}
+
+test "tp_plans_reassemble_every_sharded_axis" {
+    let families: Vec<(str, std.json.Value)> = []
+    families.push(("qwen4", cfg_qwen4()?))
+    families.push(("qwen35", cfg_qwen35()?))
+    families.push(("flash-next", cfg_flash_next()?))
+    for fi in 0..families.len() {
+        let cfg = families[fi].1.clone()
+        let placements = [PlePlacement.Vram, PlePlacement.HostMapped]
+        for placement in placements {
+            let geom = QwenGeom.from_config(cfg, placement)?
+            for tp in 1..=3 {
+                let ps = match plans(geom, tp) {
+                    .Some(p) => p
+                    .None => Vec.new<ShardPlan>()
+                }
+                if !ps.is_empty() {
+                    let vocab_ranges: Vec<(u64, u64)> = []
+                    for p in ps {
+                        vocab_ranges.push((p.vocab_start, p.vocab_end))
+                    }
+                    assert_tiles("vocab", geom.vocab, vocab_ranges)
+                    for r in 0..ps.len() {
+                        if r > 0 {
+                            assert ps[r].vocab_start % 128 == 0
+                        }
+                        assert ps[r].vocab_end != ps[r].vocab_start
+                    }
+
+                    let q_ranges: Vec<(u64, u64)> = []
+                    for p in ps {
+                        q_ranges.push((p.hq_start, p.hq_start + p.hq_local))
+                    }
+                    assert_tiles("q-heads", geom.hq, q_ranges)
+
+                    let kv: Vec<(u64, u64)> = []
+                    for p in ps {
+                        kv.push((p.hkv_start, p.hkv_start + p.hkv_local))
+                    }
+                    if geom.hkv % tp == 0 {
+                        assert_tiles("kv-heads", geom.hkv, kv)
+                        for p in ps {
+                            assert p.hkv_start == p.hq_start / p.kv_group_size
+                        }
+                    } else {
+                        for i in 0..kv.len() {
+                            assert kv[i] == (0, geom.hkv)
+                        }
+                    }
+
+                    let gk: Vec<(u64, u64)> = []
+                    for p in ps {
+                        gk.push((p.gdn_hk_start, p.gdn_hk_start + p.gdn_hk_local))
+                    }
+                    assert_tiles("gdn k-heads", geom.gdn_hk, gk)
+                    let gv: Vec<(u64, u64)> = []
+                    for p in ps {
+                        gv.push((p.gdn_hv_start, p.gdn_hv_start + p.gdn_hv_local))
+                    }
+                    assert_tiles("gdn v-heads", geom.gdn_hv, gv)
+                    for p in ps {
+                        assert p.gdn_hv_start == p.gdn_hk_start * geom.gdn_v_per_k()
+                    }
+                    let conv_sum: u64 = 0
+                    for p in ps {
+                        conv_sum += p.gdn_conv_dim(geom)
+                    }
+                    assert conv_sum == (2 * geom.gdn_hk + geom.gdn_hv) * geom.gdn_d
+
+                    match geom.ffn {
+                        .Moe { n_experts, moe_inter, .. } => {
+                            let owned = ps[0].moe_mode == MoeShardMode.OwnedExperts
+                            for p in ps {
+                                assert p.moe_mode == ps[0].moe_mode
+                            }
+                            let ex: Vec<(u64, u64)> = []
+                            for p in ps {
+                                ex.push((p.expert_start, p.expert_end))
+                            }
+                            if owned {
+                                assert_tiles("experts", n_experts, ex)
+                                let lens: Vec<u64> = []
+                                for i in 0..ex.len() {
+                                    lens.push(ex[i].1 - ex[i].0)
+                                }
+                                for i in 0..lens.len() {
+                                    let diff = lens[i].to_i64() - lens[0].to_i64()
+                                    assert diff <= 1 && diff >= -1
+                                }
+                            } else {
+                                for i in 0..ex.len() {
+                                    assert ex[i] == (0, n_experts)
+                                }
+                                assert moe_inter % tp == 0
+                                let inter_ranges: Vec<(u64, u64)> = []
+                                for r in 0..tp {
+                                    let il = moe_inter / tp
+                                    inter_ranges.push((r * il, (r + 1) * il))
+                                }
+                                assert_tiles("expert inter", moe_inter, inter_ranges)
+                            }
+                        }
+                        .DenseSwiGlu { inter } => {
+                            assert ps[0].expert_end == 0
+                            let dense_ranges: Vec<(u64, u64)> = []
+                            for p in ps {
+                                dense_ranges.push((p.dense_inter_start, p.dense_inter_end))
+                            }
+                            assert_tiles("dense inter", inter, dense_ranges)
+                            for r in 0..ps.len() {
+                                if r > 0 {
+                                    assert ps[r].dense_inter_start % 128 == 0
+                                }
+                            }
+                        }
+                    }
+
+                    let ple_opt = geom.ple
+                    if ple_opt is .Some(ple) {
+                        let sh: Vec<(u64, u64)> = []
+                        for p in ps {
+                            sh.push((p.ple_shard_start, p.ple_shard_end))
+                        }
+                        match ple.placement {
+                            .Vram => assert_tiles("ple shards", ple.n_shards, sh)
+                            .HostMapped => {
+                                for i in 0..sh.len() {
+                                    assert sh[i] == (0, ple.n_shards)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "block_and_group_range_agree_with_their_reference_laws" {
+    let totals = [128u64, 512, 1000, 248320, 262144]
+    for ti in 0..totals.len() {
+        let total = totals[ti]
+        for tp in 1..=3 {
+            let blocks = div_ceil_u64(total, 128)
+            let expect: u64 = 0
+            for r in 0..tp {
+                let (s, e) = block_range(total, 128, tp, r)
+                assert s == expect
+                let extra: u64 = if r < blocks % tp { 1 } else { 0 }
+                let want_len: u64 =
+                    if r + 1 == tp { total - s } else { (blocks / tp + extra) * 128 }
+                assert e - s == want_len
+                expect = std.num.min(e, total)
+            }
+            assert expect == total
+
+            let expect2: u64 = 0
+            for r in 0..tp {
+                let (s, e) = group_range(total, tp, r)
+                let extra: u64 = if r < total % tp { 1 } else { 0 }
+                assert s == expect2
+                assert e == expect2 + total / tp + extra
+                expect2 = e
+            }
+            assert expect2 == total
+        }
+    }
+}
+
+test "checkpoints_shard_bytes_reassemble_into_whole_tensors" {
+    provide { std.sys.Host } {
+        let found = checkpoints()
+        if !found.is_empty() {
+            for entry in found {
+                let dir = entry.1.clone()
+                let placements = [PlePlacement.Vram, PlePlacement.HostMapped]
+                for placement in placements {
+                    let fq = engine.fitq.Fitq.open(std.path.join(dir, "model.fitq"))?
+                    let geom = QwenGeom.from_config_and_fitq(dir, fq, placement)?
+                    for tp in 1..=3 {
+                        let bad = ledger_one_tp(geom, fq, tp)?
+                        assert bad.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "checkpoints_expert_record_sets_partition_across_ranks" {
+    provide { std.sys.Host } {
+        let found = checkpoints()
+        for entry in found {
+            let dir = entry.1.clone()
+            let fq = engine.fitq.Fitq.open(std.path.join(dir, "model.fitq"))?
+            let geom = QwenGeom.from_config_and_fitq(dir, fq, PlePlacement.Vram)?
+            let is_moe = match geom.ffn {
+                .Moe { .. } => true
+                .DenseSwiGlu { .. } => false
+            }
+            if is_moe {
+                let n_experts: u64 = match geom.ffn {
+                    .Moe { n_experts, .. } => n_experts
+                    .DenseSwiGlu { .. } => 0u64
+                }
+                let layers = [0u64, geom.n_layers - 1]
+                for li in 0..layers.len() {
+                    let l = layers[li]
+                    for tp in 1..=3 {
+                        let ps_opt = plans(geom, tp)
+                        if ps_opt is .Some(ps) {
+                            let owned = ps[0].moe_mode == MoeShardMode.OwnedExperts
+                            let seen: Vec<u32> = Vec.filled(n_experts, 0)
+                            for plan in ps {
+                                for e in plan.expert_start..plan.expert_end {
+                                    require_tensor(
+                                        fq
+                                        "${geom.tensor_prefix}layers.$l.mlp.experts.$e.gate_up"
+                                    )?
+                                    require_tensor(
+                                        fq
+                                        "${geom.tensor_prefix}layers.$l.mlp.experts.$e.down"
+                                    )?
+                                }
+                                for e in plan.expert_start..plan.expert_end {
+                                    seen[e] = seen[e] + 1
+                                }
+                            }
+                            let want: u32 = if owned { 1 } else { tp.to_u32() }
+                            for ci in 0..seen.len() {
+                                assert seen[ci] == want
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "flash_next_tp3_plan_is_valid_without_a_checkpoint" {
+    let geom = QwenGeom.from_config(cfg_flash_next()?, PlePlacement.Vram)?
+    let ps = match plans(geom, 3) {
+        .Some(p) => p
+        .None => {
+            assert false
+            Vec.new<ShardPlan>()
+        }
+    }
+    let n_experts: u64 = match geom.ffn {
+        .Moe { n_experts, .. } => n_experts
+        .DenseSwiGlu { .. } => {
+            assert false
+            0u64
+        }
+    }
+    let expert_counts: Vec<u64> = []
+    let gdn_hk: Vec<u64> = []
+    let gdn_hv: Vec<u64> = []
+    let tail: Vec<u64> = []
+    for p in ps {
+        expert_counts.push(p.expert_end - p.expert_start)
+        gdn_hk.push(p.gdn_hk_local)
+        gdn_hv.push(p.gdn_hv_local)
+        let vl = p.vocab_len()
+        assert vl % 128 == 0
+        tail.push(p.vocab_end)
+    }
+    assert expert_counts.len() == 3
+    assert expert_counts[0] == n_experts / 3 + 1
+    assert expert_counts[1] == n_experts / 3 + 1
+    assert expert_counts[2] == n_experts / 3
+    assert gdn_hk.len() == 3
+    assert gdn_hk[0] == 6 && gdn_hk[1] == 5 && gdn_hk[2] == 5
+    assert gdn_hv.len() == 3
+    assert gdn_hv[0] == 18 && gdn_hv[1] == 15 && gdn_hv[2] == 15
+    assert tail.len() == 3
+    assert tail[2] == geom.vocab
+}

@@ -1,0 +1,94 @@
+namespace engine.fitq
+
+test "fwht uses fp64 butterflies and block normalization" {
+    let row: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    fwht_in_place_f64(mut row, 2)
+    let root = std.f64.sqrt(2.0)
+    assert row[0] == 3.0 / root
+    assert row[1] == -1.0 / root
+    assert row[2] == 7.0 / root
+    assert row[3] == -1.0 / root
+
+    let wide: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    fwht_in_place_f64(mut wide, 4)
+    assert wide[0] == 5.0
+    assert wide[1] == -1.0
+    assert wide[2] == -2.0
+    assert wide[3] == 0.0
+}
+
+test "fp64 intermediates are rounded only at the fp32 output" {
+    let rot: [f32; 2] = [0.1, 0.2]
+    let signs: [u8; 2] = [0, 0]
+    let got = unrotate_matrix(rot, 1, 2, .Some(signs), 2, .None, 1)
+    assert std.f32.to_bits(got[0]) == 0x3e593924
+    assert std.f32.to_bits(got[1]) == 0xbd90d0c3
+}
+
+test "input rotation applies the column sign mask after the row transform" {
+    let rot: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let signs: [u8; 2] = [0, 1]
+    let got = unrotate_matrix(rot, 2, 2, .Some(signs), 2, .None, 1)
+    let root = std.f64.sqrt(2.0)
+    let expected: [f32; 4] = [
+        (3.0 / root).to_f32(),
+        (1.0 / root).to_f32(),
+        (7.0 / root).to_f32(),
+        (1.0 / root).to_f32(),
+    ]
+    assert got.len() == 4
+    for i in 0..4 {
+        assert std.f32.to_bits(got[i]) == std.f32.to_bits(expected[i])
+    }
+}
+
+test "output rotation traverses columns and applies the row sign mask" {
+    let rot: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let signs: [u8; 2] = [0, 1]
+    let got = unrotate_matrix(rot, 2, 2, .None, 1, .Some(signs), 2)
+    let root = std.f64.sqrt(2.0)
+    let expected: [f32; 4] = [
+        (4.0 / root).to_f32(),
+        (6.0 / root).to_f32(),
+        (2.0 / root).to_f32(),
+        (2.0 / root).to_f32(),
+    ]
+    assert got.len() == 4
+    for i in 0..4 {
+        assert std.f32.to_bits(got[i]) == std.f32.to_bits(expected[i])
+    }
+}
+
+test "in-place input and combined rotations match the matrix reference" {
+    let rot: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let signs_in: [u8; 2] = [1, 0]
+    let signs_out: [u8; 2] = [0, 1]
+
+    let input_only: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    unrotate_in_place(mut input_only, 2, 2, .Some(signs_in), 2, .None, 1)
+    let expected_input = unrotate_matrix(rot, 2, 2, .Some(signs_in), 2, .None, 1)
+    for i in 0..4 {
+        assert std.f32.to_bits(input_only[i]) == std.f32.to_bits(expected_input[i])
+    }
+
+    let combined: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    unrotate_in_place(mut combined, 2, 2, .Some(signs_in), 2, .Some(signs_out), 2)
+    let expected_combined = unrotate_matrix(rot, 2, 2, .Some(signs_in), 2, .Some(signs_out), 2)
+    for i in 0..4 {
+        assert std.f32.to_bits(combined[i]) == std.f32.to_bits(expected_combined[i])
+    }
+}
+
+test "no rotation preserves values and does not require sign masks" {
+    let rot: [f32; 4] = [1.25, -2.5, 0.0, -0.0]
+    let got = unrotate_matrix(rot, 2, 2, .None, 1, .None, 1)
+    for i in 0..4 {
+        assert std.f32.to_bits(got[i]) == std.f32.to_bits(rot[i])
+    }
+
+    let inplace: [f32; 4] = [1.25, -2.5, 0.0, -0.0]
+    unrotate_in_place(mut inplace, 2, 2, .None, 1, .None, 1)
+    for i in 0..4 {
+        assert std.f32.to_bits(inplace[i]) == std.f32.to_bits(rot[i])
+    }
+}

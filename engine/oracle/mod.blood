@@ -1,0 +1,597 @@
+namespace engine.oracle
+
+// CPU oracle front end, ported from `src/oracle/mod.rs`: the parity forward pass, the QSA
+// oracle run and the dump layout the GPU path is compared against. The forward pass itself
+// lives in `engine.oracle.forward`; this file owns the CLI-shaped entry points, the QSA
+// prompt construction and the on-disk dump format.
+
+priv const QSA_DETAIL_LAYER: u64 = 3
+priv const PARITY_DECODE_STEPS: u64 = 20
+priv const TOP_N: u64 = 10
+
+priv const QSA_BODY: str = "The GPU inference engine loads the model file once at startup and memory-maps it so that weights stream directly from disk during the first forward pass. Each transformer layer contains a hyper-connection block that mixes four residual streams, an attention block that either runs a gated delta network recurrence or a grouped-query attention head with a sparse indexer, and a mixture-of-experts feed-forward network that routes every token to eight of two hundred fifty-six experts. The sparse indexer compresses the key history into groups of four tokens, scores every completed group against the current query with a rectified dot product, and keeps only the highest-scoring groups within a fixed token budget, which lets attention stay flat in latency as the context grows. Position encoding uses rotary embeddings on the first sixty-four dimensions of each head with a large base, and the cache stores compressed keys in half precision to bound memory. During decoding the engine verifies a block of draft tokens in parallel, commits the accepted prefix, and rolls back any speculative state so the next step continues exactly where the accepted tokens end. Benchmarks record prompt throughput and token latency separately, hold the sampling temperature and seed fixed across arms, and compare builds only under an agreed protocol so that measured differences reflect real kernel changes. "
+
+pub enum OracleError {
+    Fitq { error: engine.fitq.FitqError }
+    Geom { error: engine.qwen.geom.GeomError }
+    Tokenizer { error: engine.tokenizer.TokenizerError }
+    Chat { error: engine.chat.ChatError }
+    Forward { error: engine.oracle.forward.ForwardError }
+    Math { error: engine.oracle.math.MathError }
+    NamedMath {
+        name: str
+        error: engine.oracle.math.MathError
+    }
+    PromptLength {
+        got: u64
+        min: u64
+    }
+    EmptyLogits
+    NotQsa {
+        model_type: str
+        attn: str
+    }
+    CreateDir {
+        path: str
+        message: str
+    }
+    WriteFile {
+        path: str
+        message: str
+    }
+    UnknownQsaMode { mode: str }
+}
+
+pub fn OracleError.format(move e: OracleError) -> str {
+    match e {
+        .Fitq { error } => error.format()
+        .Geom { error } => error.format()
+        .Tokenizer { error } => error.format()
+        .Chat { error } => error.format()
+        .Forward { error } => error.format()
+        .Math { error } => error.format()
+        .NamedMath { name, error } => "$name: ${error.format()}"
+        .PromptLength { got, min } => "prompt has $got tokens, need $min..=2147483647"
+        .EmptyLogits => "empty logits"
+        .NotQsa { model_type, attn } =>
+            "qsa-oracle requires a QSA model, got $model_type ($attn)"
+        .CreateDir { path, message } => "create $path: $message"
+        .WriteFile { path, message } => "write $path: $message"
+        .UnknownQsaMode { mode } => "unknown QSA oracle mode \"$mode\" (full | parity)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dumps: `meta.json` plus one little-endian blob per checkpoint, named `<key>.<ext>`.
+
+priv enum Blob {
+    F32(Vec<f32>)
+    F16(Vec<u16>)
+    I32(Vec<i32>)
+}
+
+priv fn blob_extension(blob: Blob) -> str {
+    match blob {
+        .F32(_) => "f32"
+        .F16(_) => "f16"
+        .I32(_) => "i32"
+    }
+}
+
+priv fn blob_bytes(blob: Blob) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match blob {
+        .F32(v) => {
+            for i in 0..v.len() {
+                out.push_u32_le(std.f32.to_bits(v[i]))
+            }
+        }
+        .F16(v) => {
+            for i in 0..v.len() {
+                out.push_u16_le(v[i])
+            }
+        }
+        .I32(v) => {
+            for i in 0..v.len() {
+                out.push_u32_le(v[i].to_u32())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Rust keeps these in a `BTreeMap`, so the files are written in key order; `Map` keeps
+// insertion order instead. Each blob has its own file, so the written set is the same.
+priv struct Dumps {
+    priv entries: Map<str, Blob>
+}
+
+priv fn dumps_new() -> Dumps {
+    Dumps { entries: Map.new<str, Blob>() }
+}
+
+priv fn dumps_put(mut d: Dumps, name: str, move blob: Blob) {
+    d.entries.insert(name.clone(), move blob)
+}
+
+priv fn dumps_f32(mut d: Dumps, name: str, v: [f32]) {
+    let copy: Vec<f32> = std.slice.to_vec(v)
+    dumps_put(mut d, name, move Blob.F32(copy))
+}
+
+priv fn dumps_write(
+    d: Dumps,
+    dir: str,
+    meta: std.json.Value,
+) -> () needs { std.sys.Fs } fails { OracleError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail OracleError.CreateDir { path: dir.clone(), message: std.text.show(e) }
+    }
+    d.entries.for_each({ name, blob => {
+        let path = std.path.join(dir, "${name}.${blob_extension(blob)}")
+        let bytes = blob_bytes(blob)
+        std.sys.Fs.write(path, bytes) catch {
+            e => fail OracleError.WriteFile { path: path.clone(), message: std.text.show(e) }
+        }
+    } })
+    let meta_path = std.path.join(dir, "meta.json")
+    std.sys.Fs.write(meta_path, std.bytes.of_str(std.json.Value.encode(meta))) catch {
+        e => fail OracleError.WriteFile { path: meta_path.clone(), message: std.text.show(e) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompts.
+
+priv fn chat_ids(
+    chat: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    content: str,
+) -> Vec<u32> fails { OracleError } {
+    let msgs = engine.chat.json_array_for_main(engine.chat.user_message(content))
+    let kwargs = engine.chat.object_value([
+        ("enable_thinking", std.json.Value.Bool { value: false }),
+    ])
+    match try engine.chat.ChatTemplate.encode(chat, tok, msgs, .None, kwargs) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Chat { error: e }
+    }
+}
+
+priv fn qsa_prompt_ids(
+    chat: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    n_tokens: u64,
+) -> Vec<u32> fails { OracleError } {
+    let per = std.num.max(chat_ids(chat, tok, QSA_BODY)?.len(), 1)
+    loop (reps: u64 = n_tokens / per + 1) {
+        let text = ""
+        for _ in 0..reps {
+            text.push(QSA_BODY)
+        }
+        let ids = chat_ids(chat, tok, text)?
+        if ids.len() >= n_tokens {
+            ids.truncate(n_tokens)
+            break ids
+        }
+        continue(reps + 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logits.
+
+priv fn lm_head(
+    fq: engine.fitq.Fitq,
+    geom: engine.qwen.geom.QwenGeom,
+    final_mix: engine.oracle.math.Mat,
+    first_row: u64,
+) -> engine.oracle.math.Mat needs { std.sys.Fs } fails { OracleError } {
+    let w = match try engine.fitq.decode_unrotated_f32(fq, "lm_head.weight") {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Fitq { error: e }
+    }
+    let w = match try engine.oracle.math.Mat.from_vec(geom.vocab, final_mix.cols, move w) {
+        .Ok(m) => m
+        .Err(e) => fail OracleError.NamedMath { name: "lm_head.weight", error: e }
+    }
+    engine.oracle.math.linear(engine.oracle.math.Mat.tail_rows(final_mix, first_row), w)
+}
+
+priv fn top_n(logits: [f32]) -> Vec<(u32, f32)> {
+    let order = engine.oracle.math.argsort_desc(logits)
+    if order.len() > TOP_N {
+        order.truncate(TOP_N)
+    }
+    let out: Vec<(u32, f32)> = Vec.with_capacity<(u32, f32)>(order.len())
+    for i in 0..order.len() {
+        let at = order[i]
+        out.push((to_vocab_u32(at), logits[at]))
+    }
+    out
+}
+
+/// Rust's `u32::try_from(i).expect("vocab index exceeds u32::MAX")`.
+priv fn to_vocab_u32(i: u64) -> u32 {
+    assert i <= 4294967295
+    i.to_u32()
+}
+
+/// Rust's `i32::try_from(g).expect("group index exceeds i32::MAX")`.
+priv fn group_id_to_i32(g: u32) -> i32 {
+    assert g <= 2147483647
+    g.to_i32()
+}
+
+priv fn open(
+    dir: str,
+) -> (engine.fitq.Fitq, engine.qwen.geom.QwenGeom, engine.tokenizer.Tokenizer, engine.chat.ChatTemplate) needs {
+    std.sys.Fs,
+    std.sys.Random
+} fails { OracleError } {
+    let fq = match try engine.fitq.Fitq.open(dir) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Fitq { error: e }
+    }
+    let geom = match try engine.qwen.geom.QwenGeom.from_config_and_fitq(dir, fq, .Vram) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Geom { error: e }
+    }
+    let tok = match try engine.tokenizer.Tokenizer.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Tokenizer { error: e }
+    }
+    let chat = match try engine.chat.ChatTemplate.from_model_dir(dir) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Chat { error: e }
+    }
+    (fq, geom, tok, chat)
+}
+
+priv fn check_len(ids: [u32], min: u64) -> () fails { OracleError } {
+    if ids.len() < min || ids.len() > 2147483647 {
+        fail OracleError.PromptLength { got: ids.len(), min }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parity forward pass.
+
+pub struct ParityOutput {
+    pub checkpoints: Map<str, Vec<f32>>
+    pub logits: Vec<f32>
+    pub top1: u32
+}
+
+/// CPU reference forward pass returning the same checkpoint keys as
+/// `QwenEngine::forward_chunk` (`embed`, `layer_{l}_after_ple`, `layer_{l}_after_attn`,
+/// `layer_{l}`, `final_mix`) plus the last-token logits and argmax token id.
+pub fn forward_parity(
+    dir: str,
+    ids: [u32],
+) -> ParityOutput needs { std.sys.Fs, std.sys.Random } fails { OracleError } {
+    check_len(ids, 1)?
+    let fq = match try engine.fitq.Fitq.open(dir) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Fitq { error: e }
+    }
+    let geom = match try engine.qwen.geom.QwenGeom.from_config_and_fitq(dir, fq, .Vram) {
+        .Ok(v) => v
+        .Err(e) => fail OracleError.Geom { error: e }
+    }
+    let checkpoints: Map<str, Vec<f32>> = Map.new<str, Vec<f32>>()
+    let final_mix = match try engine.oracle.forward.forward(fq, geom, ids, .None, { tap => match tap {
+        .Embed { hidden } => {
+            checkpoints.insert("embed", std.slice.to_vec(hidden.data.view_of()))
+        }
+        .AfterPle { layer, hidden } => {
+            checkpoints.insert(
+                "layer_${layer}_after_ple",
+                std.slice.to_vec(hidden.data.view_of()),
+            )
+        }
+        .AfterAttn { layer, hidden } => {
+            if layer == 0 || geom.is_full_attn(layer) {
+                checkpoints.insert(
+                    "layer_${layer}_after_attn",
+                    std.slice.to_vec(hidden.data.view_of()),
+                )
+            }
+        }
+        .LayerDone { layer, hidden } => {
+            if engine.qwen.is_parity_layer(layer, geom.n_layers) {
+                checkpoints.insert("layer_${layer}", std.slice.to_vec(hidden.data.view_of()))
+            }
+        }
+        _ => {}
+    } }) {
+        .Ok(m) => m
+        .Err(e) => fail OracleError.Forward { error: e }
+    }
+    checkpoints.insert("final_mix", std.slice.to_vec(final_mix.data.view_of()))
+    let logits_mat = lm_head(fq, geom, final_mix, ids.len() - 1)?
+    let logits: Vec<f32> = std.slice.to_vec(engine.oracle.math.Mat.last_row(logits_mat))
+    let ranked = top_n(logits)
+    if ranked.len() == 0 {
+        fail OracleError.EmptyLogits
+    }
+    let top1 = ranked[0].0
+    ParityOutput { checkpoints, logits, top1 }
+}
+
+// ---------------------------------------------------------------------------
+// QSA oracle run.
+
+@derive(Copy, Eq)
+pub enum QsaMode {
+    Full
+    Parity
+}
+
+pub fn QsaMode.default_tokens(mode: QsaMode) -> u64 {
+    match mode {
+        .Full => 6000
+        .Parity => 4110
+    }
+}
+
+pub fn QsaMode.min_tokens(mode: QsaMode) -> u64 {
+    match mode {
+        .Full => 1
+        .Parity => PARITY_DECODE_STEPS + 1
+    }
+}
+
+/// Rust's `FromStr for QsaMode`.
+pub fn QsaMode.from_str(s: str) -> QsaMode fails { OracleError } {
+    match s {
+        "full" => .Full
+        "parity" => .Parity
+        _ => fail OracleError.UnknownQsaMode { mode: s.clone() }
+    }
+}
+
+/// Rust's `Display for QsaMode`.
+pub fn QsaMode.to_str(mode: QsaMode) -> str {
+    match mode {
+        .Full => "full"
+        .Parity => "parity"
+    }
+}
+
+pub struct QsaOptions {
+    pub mode: QsaMode
+    pub n_tokens: u64
+    pub out: str
+    pub perturb: Option<f32>
+}
+
+/// Rust's `{:.1}` on an elapsed duration. Timing text only: no dump depends on it.
+priv fn secs_1dp(elapsed_ns: u64) -> str {
+    let tenths = (elapsed_ns + 50000000) / 100000000
+    let out = ""
+    std.text.push_u64(mut out, tenths / 10)
+    out.push(".")
+    std.text.push_u64(mut out, tenths % 10)
+    out
+}
+
+// Rust's `println!` panics when stdout cannot be written, which is the one behaviour of it that
+// is observable here; a trap matches that, and keeps the tap callbacks failure-free.
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(text)) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+priv fn attn_debug(attn: engine.qwen.geom.AttnKind) -> str {
+    match attn {
+        .Qsa { budget, idx_hq, idx_dim, idx_group } =>
+            "Qsa { budget: $budget, idx_hq: $idx_hq, idx_dim: $idx_dim, idx_group: $idx_group }"
+        .DenseGqa => "DenseGqa"
+    }
+}
+
+pub fn run_qsa(
+    dir: str,
+    opts: QsaOptions,
+) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { OracleError } {
+    let start = std.time.Timer.start()
+    let (fq, geom, tok, chat) = open(dir)?
+    let (idx_budget, idx_dim, idx_group) = match geom.attn {
+        .Qsa { budget, idx_dim, idx_group, .. } => (budget, idx_dim, idx_group),
+        other => fail OracleError.NotQsa {
+            model_type: geom.model_type.clone()
+            attn: attn_debug(other)
+        }
+    }
+    let budget_groups = engine.qwen.geom.idx_budget_groups(idx_budget, idx_group)
+    let ids = qsa_prompt_ids(chat, tok, opts.n_tokens)?
+    check_len(ids, opts.mode.min_tokens())?
+    let t_len = ids.len()
+    let parity_pos0 = t_len - std.num.min(t_len, PARITY_DECODE_STEPS)
+    print_line("mode=${opts.mode.to_str()} tokens=${t_len}\n")
+
+    let dumps = dumps_new()
+    let perturbation: Option<engine.oracle.forward.Perturb> = match opts.perturb {
+        .Some(rel_rms) => {
+            if rel_rms > 0.0 {
+                .Some(engine.oracle.forward.Perturb { rel_rms })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let final_mix = match try engine.oracle.forward.forward(fq, geom, ids, perturbation, { tap => match tap {
+        .Indexer { layer, sel } => {
+            let last = sel.groups[t_len - 1]
+            print_line("layer ${layer}: last-pos selected groups=${last.len()}\n")
+            let row: Vec<i32> = Vec.with_capacity<i32>(last.len())
+            for i in 0..last.len() {
+                row.push(group_id_to_i32(last[i]))
+            }
+            resize_i32(mut row, budget_groups, -1)
+            dumps_put(mut dumps, "layer${layer}_topk_groups_last", move Blob.I32(row))
+            let kc: Vec<u16> = Vec.with_capacity<u16>(sel.kc.data.len())
+            for i in 0..sel.kc.data.len() {
+                kc.push(engine.oracle.math.f32_to_f16_rne_bits(sel.kc.data[i]))
+            }
+            print_line("layer ${layer} idx_kc shape (1, ${sel.kc.rows}, ${idx_dim})\n")
+            if layer == QSA_DETAIL_LAYER {
+                let topk: Vec<i32> = Vec.with_capacity<i32>(t_len * (idx_budget + idx_group - 1))
+                for t in 0..t_len {
+                    let token_row = engine.oracle.forward.Selection.token_row(sel, t)
+                    for j in 0..token_row.len() {
+                        topk.push(token_row[j])
+                    }
+                }
+                let groups: Vec<i32> = Vec.with_capacity<i32>(t_len * budget_groups)
+                for t in 0..sel.groups.len() {
+                    let g = sel.groups[t]
+                    let group_row: Vec<i32> = Vec.with_capacity<i32>(g.len())
+                    for j in 0..g.len() {
+                        group_row.push(group_id_to_i32(g[j]))
+                    }
+                    resize_i32(mut group_row, budget_groups, -1)
+                    for j in 0..group_row.len() {
+                        groups.push(group_row[j])
+                    }
+                }
+                if opts.mode is .Parity {
+                    let width = idx_budget + idx_group - 1
+                    let tail: Vec<i32> = Vec.with_capacity<i32>(topk.len() - parity_pos0 * width)
+                    for i in parity_pos0 * width..topk.len() {
+                        tail.push(topk[i])
+                    }
+                    dumps_put(mut dumps, "parity_topk", move Blob.I32(tail))
+                }
+                let topk_copy: Vec<i32> = topk.clone()
+                dumps_put(mut dumps, "layer3_topk", move Blob.I32(topk_copy))
+                dumps_put(mut dumps, "layer3_topk_groups", move Blob.I32(groups))
+                let kc_copy: Vec<u16> = kc.clone()
+                dumps_put(mut dumps, "layer3_idx_kc", move Blob.F16(kc_copy))
+            }
+            dumps_put(mut dumps, "layer${layer}_idx_kc", move Blob.F16(kc))
+        }
+        .AttnOut { layer, out } => {
+            if layer == QSA_DETAIL_LAYER {
+                dumps_f32(mut dumps, "layer3_attn_out", out.data.view_of())
+                if opts.mode is .Parity {
+                    let tail = engine.oracle.math.Mat.tail_rows(out, parity_pos0)
+                    dumps_f32(mut dumps, "parity_attn", tail.data.view_of())
+                }
+            }
+        }
+        .AfterAttn { layer, hidden } => {
+            match perturbation {
+                .Some(p) => {
+                    if layer == QSA_DETAIL_LAYER {
+                        print_line("perturbed hidden after layer ${layer}: rel rms ${p.rel_rms}\n")
+                    }
+                }
+                .None => {}
+            }
+            if layer == QSA_DETAIL_LAYER {
+                dumps_f32(mut dumps, "layer3_after_attn", hidden.data.view_of())
+            }
+            if geom.is_full_attn(layer) {
+                dumps_f32(
+                    mut dumps,
+                    "layer${layer}_after_attn_last",
+                    engine.oracle.math.Mat.last_row(hidden),
+                )
+            }
+        }
+        .LayerDone { layer, .. } => {
+            if layer == 0 || layer == QSA_DETAIL_LAYER || layer + 1 == geom.n_layers {
+                print_line("L${layer_pad2(layer)} done (${secs_1dp(start.elapsed_ns())}s)\n")
+            }
+        }
+        _ => {}
+    } }) {
+        .Ok(m) => m
+        .Err(e) => fail OracleError.Forward { error: e }
+    }
+
+    let head_rows = match opts.mode {
+        .Full => t_len - 1
+        .Parity => parity_pos0
+    }
+    let logits = lm_head(fq, geom, final_mix, head_rows)?
+    dumps_f32(mut dumps, "logits_last", engine.oracle.math.Mat.last_row(logits))
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    push_meta(mut keys, mut values, "mode", move std.json.Value.Str { value: opts.mode.to_str() })
+    push_meta(mut keys, mut values, "n_tokens", move std.json.Value.from_u64(t_len))
+    let id_items = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() {
+        id_items.push(std.json.Value.from_u64(ids[i].to_u64()))
+    }
+    push_meta(mut keys, mut values, "ids", move std.json.Value.List { items: id_items })
+    let qsa_items = std.buf.new<std.json.Value>()
+    for l in 0..geom.n_layers {
+        if geom.is_full_attn(l) {
+            qsa_items.push(std.json.Value.from_u64(l))
+        }
+    }
+    push_meta(mut keys, mut values, "qsa_layers", move std.json.Value.List { items: qsa_items })
+    push_meta(mut keys, mut values, "budget", move std.json.Value.from_u64(idx_budget))
+    push_meta(mut keys, mut values, "group", move std.json.Value.from_u64(idx_group))
+    push_meta(mut keys, mut values, "n_groups_budget", move std.json.Value.from_u64(budget_groups))
+    push_meta(mut keys, mut values, "head_dim", move std.json.Value.from_u64(idx_dim))
+    if opts.mode is .Parity {
+        let ids_out: Vec<i32> = Vec.with_capacity<i32>(logits.rows * TOP_N)
+        let vals_out: Vec<f32> = Vec.with_capacity<f32>(logits.rows * TOP_N)
+        for r in 0..logits.rows {
+            let tops = top_n(engine.oracle.math.Mat.row(logits, r))
+            for i in 0..tops.len() {
+                ids_out.push(to_token_rank_i32(tops[i].0))
+                vals_out.push(tops[i].1)
+            }
+        }
+        dumps_put(mut dumps, "parity_top10_ids", move Blob.I32(ids_out))
+        dumps_put(mut dumps, "parity_top10_vals", move Blob.F32(vals_out))
+        push_meta(mut keys, mut values, "parity_pos0", move std.json.Value.from_u64(parity_pos0))
+    }
+    let meta = std.json.Value.Object { keys, values }
+    dumps_write(dumps, opts.out, meta)?
+    print_line("wrote ${opts.out} (${secs_1dp(start.elapsed_ns())}s)\n")
+}
+
+/// Rust's `i32::try_from(id).expect("token id exceeds i32::MAX")` for the parity top-10 dump.
+priv fn to_token_rank_i32(id: u32) -> i32 {
+    assert id <= 2147483647
+    id.to_i32()
+}
+
+/// Rust's `Vec::resize(len, fill)`.
+priv fn resize_i32(mut v: Vec<i32>, len: u64, fill: i32) {
+    if v.len() < len {
+        v.reserve(len - v.len())
+        while v.len() < len {
+            v.push(fill)
+        }
+    } else if v.len() > len {
+        v.truncate(len)
+    }
+}
+
+priv fn layer_pad2(layer: u64) -> str {
+    if layer < 10 {
+        "0${layer}"
+    } else {
+        std.text.show(layer)
+    }
+}
+
+priv fn push_meta(
+    mut keys: buf<str>,
+    mut values: buf<std.json.Value>,
+    key: str,
+    move value: std.json.Value,
+) {
+    keys.push(key.clone())
+    values.push(move value)
+}

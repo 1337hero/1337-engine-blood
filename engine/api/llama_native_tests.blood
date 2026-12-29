@@ -1,0 +1,455 @@
+/// Differential checks for `engine/api/llama_native.blood`: every expected JSON body, error body and
+/// SSE frame below is the exact bytes the Rust reference adapter writes (captured with a fixed
+/// wall clock, so generated ids end in `-0` / `_0` and timestamps are 0).
+namespace engine.api.llama_native
+
+fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn empty_kwargs() -> std.json.Value {
+    engine.api.internal.json_object([])
+}
+
+fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+fn done_stop() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "stop"
+        prompt_tokens: 1
+        cached_tokens: 0
+        completion_tokens: 1
+        prefill_s: 0.0
+        decode_s: 0.0
+        drafted: 0
+        accepted: 0
+    }
+}
+
+fn done_big() -> engine.sched.Done {
+    engine.sched.Done {
+        finish_reason: "length"
+        prompt_tokens: 7
+        cached_tokens: 2
+        completion_tokens: 3
+        prefill_s: 0.25
+        decode_s: 0.5
+        drafted: 4
+        accepted: 2
+    }
+}
+
+fn scored(token: u32) -> engine.sched.Event {
+    let top: Vec<(u32, f32)> = [(token, -0.5f32), (token + 1, std.f32.NEG_INFINITY)]
+    let list: Vec<engine.sampler.TokenLogprob> = [
+        engine.sampler.TokenLogprob { token, logprob: -0.5, top }
+    ]
+    engine.sched.Event.Logprobs(list)
+}
+
+fn events_scored() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        engine.sched.Event.Text("A"),
+        scored(66),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+const WIRE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+fn check_frames(frames: Vec<str>, expected: Vec<str>) {
+    assert frames.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert frames[i] == expected[i]
+        i += 1
+    }
+}
+
+fn events_logprobs() -> Vec<engine.sched.Event> {
+    let events: Vec<engine.sched.Event> = [
+        scored(65),
+        scored(66),
+        engine.sched.Event.Text("AB"),
+        engine.sched.Event.Done(done_stop()),
+    ]
+    events
+}
+
+fn apply_template_ok() -> std.json.Value {
+    let req = j(r#"{"messages":[{"role":"user","content":"Hi"}]}"#)
+    match engine.api.llama_native.apply_template(req, engine.chat.ChatTemplate.qwen4(), empty_kwargs()) {
+        .Ok(value) => value
+        .Err(_) => std.json.Value.Null
+    }
+}
+
+
+test "native_sync_probs" {
+    let got = engine.api.llama_native.handle_completion_sync(events_logprobs(), "test", engine.api.llama_native.CompletionFlags { return_tokens: false, n_probs: true }, byte_tok())?
+    assert std.json.Value.encode(got) == r#"{"content":"AB","tokens":[],"model":"test","stop":true,"stop_type":"eos","tokens_predicted":1,"tokens_evaluated":1,"tokens_cached":0,"timings":{"prompt_n":1,"prompt_ms":0.0,"prompt_per_second":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0},"completion_probabilities":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5,"top_logprobs":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5},{"id":66,"token":"B","bytes":[66],"logprob":-9999.0}]},{"id":66,"token":"B","bytes":[66],"logprob":-0.5,"top_logprobs":[{"id":66,"token":"B","bytes":[66],"logprob":-0.5},{"id":67,"token":"C","bytes":[67],"logprob":-9999.0}]}]}"#
+}
+
+test "native_sync_no_probs" {
+    let got = engine.api.llama_native.handle_completion_sync(events_logprobs(), "test", engine.api.llama_native.CompletionFlags { return_tokens: false, n_probs: false }, byte_tok())?
+    assert std.json.Value.encode(got) == r#"{"content":"AB","tokens":[],"model":"test","stop":true,"stop_type":"eos","tokens_predicted":1,"tokens_evaluated":1,"tokens_cached":0,"timings":{"prompt_n":1,"prompt_ms":0.0,"prompt_per_second":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0}}"#
+}
+
+test "native_sync_return_tokens" {
+    let got = engine.api.llama_native.handle_completion_sync(events_logprobs(), "test", engine.api.llama_native.CompletionFlags { return_tokens: true, n_probs: false }, byte_tok())?
+    assert std.json.Value.encode(got) == r#"{"content":"AB","tokens":[65,66],"model":"test","stop":true,"stop_type":"eos","tokens_predicted":1,"tokens_evaluated":1,"tokens_cached":0,"timings":{"prompt_n":1,"prompt_ms":0.0,"prompt_per_second":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0}}"#
+}
+
+test "native_stream_probs" {
+    let events: Vec<engine.sched.Event> = [scored(65), engine.sched.Event.Text("A"), engine.sched.Event.Special { id: 3u32, text: "B" }, engine.sched.Event.Done(done_stop())]
+    let frames = engine.api.llama_native.handle_completion_stream(events, "test", engine.api.llama_native.CompletionFlags { return_tokens: false, n_probs: true }, byte_tok())
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"content":"A","stop":false,"completion_probabilities":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5,"top_logprobs":[{"id":65,"token":"A","bytes":[65],"logprob":-0.5},{"id":66,"token":"B","bytes":[66],"logprob":-9999.0}]}]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"content":"B","stop":false,"completion_probabilities":[]}"#
+        expected.push("${f1}\n\n")
+        let f2 = r#"data: {"content":"","stop":true,"stop_type":"eos","model":"test","tokens_predicted":1,"tokens_evaluated":1,"tokens_cached":0,"timings":{"prompt_n":1,"prompt_ms":0.0,"prompt_per_second":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0},"completion_probabilities":[]}"#
+        expected.push("${f2}\n\n")
+        check_frames(frames, expected)
+}
+
+test "native_stream_return_tokens" {
+    let events: Vec<engine.sched.Event> = [engine.sched.Event.Text("A"), engine.sched.Event.Done(done_stop())]
+    let frames = engine.api.llama_native.handle_completion_stream(events, "test", engine.api.llama_native.CompletionFlags { return_tokens: true, n_probs: false }, byte_tok())
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"content":"A","stop":false,"tokens":[]}"#
+        expected.push("${f0}\n\n")
+        let f1 = r#"data: {"content":"","stop":true,"stop_type":"eos","model":"test","tokens_predicted":1,"tokens_evaluated":1,"tokens_cached":0,"timings":{"prompt_n":1,"prompt_ms":0.0,"prompt_per_second":0.0,"predicted_n":1,"predicted_ms":0.0,"predicted_per_second":0.0}}"#
+        expected.push("${f1}\n\n")
+        check_frames(frames, expected)
+}
+
+test "native_stream_error" {
+    let events: Vec<engine.sched.Event> = [engine.sched.Event.Error(engine.sched.SchedError.AtCapacity)]
+    let frames = engine.api.llama_native.handle_completion_stream(events, "test", engine.api.llama_native.CompletionFlags { return_tokens: false, n_probs: false }, byte_tok())
+        let expected: Vec<str> = [WIRE_HEADER.clone()]
+        let f0 = r#"data: {"error":{"message":"engine is at capacity","type":"server_error"}}"#
+        expected.push("${f0}\n\n")
+        check_frames(frames, expected)
+}
+
+test "native_tokenize" {
+    let got = engine.api.llama_native.tokenize(j(r#"{"content":"AB"}"#), byte_tok())
+    assert std.json.Value.encode(got) == r#"{"tokens":[65,66]}"#
+}
+
+test "native_tokenize_special" {
+    let got = engine.api.llama_native.tokenize(j(r#"{"content":"A","add_special":true}"#), byte_tok())
+    assert std.json.Value.encode(got) == r#"{"tokens":[65]}"#
+}
+
+test "native_tokenize_pieces" {
+    let got = engine.api.llama_native.tokenize(j(r#"{"content":"Aé"}"#), byte_tok())
+    assert std.json.Value.encode(got) == r#"{"tokens":[65,195,169]}"#
+}
+
+test "native_tokenize_pieces_special" {
+    let got = engine.api.llama_native.tokenize(j(r#"{"content":"</think>","add_special":true,"with_pieces":true}"#), engine.tokenizer.Tokenizer.from_byte_vocab_with_added([("</think>", engine.tokenizer.TokenKind.Special)]))
+    assert std.json.Value.encode(got) == r#"{"tokens":[{"id":256,"piece":"</think>"}]}"#
+}
+
+test "native_tokenize_pieces_utf8" {
+    let got = engine.api.llama_native.tokenize(j(r#"{"content":"Aé","with_pieces":true}"#), byte_tok())
+    assert std.json.Value.encode(got) == r#"{"tokens":[{"id":65,"piece":"A"},{"id":195,"piece":[195]},{"id":169,"piece":[169]}]}"#
+}
+
+test "native_detokenize" {
+    let got = engine.api.llama_native.detokenize(j(r#"{"tokens":[65,66,-1,"x",67.5,67]}"#), byte_tok())
+    assert std.json.Value.encode(got) == r#"{"content":"ABC"}"#
+}
+
+test "native_props" {
+    let got = engine.api.llama_native.props("test-model", engine.sampler.SampleParams { temperature: 0.95, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 0 }, 2, 4096)
+    assert std.json.Value.encode(got) == r#"{"default_generation_settings":{"n_ctx":4096,"temperature":0.949999988079071,"top_k":40,"top_p":0.949999988079071,"min_p":0.0},"total_slots":2,"model_path":"test-model","chat_template":"(embedded in model)"}"#
+}
+
+test "native_slots" {
+    let got = engine.api.llama_native.slots(2)
+    assert std.json.Value.encode(got) == r#"[{"id":0,"is_processing":false,"n_ctx":0},{"id":1,"is_processing":false,"n_ctx":0}]"#
+}
+
+test "native_health" {
+    let got = engine.api.llama_native.health()
+    assert std.json.Value.encode(got) == r#"{"status":"ok"}"#
+}
+
+test "native_apply_template" {
+    let got = apply_template_ok()
+    assert std.json.Value.encode(got) == r#"{"prompt":"<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"}"#
+}
+
+test "native_apply_template_error" {
+    let req = j(r#"{"messages":[{"role":"user"}],"chat_template_kwargs":{"reasoning_effort":"huge"}}"#)
+    let outcome = engine.api.llama_native.apply_template(req, engine.chat.ChatTemplate.qwen4(), empty_kwargs())
+    let message = match outcome {
+        .Err(message) => message
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+    assert message == r#"unsupported reasoning_effort value: "huge", expected one of xhigh, high, low, off"#
+}
+
+test "parse_str" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_predict":0}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "0"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_ids" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":[0,255]}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Ids(ids) => std.slice.eq(ids.view_of(), [0u32, 255u32])
+            .Text(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_mixed" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":["A",66,"C"]}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"ABC"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_neg" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.llama_native.parse_completion_request(j(r#"{"prompt":[65,-1]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"token IDs must be nonnegative integers","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_oob" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.llama_native.parse_completion_request(j(r#"{"prompt":[256]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"token id 256 out of range (vocab size 256)","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_bool" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.llama_native.parse_completion_request(j(r#"{"prompt":[true]}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"prompt entries must be strings or token IDs","type":"invalid_request_error","param":"prompt"}}"#
+    }
+}
+
+test "parse_missing" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.llama_native.parse_completion_request(j(r#"{}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"missing prompt","type":"invalid_request_error","param":"prompt"}}"#
+    }
+}
+
+test "parse_npredict_minus1" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_predict":-1}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_npredict_minus2" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_predict":-2}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_npredict_5" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_predict":5}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "5"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_n_probs_0" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_probs":0}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_n_probs_3" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_probs":3}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert (r.logprobs ?? 999999) == 3
+    }
+}
+
+test "parse_n_probs_1000" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","n_probs":1000}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"n_probs must be an integer from 0 to 20","type":"invalid_request_error"}}"#
+    }
+}
+
+test "parse_neutral" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","repeat_penalty":1.0,"grammar":"","seed":-1}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == false
+        assert r.return_tokens == false
+        assert r.logprobs.is_none()
+    }
+}
+
+test "parse_grammar" {
+    provide { std.sys.Clock.Fixed } {
+        let outcome = try engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","grammar":"root"}"#), byte_tok(), defaults())
+        let err = match outcome {
+            .Err(e) => e
+            .Ok(_) => {
+                assert false
+                engine.sched.SchedError.Stopped
+            }
+        }
+        assert engine.sched.SchedError.status(err.clone()) == 400
+        assert std.json.Value.encode(engine.api.internal.openai_error_body(err.clone())) == r#"{"error":{"message":"grammar is not supported","type":"invalid_request_error","param":"grammar"}}"#
+    }
+}
+
+test "parse_return_tokens" {
+    provide { std.sys.Clock.Fixed } {
+        let r = engine.api.llama_native.parse_completion_request(j(r#"{"prompt":"A","return_tokens":true,"stream":true}"#), byte_tok(), defaults())?
+        let prompt_ok = match r.prompt {
+            .Text(text) => text == r#"A"#
+            .Ids(_) => false
+        }
+        assert prompt_ok
+        assert "${r.max_tokens}" == "18446744073709551615"
+        assert r.thinking == engine.api.internal.Thinking.Disabled
+        assert r.stream == true
+        assert r.return_tokens == true
+        assert r.logprobs.is_none()
+    }
+}

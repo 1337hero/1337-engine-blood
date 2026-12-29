@@ -1,0 +1,62 @@
+namespace hip_probe
+
+extern service HipDev {
+    fn hipStreamCreate(mut s: u64) -> i32 = "hipStreamCreate"
+    fn hipStreamDestroy(s: u64) -> i32 = "hipStreamDestroy"
+    fn hipMalloc(mut p: u64, size: u64) -> i32 = "hipMalloc"
+    fn hipFree(p: u64) -> i32 = "hipFree"
+    fn hipMemcpyFromHost(dst: std.ffi.MutPtr<u8>, @ptr src: [f32], count: u64, kind: i32) -> i32 = "hipMemcpy"
+    fn hipMemcpyToHost(@ptr mut dst: [f32], src: std.ffi.Ptr<u8>, count: u64, kind: i32) -> i32 = "hipMemcpy"
+    fn hipDeviceSynchronize() -> i32 = "hipDeviceSynchronize"
+}
+
+extern service DevAdd {
+    fn probe_dev_add(
+        stream: std.ffi.MutPtr<u8>,
+        a: std.ffi.Ptr<f32>,
+        b: std.ffi.Ptr<f32>,
+        out: std.ffi.MutPtr<f32>,
+        n: i32,
+        mut err: i32,
+    ) -> i32 = "probe_dev_add"
+}
+
+// The fitq.cpp shape: the caller owns device memory, raw pointers go to the launcher.
+pub fn device_add() -> bool needs { std.Unsafe, hip_probe.HipDev, hip_probe.DevAdd } {
+    let host_a: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let host_b: [f32; 4] = [10.0, 20.0, 30.0, 40.0]
+    let host_out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let bytes: u64 = 16
+    let da: u64 = 0
+    let db: u64 = 0
+    let dout: u64 = 0
+    assert HipDev.hipMalloc(mut da, bytes) == 0
+    assert HipDev.hipMalloc(mut db, bytes) == 0
+    assert HipDev.hipMalloc(mut dout, bytes) == 0
+    defer {
+        let _ = HipDev.hipFree(da)
+        let _ = HipDev.hipFree(db)
+        let _ = HipDev.hipFree(dout)
+    }
+
+    assert HipDev.hipMemcpyFromHost(std.ffi.MutPtr.from_raw<u8>(da), host_a, bytes, 1) == 0
+    assert HipDev.hipMemcpyFromHost(std.ffi.MutPtr.from_raw<u8>(db), host_b, bytes, 1) == 0
+
+    let stream: u64 = 0
+    assert HipDev.hipStreamCreate(mut stream) == 0
+    let err: i32 = 0
+    let rc = DevAdd.probe_dev_add(
+        std.ffi.MutPtr.from_raw<u8>(stream),
+        std.ffi.Ptr.as_const(std.ffi.MutPtr.from_raw<f32>(da)),
+        std.ffi.Ptr.as_const(std.ffi.MutPtr.from_raw<f32>(db)),
+        std.ffi.MutPtr.from_raw<f32>(dout),
+        4,
+        mut err,
+    )
+    assert HipDev.hipStreamDestroy(stream) == 0
+    assert HipDev.hipDeviceSynchronize() == 0
+    assert rc == 0 && err == 0
+    assert HipDev.hipMemcpyToHost(mut host_out, std.ffi.Ptr.from_raw<u8>(dout), bytes, 2) == 0
+    for i in 0..4u64 { assert host_out[i] == host_a[i] + host_b[i] }
+    true
+}

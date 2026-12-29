@@ -1,0 +1,124 @@
+/// Port of 1337-engine's `src/api/parser/mod.rs`: the unified stateful response parser splitting
+/// reasoning, content, and atomic tool calls, dispatched by [`engine.chat.ChatProtocol`].
+namespace engine.api.parser
+
+/// Output produced by feeding a text chunk, special token, or finishing the response stream.
+@derive(Eq)
+pub struct ResponseDelta {
+    pub reasoning: str
+    pub content: str
+    pub calls: Vec<engine.api.toolcall.ToolCall>
+}
+
+pub fn ResponseDelta.empty() -> ResponseDelta {
+    ResponseDelta { reasoning: "", content: "", calls: Vec.new() }
+}
+
+/// Append another delta's reasoning, content, and completed tool calls onto this one.
+pub fn ResponseDelta.extend(mut d: ResponseDelta, other: ResponseDelta) {
+    std.text.push(mut d.reasoning, other.reasoning)
+    std.text.push(mut d.content, other.content)
+    std.Vec.append_cloned(mut d.calls, other.calls)
+}
+
+enum ParserKind {
+    QwenXml(engine.api.parser.qwen_xml.QwenXmlParser)
+}
+
+/// Stateful per-request response parser dispatched by `ChatProtocol`.
+pub struct ResponseParser {
+    kind: ParserKind
+}
+
+/// A throwaway parser `std.mem.replace` leaves in `ResponseParser.kind` while the real one is
+/// out on loan; the same take/put-back shape `qwen_xml.blood` uses for its parser states.
+priv fn vacant_kind() -> ParserKind {
+    ParserKind.QwenXml(engine.api.parser.qwen_xml.QwenXmlParser.text_only(
+        engine.api.internal.Thinking.Disabled,
+        engine.api.toolcall.ToolSchemas.new(.None),
+    ))
+}
+
+/// Construct a response parser for `protocol`, resolving control-token IDs from `tok`.
+pub fn ResponseParser.new(
+    protocol: engine.chat.ChatProtocol,
+    tok: engine.tokenizer.Tokenizer,
+    thinking: engine.api.internal.Thinking,
+    move tools: engine.api.toolcall.ToolSchemas,
+) -> ResponseParser {
+    let kind = match protocol {
+        .Qwen4 => ParserKind.QwenXml(
+            engine.api.parser.qwen_xml.QwenXmlParser.new(tok, thinking, move tools)
+        )
+        .Qwen38 => ParserKind.QwenXml(
+            engine.api.parser.qwen_xml.QwenXmlParser.new(tok, thinking, move tools)
+        )
+    }
+    ResponseParser { kind }
+}
+
+/// Construct a text-only Qwen XML parser without resolved control-token IDs.
+pub fn ResponseParser.for_text_only(
+    thinking: engine.api.internal.Thinking,
+    move tools: engine.api.toolcall.ToolSchemas,
+) -> ResponseParser {
+    ResponseParser {
+        kind: ParserKind.QwenXml(
+            engine.api.parser.qwen_xml.QwenXmlParser.text_only(thinking, move tools)
+        )
+    }
+}
+
+/// Feed ordinary decoded text.
+pub fn ResponseParser.push_text(mut p: ResponseParser, chunk: str) -> ResponseDelta {
+    let kind = std.mem.replace(mut p.kind, move vacant_kind())
+    match kind {
+        .QwenXml(xtml) => {
+            let parser = xtml
+            let delta = parser.push_text(chunk)
+            p.kind = ParserKind.QwenXml(parser)
+            delta
+        }
+    }
+}
+
+/// Feed a single special/protocol token emitted by the model.
+pub fn ResponseParser.push_special(mut p: ResponseParser, id: u32, text: str) -> ResponseDelta {
+    let kind = std.mem.replace(mut p.kind, move vacant_kind())
+    match kind {
+        .QwenXml(xtml) => {
+            let parser = xtml
+            let delta = parser.push_special(id, text)
+            p.kind = ParserKind.QwenXml(parser)
+            delta
+        }
+    }
+}
+
+/// Feed a scheduler event if it carries model output (`Text` or `Special`).
+/// Returns `None` for non-output events (`Logprobs`, `Done`, `Error`).
+pub fn ResponseParser.push_event(
+    mut p: ResponseParser,
+    event: engine.sched.Event,
+) -> Option<ResponseDelta> {
+    match event {
+        .Text(text) => .Some(p.push_text(text)),
+        .Special { id, text } => .Some(p.push_special(id, text)),
+        .Logprobs(_) => .None,
+        .Done(_) => .None,
+        .Error(_) => .None
+    }
+}
+
+/// Flush any remaining buffered text or unclosed blocks at end of stream.
+pub fn ResponseParser.finish(mut p: ResponseParser) -> ResponseDelta {
+    let kind = std.mem.replace(mut p.kind, move vacant_kind())
+    match kind {
+        .QwenXml(xtml) => {
+            let parser = xtml
+            let delta = parser.finish()
+            p.kind = ParserKind.QwenXml(parser)
+            delta
+        }
+    }
+}

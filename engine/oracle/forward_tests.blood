@@ -1,0 +1,853 @@
+namespace engine.oracle.forward
+
+// Tests for the fp32 CPU oracle forward pass: the five `#[cfg(test)]` tests of
+// `src/oracle/forward.rs` plus differential checks against values printed by a throwaway
+// Rust binary that compiles a verbatim copy of `src/oracle/forward.rs`.
+
+priv fn topk_token_row(groups: [u32], t: u64, group: u64, budget: u64) -> Vec<i32> {
+    let row: Vec<i32> = []
+    topk_token_row_into(mut row, groups, t, group, budget)
+    row
+}
+
+// ---------------------------------------------------------------------------
+// Test fixtures: a FITQ container built in memory, mirroring the synthetic files the Rust
+// tests write to disk.
+
+priv fn fixture_payload(header: str, payload: [u8]) -> Vec<u8> {
+    let raw_len = header.len()
+    let used = 16 + raw_len
+    let remainder = used % 64
+    let payload_offset = if remainder == 0 { used } else { used + (64 - remainder) }
+    let h_len = payload_offset - 16
+    let out = std.bytes.Bytes.with_capacity(payload_offset + payload.len())
+    out.push_bytes(b"FITQ")
+    out.push_u32_le(1)
+    out.push_u64_le(h_len)
+    out.push_str(header)
+    for _ in raw_len..h_len {
+        out.push_byte(' ')
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn shape_json(shape: [u64]) -> str {
+    let out = "["
+    for i in 0..shape.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        std.text.push_u64(mut out, shape[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn shape_elems(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for i in 0..shape.len() {
+        n *= shape[i]
+    }
+    n
+}
+
+priv struct Builder {
+    priv payload: std.bytes.Bytes
+    priv tensors: str
+}
+
+priv fn builder_new() -> Builder {
+    Builder { payload: std.bytes.Bytes.new(), tensors: "" }
+}
+
+priv fn builder_entry(mut b: Builder, name: str, json: str) {
+    if !b.tensors.is_empty() {
+        b.tensors.push(",")
+    }
+    b.tensors.push("\"")
+    b.tensors.push(name)
+    b.tensors.push("\":")
+    b.tensors.push(json)
+}
+
+priv fn builder_align64(mut b: Builder) {
+    while b.payload.len() % 64 != 0 {
+        b.payload.push_byte(0)
+    }
+}
+
+/// BF16 tensor whose element `i` is `((i % 9) - 4) * 0.125`: exactly representable in BF16,
+/// so the same value lands in the file from either language.
+priv fn builder_add_bf16(mut b: Builder, name: str, shape: [u64]) {
+    builder_align64(mut b)
+    let n = shape_elems(shape)
+    let off = b.payload.len()
+    for i in 0..n {
+        let v = ((i % 9).to_f32() - 4.0) * 0.125
+        b.payload.push_u16_le((std.f32.to_bits(v) >> 16).to_u16())
+    }
+    let json = "{\"kind\":\"exact\",\"dtype\":\"BF16\",\"layer\":-1,\"role\":\"test\",\"shape\":${shape_json(shape)},\"parts\":{\"data\":[${off},${n * 2}]}}"
+    builder_entry(mut b, name, json)
+}
+
+/// BF16 tensor filled with one constant, as the dense-oracle test writes them.
+priv fn builder_add_bf16_const(mut b: Builder, name: str, shape: [u64], val: f32) {
+    builder_align64(mut b)
+    let n = shape_elems(shape)
+    let off = b.payload.len()
+    let bits = (std.f32.to_bits(val) >> 16).to_u16()
+    for _ in 0..n {
+        b.payload.push_u16_le(bits)
+    }
+    let json = "{\"kind\":\"exact\",\"dtype\":\"BF16\",\"layer\":-1,\"role\":\"test\",\"shape\":${shape_json(shape)},\"parts\":{\"data\":[${off},${n * 2}]}}"
+    builder_entry(mut b, name, json)
+}
+
+priv fn builder_add_i64(mut b: Builder, name: str, values: [i64]) {
+    builder_align64(mut b)
+    let off = b.payload.len()
+    for i in 0..values.len() {
+        b.payload.push_u64_le(values[i].to_u64())
+    }
+    let json = "{\"kind\":\"exact\",\"dtype\":\"I64\",\"layer\":-1,\"role\":\"meta\",\"shape\":[${values.len()}],\"parts\":{\"data\":[${off},${values.len() * 8}]}}"
+    builder_entry(mut b, name, json)
+}
+
+/// int8row table whose every row scale is 1.0 and whose byte `(r, c)` is `128 + (r + c) % 5`.
+priv fn builder_add_int8row_embed(mut b: Builder, name: str, rows: u64, cols: u64) {
+    builder_align64(mut b)
+    let scale_off = b.payload.len()
+    for _ in 0..rows {
+        b.payload.push_u16_le(0x3c00)
+    }
+    builder_align64(mut b)
+    let u8_off = b.payload.len()
+    for r in 0..rows {
+        for c in 0..cols {
+            b.payload.push_byte(128u8.wrapping_add(((r + c) % 5).to_u8()))
+        }
+    }
+    let shape = [rows, cols]
+    let json = "{\"kind\":\"int8row\",\"layer\":-1,\"role\":\"embed\",\"shape\":${shape_json(shape)},\"parts\":{\"scale\":[${scale_off},${rows * 2}],\"u8\":[${u8_off},${rows * cols}]}}"
+    builder_entry(mut b, name, json)
+}
+
+priv fn builder_finish(b: Builder) -> Vec<u8> {
+    let header = "{\"format\":\"FITQ\",\"version\":1,\"meta\":{},\"tensors\":{${b.tensors}}}"
+    fixture_payload(header, b.payload.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Hash fingerprint of a float array, identical to the one the Rust generator prints:
+// `h = (h ^ bits) * PRIME` folded over the raw f32 bits.
+
+priv const HASH_SEED: u64 = 0xCBF2_9CE4_8422_2325
+priv const HASH_PRIME: u64 = 0x100000001B3
+
+priv fn hash_mix(h: u64, v: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ v, HASH_PRIME)
+}
+
+priv fn hash_f32s(xs: [f32]) -> u64 {
+    let h = HASH_SEED
+    for i in 0..xs.len() {
+        h = hash_mix(h, std.f32.to_bits(xs[i]).to_u64())
+    }
+    h
+}
+
+priv fn hash_bytes(xs: [u8]) -> u64 {
+    let h = HASH_SEED
+    for i in 0..xs.len() {
+        h = hash_mix(h, xs[i].to_u64())
+    }
+    h
+}
+
+// Distance in representable f32 steps between two positive values.
+priv fn ulp_distance(a: f32, b: u32) -> u32 {
+    let ka = std.f32.to_bits(a)
+    if ka > b { ka - b } else { b - ka }
+}
+
+// Order-sensitive scalar fingerprint of a checkpoint. Blood's `exp`/`log1p`/`sin`/`cos` are
+// its own implementations, so activation values are not bit-identical to libm and the
+// whole-array hashes cannot be compared; this weighted sum is.
+priv fn weighted_sum(xs: [f32]) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..xs.len() {
+        total += xs[i] * (i + 1).to_f32()
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// The five tests ported from `src/oracle/forward.rs`.
+
+test "ngram_rows_match_engine_hasher_across_eos_resets" {
+    let eos: i64 = 9
+    let mult: [i64; 3] = [1000003, 7919, 104729]
+    let sizes: [i64; 16] = [0; 16]
+    let offs: [i64; 16] = [0; 16]
+    for h in 0..16 {
+        sizes[h] = 1000 + 37 * h.to_i64()
+        offs[h] = 5000 * h.to_i64()
+    }
+    let ids: [u32; 12] = [3, 1, 4, 9, 1, 5, 9, 9, 2, 6, 5, 3]
+    let ours = ngram_rows(ids, eos, mult, sizes, offs)?
+    let hasher = engine.qwen.PleHasher.new(mult, sizes, offs, eos)
+    let engine_rows = hasher.hash_tokens(ids, false)
+    assert ours.len() == engine_rows.len()
+    for i in 0..ours.len() {
+        assert ours[i].to_i64() == engine_rows[i]
+    }
+}
+
+test "topk_row_pads_budget_and_masks_unfinished_tail" {
+    let single_tail_slot = topk_token_row([2, 0], 6, 2, 4)
+    let want_one: [i32; 5] = [4, 5, 0, 1, 6]
+    assert single_tail_slot.len() == 5
+    for i in 0..5 {
+        assert single_tail_slot[i] == want_one[i]
+    }
+    let empty_tail_at_group_boundary = topk_token_row([1], 5, 2, 4)
+    let want_two: [i32; 5] = [2, 3, -1, -1, -1]
+    assert empty_tail_at_group_boundary.len() == 5
+    for i in 0..5 {
+        assert empty_tail_at_group_boundary[i] == want_two[i]
+    }
+    let partial_tail_masks_future_slots = topk_token_row([], 9, 4, 4)
+    let want_three: [i32; 7] = [-1, -1, -1, -1, 8, 9, -1]
+    assert partial_tail_masks_future_slots.len() == 7
+    for i in 0..7 {
+        assert partial_tail_masks_future_slots[i] == want_three[i]
+    }
+}
+
+test "select_groups_keeps_budget_best_first" {
+    let first = select_groups([0.5, 2.0, 0.0, 2.0, 1.0], 3)
+    let want_first: [u32; 3] = [1, 3, 4]
+    assert first.len() == 3
+    for i in 0..3 {
+        assert first[i] == want_first[i]
+    }
+    let second = select_groups([0.5, 0.25], 8)
+    let want_second: [u32; 2] = [0, 1]
+    assert second.len() == 2
+    for i in 0..2 {
+        assert second[i] == want_second[i]
+    }
+}
+
+test "ple_embeddings_rejects_wrong_shard_width_without_panicking" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ple_bad_width")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let payload: Vec<u8> = Vec.filled<u8>(512, 0)
+        for i in 0..engine.qwen.PLE_HEADS {
+            payload[64 + i * 8] = 1
+        }
+        let prefix = "model.language_model."
+        let p = "${prefix}layers.${engine.qwen.PLE_LAYER}.ple.ple_embedding."
+        let header = "{\"format\":\"FITQ\",\"version\":1,\"meta\":{},\"tensors\":{"
+        header.push("\"${p}layer_multipliers\":{\"kind\":\"exact\",\"dtype\":\"I64\",\"layer\":1,\"role\":\"meta\",\"shape\":[3],\"parts\":{\"data\":[0,24]}},")
+        header.push("\"${p}ngram_heads_vocab_sizes\":{\"kind\":\"exact\",\"dtype\":\"I64\",\"layer\":1,\"role\":\"meta\",\"shape\":[${engine.qwen.PLE_HEADS}],\"parts\":{\"data\":[64,128]}},")
+        header.push("\"${p}ngram_heads_offsets\":{\"kind\":\"exact\",\"dtype\":\"I64\",\"layer\":1,\"role\":\"meta\",\"shape\":[${engine.qwen.PLE_HEADS}],\"parts\":{\"data\":[192,128]}},")
+        header.push("\"${p}ngram_embedding.shard_0.weight\":{\"kind\":\"int8row\",\"layer\":1,\"role\":\"embed\",\"shape\":[2,16],\"parts\":{\"scale\":[320,4],\"u8\":[384,32]}}")
+        header.push("}}")
+        let path = tmp.join("model.fitq")?
+        std.sys.Fs.write(path, fixture_payload(header, payload.view_of()))?
+        let fq = engine.fitq.Fitq.open(path)?
+        let ple_cfg = engine.qwen.geom.PleConfig {
+            layer: engine.qwen.PLE_LAYER
+            embed_dim: 2048
+            n_heads: engine.qwen.PLE_HEADS
+            n_shards: 1
+            shard_rows: 16384
+            placement: engine.qwen.geom.PlePlacement.Vram
+        }
+        let geom = engine.qwen.geom.QwenGeom {
+            target_anchor: .None
+            model_type: "qwen4_exp"
+            tensor_prefix: prefix
+            n_layers: 40
+            hidden: 2048
+            vocab: 248320
+            rms_norm_eps: 1e-6
+            eos_token_id: 248044
+            residual: .HyperConn4 { rank: 256 }
+            layer_is_full_attn: full_attn_flags(40)
+            attn: .DenseGqa
+            hq: 16
+            hkv: 2
+            head_dim: 256
+            rotary_dim: 64
+            rope_theta: 1e7
+            gdn_hk: 16
+            gdn_hv: 32
+            gdn_d: 128
+            gdn_conv_k: 4
+            gdn_gate_act: .Sigmoid
+            ffn: .DenseSwiGlu { inter: 1024 }
+            ple: .Some(ple_cfg)
+        }
+        let ids: [u32; 2] = [1, 2]
+        match try ple_embeddings(fq, geom, ple_cfg, ids) {
+            .Err(e) => {
+                // Rust: `format!("{name}: {e}")` around `Mat::from_vec`'s shape error.
+                assert e.format() == "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight: matrix 32x128 needs 4096 values, got 512"
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+priv fn full_attn_flags(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n {
+        out.push(false)
+    }
+    out
+}
+
+test "dense_rmsnorm_oracle_runs_gdn_and_dense_gqa_layers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dense_oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let prefix = "model.language_model."
+        let h: u64 = 16
+        let hd: u64 = 8
+        let hq: u64 = 2
+        let hkv: u64 = 1
+        let gdn_hk: u64 = 2
+        let gdn_hv: u64 = 2
+        let gdn_d: u64 = 4
+        let conv_dim = (2 * gdn_hk + gdn_hv) * gdn_d
+        let inter: u64 = 16
+        let vocab: u64 = 8
+
+        let b = builder_new()
+        builder_add_int8row_embed(mut b, "${prefix}embed_tokens.weight", vocab, h)
+
+        let l0 = "${prefix}layers.0."
+        builder_add_bf16_const(mut b, "${l0}input_layernorm.weight", [h], 0.0)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.in_proj_qkv.weight", [conv_dim, h], 0.05)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.in_proj_z.weight", [gdn_hv * gdn_d, h], 0.05)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.in_proj_a.weight", [gdn_hv, h], 0.05)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.in_proj_b.weight", [gdn_hv, h], 0.05)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.conv1d.weight", [conv_dim, 4], 0.1)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.A_log", [gdn_hv], 0.0)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.dt_bias", [gdn_hv], 0.0)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.norm.weight", [gdn_d], 1.0)
+        builder_add_bf16_const(mut b, "${l0}linear_attn.out_proj.weight", [h, gdn_hv * gdn_d], 0.05)
+        builder_add_bf16_const(mut b, "${l0}post_attention_layernorm.weight", [h], 0.0)
+        builder_add_bf16_const(mut b, "${l0}mlp.gate_proj.weight", [inter, h], 0.05)
+        builder_add_bf16_const(mut b, "${l0}mlp.up_proj.weight", [inter, h], 0.05)
+        builder_add_bf16_const(mut b, "${l0}mlp.down_proj.weight", [h, inter], 0.05)
+
+        let l1 = "${prefix}layers.1."
+        builder_add_bf16_const(mut b, "${l1}input_layernorm.weight", [h], 0.0)
+        builder_add_bf16_const(mut b, "${l1}self_attn.q_proj.weight", [2 * hq * hd, h], 0.05)
+        builder_add_bf16_const(mut b, "${l1}self_attn.k_proj.weight", [hkv * hd, h], 0.05)
+        builder_add_bf16_const(mut b, "${l1}self_attn.v_proj.weight", [hkv * hd, h], 0.05)
+        builder_add_bf16_const(mut b, "${l1}self_attn.o_proj.weight", [h, hq * hd], 0.05)
+        builder_add_bf16_const(mut b, "${l1}self_attn.q_norm.weight", [hd], 0.0)
+        builder_add_bf16_const(mut b, "${l1}self_attn.k_norm.weight", [hd], 0.0)
+        builder_add_bf16_const(mut b, "${l1}post_attention_layernorm.weight", [h], 0.0)
+        builder_add_bf16_const(mut b, "${l1}mlp.gate_proj.weight", [inter, h], 0.05)
+        builder_add_bf16_const(mut b, "${l1}mlp.up_proj.weight", [inter, h], 0.05)
+        builder_add_bf16_const(mut b, "${l1}mlp.down_proj.weight", [h, inter], 0.05)
+
+        builder_add_bf16_const(mut b, "${prefix}norm.weight", [h], 0.0)
+
+        let path = tmp.join("model.fitq")?
+        std.sys.Fs.write(path, builder_finish(b))?
+        let fq = engine.fitq.Fitq.open(path)?
+
+        let geom = engine.qwen.geom.QwenGeom {
+            target_anchor: .None
+            model_type: "qwen3_5"
+            tensor_prefix: prefix
+            n_layers: 2
+            hidden: h
+            vocab
+            rms_norm_eps: 1e-6
+            eos_token_id: 7
+            residual: .RmsNorm
+            layer_is_full_attn: [false, true]
+            attn: .DenseGqa
+            hq
+            hkv
+            head_dim: hd
+            rotary_dim: 4
+            rope_theta: 1e7
+            gdn_hk
+            gdn_hv
+            gdn_d
+            gdn_conv_k: 4
+            gdn_gate_act: .Silu
+            ffn: .DenseSwiGlu { inter }
+            ple: .None
+        }
+
+        let seen: Vec<str> = []
+        let ids: [u32; 3] = [1, 2, 3]
+        let final_mix = forward(fq, geom, ids, .None, { tap => match tap {
+            .Embed { .. } => seen.push("embed")
+            .AfterAttn { layer, .. } => {
+                if layer == 0 {
+                    seen.push("a0")
+                } else {
+                    seen.push("a1")
+                }
+            }
+            .LayerDone { layer, .. } => {
+                if layer == 0 {
+                    seen.push("l0")
+                } else {
+                    seen.push("l1")
+                }
+            }
+            _ => {}
+        } })?
+        assert final_mix.rows == 3
+        assert final_mix.cols == h
+        let all_finite = true
+        let any_large = false
+        for i in 0..final_mix.data.len() {
+            let v = final_mix.data[i]
+            if !std.f32.is_finite(v) {
+                all_finite = false
+            }
+            if std.f32.abs(v) > 1e-6 {
+                any_large = true
+            }
+        }
+        assert all_finite
+        assert any_large
+        assert seen.len() == 5
+        assert seen[0] == "embed"
+        assert seen[1] == "a0"
+        assert seen[2] == "l0"
+        assert seen[3] == "a1"
+        assert seen[4] == "l1"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differential checks against ground truth printed by a throwaway Rust binary that
+// compiles a verbatim copy of `src/oracle/forward.rs` and generates the same fixtures.
+// Values whose arithmetic uses no transcendantal function (i128 n-gram rows, the delta-rule
+// recurrence, hyper-connection injection) are compared bit for bit through
+// `hash_f32s`; the rest go through `weighted_sum` against the Rust bits, because Blood's
+// `exp`/`log1p`/`sin`/`cos`/`pow` differ from libm by up to one ULP.
+
+test "ngram_rows_matches_rust_on_i64_overflowing_multipliers" {
+    // Rust mixes `s[i] * mult[i]` in i128, so multipliers near i64::MAX do not wrap.
+    let mult: [i64; 3] = [3074457345618258602, -1844674407370955161, 1000003]
+    let sizes: [i64; 16] = [101, 37, 999, 7, 1000, 13, 128, 250, 91, 64, 33, 512, 17, 4, 88, 300]
+    let offs: [i64; 16] = [0, 100, 1000, 5000, 12, 3, 77, 9, 100000, 0, 1, 2, 3, 4, 5, 6]
+    let ids: [u32; 12] = [3, 1, 4, 9, 1, 5, 9, 9, 2, 6, 5, 3]
+    let rows = ngram_rows(ids, 9, mult, sizes, offs)?
+    assert rows.len() == 12 * 16
+    let head: [u64; 8] = [28, 117, 1498, 5006, 37, 14, 174, 34]
+    for i in 0..8 {
+        assert rows[i] == head[i]
+    }
+    let h = HASH_SEED
+    for i in 0..rows.len() {
+        h = hash_mix(h, rows[i])
+    }
+    assert h == 0x0EDE53E2A727073C
+}
+
+test "ngram_rows_reports_bad_vocab_size_and_out_of_range_row" {
+    let mult: [i64; 3] = [3074457345618258602, -1844674407370955161, 1000003]
+    let sizes: [i64; 16] = [101, 37, 999, 7, 1000, 13, 128, 250, 91, 64, 33, 512, 17, 4, 88, 300]
+    let offs: [i64; 16] = [0, 100, 1000, 5000, 12, 3, 77, 9, 100000, 0, 1, 2, 3, 4, 5, 6]
+    let ids: [u32; 12] = [3, 1, 4, 9, 1, 5, 9, 9, 2, 6, 5, 3]
+    let bad_sizes: [i64; 16] = [101, 0, 999, 7, 1000, 13, 128, 250, 91, 64, 33, 512, 17, 4, 88, 300]
+    match try ngram_rows(ids, 9, mult, bad_sizes, offs) {
+        .Err(e) => assert e.format() == "PLE head vocab size 0 must be positive"
+        .Ok(_) => assert false
+    }
+    let neg_offs: [i64; 16] = [-1000000000; 16]
+    match try ngram_rows(ids, 9, mult, sizes, neg_offs) {
+        .Err(e) => assert e.format() == "PLE row -999999972 out of range"
+        .Ok(_) => assert false
+    }
+}
+
+test "delta_rule_head_matches_rust_bit_for_bit" {
+    let q = patterned(3, 4, 7, 3.0, 0.25)?
+    let k = patterned(3, 4, 5, 2.0, 0.5)?
+    let v = patterned(3, 4, 4, 1.5, 0.125)?
+    let decay: [f32; 3] = [0.75, 0.5, 0.25]
+    let beta: [f32; 3] = [0.5, 0.625, 0.375]
+    let out = delta_rule_head(q, k, v, decay, beta, 4)
+    assert out.rows == 3 && out.cols == 4
+    assert hash_f32s(out.data.view_of()) == 0xC770C2FFC45EA495
+    assert std.f32.to_bits(weighted_sum(out.data.view_of())) == 0xBE828C00
+}
+
+/// `((i % m) - shift) * step` over `rows * cols` elements.
+priv fn patterned(rows: u64, cols: u64, m: u64, shift: f32, step: f32) -> engine.oracle.math.Mat fails { ForwardError } {
+    let data: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+    for i in 0..(rows * cols) {
+        data.push(((i % m).to_f32() - shift) * step)
+    }
+    match try engine.oracle.math.Mat.from_vec(rows, cols, move data) {
+        .Ok(mat) => mat
+        .Err(e) => fail ForwardError.Math { error: e }
+    }
+}
+
+test "hc_inject_matches_rust_bit_for_bit" {
+    let hidden = ramp(2, 8, 0.0625, 0.5)?
+    let sub_out = patterned(2, 4, 3, 1.0, 1.5)?
+    let gains = engine.oracle.math.Mat.zeros(2, 2)
+    gains.data[0] = 0.25
+    gains.data[1] = -0.75
+    gains.data[2] = 1.5
+    gains.data[3] = 0.125
+    hc_inject(mut hidden, sub_out, gains, 4)
+    assert hash_f32s(hidden.data.view_of()) == 0xF9E35FF4265B6465
+    assert std.f32.to_bits(weighted_sum(hidden.data.view_of())) == 0x41A48000
+}
+
+/// `i * step - offset` over `rows * cols` elements.
+priv fn ramp(rows: u64, cols: u64, step: f32, offset: f32) -> engine.oracle.math.Mat fails { ForwardError } {
+    let data: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+    for i in 0..(rows * cols) {
+        data.push(i.to_f32() * step - offset)
+    }
+    match try engine.oracle.math.Mat.from_vec(rows, cols, move data) {
+        .Ok(mat) => mat
+        .Err(e) => fail ForwardError.Math { error: e }
+    }
+}
+
+test "perturb_matches_rust_reference" {
+    let hidden = ramp(2, 4, 0.25, 1.0)?
+    perturb(mut hidden, Perturb { rel_rms: 0.25 })
+    assert std.f32.to_bits(weighted_sum(hidden.data.view_of())) == 0x40E356CF
+    assert hash_f32s(hidden.data.view_of()) == 0xFA2E12DF8168A651
+}
+
+test "rope_tables_and_apply_match_rust_reference" {
+    let rope = rope_new(4, 4, 10000000.0)
+    assert rope.dim == 4
+    assert rope.cos.rows == 4 && rope.cos.cols == 4
+    assert rope.sin.rows == 4 && rope.sin.cols == 4
+    assert hash_f32s(rope.cos.data.view_of()) == 0x6CFDB66443C34C0D
+    assert hash_f32s(rope.sin.data.view_of()) == 0xED12779F9819548D
+    let head: [f32; 8] = [0.25, -0.5, 0.75, 1.0, 0.125, -0.25, 0.5, -0.75]
+    rope_apply(rope, 2, mut head)
+    assert hash_f32s(head) == 0x6A79A75F15C1FD53
+    assert std.f32.to_bits(weighted_sum(head)) == 0xBFB57DA8
+
+    // At six positions Blood's `std.f32.sin`/`cos` drift from libm by one ULP, which is what
+    // puts the rotary-dependent checkpoints a few ULPs away from the Rust reference.
+    let rope6 = rope_new(6, 4, 10000000.0)
+    let cos6 = std.f32.to_bits(weighted_sum(rope6.cos.data.view_of()))
+    let sin6 = std.f32.to_bits(weighted_sum(rope6.sin.data.view_of()))
+    assert ulp_distance(std.f32.from_bits(cos6), 0x42EEC812) <= 2
+    assert ulp_distance(std.f32.from_bits(sin6), 0xC21423D6) <= 2
+}
+
+test "causal_conv_silu_matches_rust_reference" {
+    let x = patterned(4, 3, 6, 2.5, 0.5)?
+    let w = patterned(3, 4, 5, 2.0, 0.25)?
+    let conv = causal_conv_silu(x, w, 3)
+    assert conv.rows == 4 && conv.cols == 3
+    assert std.f32.to_bits(weighted_sum(conv.data.view_of())) == 0xBF671BBE
+    let conv1 = causal_conv_silu(x, w, 1)
+    assert std.f32.to_bits(weighted_sum(conv1.data.view_of())) == 0x4055A3EB
+}
+
+// ---------------------------------------------------------------------------
+// A tiny qwen4-shaped model: HyperConn4 residual, PLE on layer 0, GDN on layer 0, QSA on
+// layer 1, MoE feed-forward on both. Nothing in the Rust test suite drives those paths.
+
+priv fn qwen4_like_fixture() -> Vec<u8> {
+    let prefix = "model.language_model."
+    let h: u64 = 16
+    let rank: u64 = 8
+    let hc_dim: u64 = 64
+    let streams: u64 = 4
+    let hq: u64 = 2
+    let hkv: u64 = 1
+    let hd: u64 = 8
+    let gdn_hk: u64 = 2
+    let gdn_hv: u64 = 2
+    let gdn_d: u64 = 4
+    let conv_dim = (2 * gdn_hk + gdn_hv) * gdn_d
+    let n_experts: u64 = 4
+    let moe_inter: u64 = 12
+    let shared_inter: u64 = 8
+    let idx_hq: u64 = 2
+    let idx_dim: u64 = 8
+    let ple_embed_dim: u64 = 16
+    let ple_shard_rows: u64 = 4
+
+    let b = builder_new()
+    builder_add_int8row_embed(mut b, "${prefix}embed_tokens.weight", 8, h)
+
+    for layer in 0..2 {
+        let lp = "${prefix}layers.${layer}."
+        for hyper in ["attn_hyper_connection.", "mlp_hyper_connection."] {
+            builder_add_bf16(mut b, "${lp}${hyper}hc_norm.weight", [hc_dim])
+            builder_add_bf16(mut b, "${lp}${hyper}input_mix_weight_down.weight", [rank, hc_dim])
+            builder_add_bf16(mut b, "${lp}${hyper}input_mix_weight_up.weight", [hc_dim, rank])
+            builder_add_bf16(mut b, "${lp}${hyper}block_inject_weight.weight", [streams, hc_dim])
+        }
+    }
+    builder_add_bf16(mut b, "${prefix}hyper_connection_mixer.hc_norm.weight", [hc_dim])
+    builder_add_bf16(mut b, "${prefix}hyper_connection_mixer.input_mix_weight_down.weight", [
+        rank,
+        hc_dim,
+    ])
+    builder_add_bf16(mut b, "${prefix}hyper_connection_mixer.input_mix_weight_up.weight", [
+        hc_dim,
+        rank,
+    ])
+
+    let l0 = "${prefix}layers.0."
+    let ple = "${l0}ple."
+    builder_add_i64(mut b, "${ple}ple_embedding.layer_multipliers", [1000003, 7919, 104729])
+    builder_add_i64(mut b, "${ple}ple_embedding.ngram_heads_vocab_sizes", [
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    ])
+    builder_add_i64(mut b, "${ple}ple_embedding.ngram_heads_offsets", [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    for shard in 0..2 {
+        builder_add_int8row_embed(
+            mut b,
+            "${ple}ple_embedding.ngram_embedding.shard_${shard}.weight",
+            ple_shard_rows,
+            ple_embed_dim / engine.qwen.PLE_HEADS,
+        )
+    }
+    builder_add_bf16(mut b, "${ple}key_proj.weight", [hc_dim, ple_embed_dim])
+    builder_add_bf16(mut b, "${ple}value_proj.weight", [h, ple_embed_dim])
+    builder_add_bf16(mut b, "${ple}norm_key.weight", [hc_dim])
+    builder_add_bf16(mut b, "${ple}norm_query.weight", [hc_dim])
+    builder_add_bf16(mut b, "${ple}norm_conv.weight", [hc_dim])
+    builder_add_bf16(mut b, "${ple}conv1d.weight", [hc_dim, PLE_CONV_TAPS])
+
+    builder_add_bf16(mut b, "${l0}linear_attn.in_proj_qkv.weight", [conv_dim, h])
+    builder_add_bf16(mut b, "${l0}linear_attn.in_proj_z.weight", [gdn_hv * gdn_d, h])
+    builder_add_bf16(mut b, "${l0}linear_attn.in_proj_a.weight", [gdn_hv, h])
+    builder_add_bf16(mut b, "${l0}linear_attn.in_proj_b.weight", [gdn_hv, h])
+    builder_add_bf16(mut b, "${l0}linear_attn.conv1d.weight", [conv_dim, 4])
+    builder_add_bf16_const(mut b, "${l0}linear_attn.A_log", [gdn_hv], 0.25)
+    builder_add_bf16_const(mut b, "${l0}linear_attn.dt_bias", [gdn_hv], 0.5)
+    builder_add_bf16_const(mut b, "${l0}linear_attn.norm.weight", [gdn_d], 1.0)
+    builder_add_bf16(mut b, "${l0}linear_attn.out_proj.weight", [h, gdn_hv * gdn_d])
+
+    let l1 = "${prefix}layers.1."
+    builder_add_bf16(mut b, "${l1}self_attn.q_proj.weight", [2 * hq * hd, h])
+    builder_add_bf16(mut b, "${l1}self_attn.k_proj.weight", [hkv * hd, h])
+    builder_add_bf16(mut b, "${l1}self_attn.v_proj.weight", [hkv * hd, h])
+    builder_add_bf16(mut b, "${l1}self_attn.o_proj.weight", [h, hq * hd])
+    builder_add_bf16(mut b, "${l1}self_attn.q_norm.weight", [hd])
+    builder_add_bf16(mut b, "${l1}self_attn.k_norm.weight", [hd])
+    let idx = "${l1}self_attn.indexer."
+    builder_add_bf16(mut b, "${idx}index_qk_proj.weight", [idx_hq * idx_dim + idx_dim, h])
+    builder_add_bf16(mut b, "${idx}q_layernorm.weight", [idx_dim])
+    builder_add_bf16(mut b, "${idx}k_layernorm.weight", [idx_dim])
+
+    for layer in 0..2 {
+        let mlp = "${prefix}layers.${layer}.mlp."
+        builder_add_bf16(mut b, "${mlp}gate.weight", [n_experts, h])
+        for e in 0..n_experts {
+            builder_add_bf16(mut b, "${mlp}experts.${e}.gate_up", [2 * moe_inter, h])
+            builder_add_bf16(mut b, "${mlp}experts.${e}.down", [h, moe_inter])
+        }
+        builder_add_bf16(mut b, "${mlp}shared_expert.gate_proj.weight", [shared_inter, h])
+        builder_add_bf16(mut b, "${mlp}shared_expert.up_proj.weight", [shared_inter, h])
+        builder_add_bf16(mut b, "${mlp}shared_expert.down_proj.weight", [h, shared_inter])
+        builder_add_bf16(mut b, "${mlp}shared_expert_gate.weight", [1, h])
+    }
+    builder_finish(b)
+}
+
+priv fn qwen4_like_geom() -> engine.qwen.geom.QwenGeom {
+    let ple_cfg = engine.qwen.geom.PleConfig {
+        layer: 0
+        embed_dim: 16
+        n_heads: engine.qwen.PLE_HEADS
+        n_shards: 2
+        shard_rows: 4
+        placement: .Vram
+    }
+    engine.qwen.geom.QwenGeom {
+        target_anchor: .None
+        model_type: "qwen4_moe"
+        tensor_prefix: "model.language_model."
+        n_layers: 2
+        hidden: 16
+        vocab: 8
+        rms_norm_eps: 1e-6
+        eos_token_id: 7
+        residual: .HyperConn4 { rank: 8 }
+        layer_is_full_attn: [false, true]
+        attn: .Qsa { budget: 6, idx_hq: 2, idx_dim: 8, idx_group: 2 }
+        hq: 2
+        hkv: 1
+        head_dim: 8
+        rotary_dim: 4
+        rope_theta: 1e7
+        gdn_hk: 2
+        gdn_hv: 2
+        gdn_d: 4
+        gdn_conv_k: 4
+        gdn_gate_act: .Sigmoid
+        ffn: .Moe { n_experts: 4, top_k: 2, moe_inter: 12, shared_inter: 8 }
+        ple: .Some(ple_cfg)
+    }
+}
+
+test "qwen4_like_model_runs_ple_gdn_qsa_moe_hyperconn_layers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwen4_like_oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = qwen4_like_fixture()
+        assert file.len() == 45472
+        assert hash_bytes(file) == 0x748FAA757DED4B3E
+        let path = tmp.join("model.fitq")?
+        std.sys.Fs.write(path, file)?
+        let fq = engine.fitq.Fitq.open(path)?
+        let geom = qwen4_like_geom()
+        let ids: [u32; 6] = [1, 2, 7, 3, 5, 4]
+
+        let seen: Vec<str> = []
+        let groups: Vec<Vec<u32>> = []
+        let token_rows: Vec<Vec<i32>> = []
+        let embed_hash: u64 = 0
+        let embed_wsum: u32 = 0
+        let after_ple0_wsum: u32 = 0
+        let after_attn0_wsum: u32 = 0
+        let layer0_wsum: u32 = 0
+        let kc_wsum: u32 = 0
+        let attn_out_wsum: u32 = 0
+        let after_attn1_wsum: u32 = 0
+        let layer1_wsum: u32 = 0
+
+        let final_mix = forward(fq, geom, ids, .None, { tap => match tap {
+            .Embed { hidden } => {
+                seen.push("embed")
+                embed_hash = hash_f32s(hidden.data.view_of())
+                embed_wsum = std.f32.to_bits(weighted_sum(hidden.data.view_of()))
+            }
+            .AfterPle { layer, hidden } => {
+                seen.push("after_ple${layer}")
+                after_ple0_wsum = std.f32.to_bits(weighted_sum(hidden.data.view_of()))
+            }
+            .Indexer { layer, sel } => {
+                seen.push("indexer${layer}")
+                kc_wsum = std.f32.to_bits(weighted_sum(sel.kc.data.view_of()))
+                for t in 0..ids.len() {
+                    let g = sel.groups[t]
+                    let copy: Vec<u32> = []
+                    for j in 0..g.len() {
+                        copy.push(g[j])
+                    }
+                    groups.push(move copy)
+                    let row = Selection.token_row(sel, t)
+                    let row_copy: Vec<i32> = []
+                    for j in 0..row.len() {
+                        row_copy.push(row[j])
+                    }
+                    token_rows.push(move row_copy)
+                }
+            }
+            .AttnOut { layer, out } => {
+                attn_out_wsum = std.f32.to_bits(weighted_sum(out.data.view_of()))
+            }
+            .AfterAttn { layer, hidden } => {
+                seen.push("after_attn${layer}")
+                if layer == 0 {
+                        after_attn0_wsum = std.f32.to_bits(weighted_sum(hidden.data.view_of()))
+                } else {
+                        after_attn1_wsum = std.f32.to_bits(weighted_sum(hidden.data.view_of()))
+                }
+            }
+            .LayerDone { layer, hidden } => {
+                seen.push("layer${layer}")
+                if layer == 0 {
+                        layer0_wsum = std.f32.to_bits(weighted_sum(hidden.data.view_of()))
+                } else {
+                        layer1_wsum = std.f32.to_bits(weighted_sum(hidden.data.view_of()))
+                }
+            }
+        } })?
+        assert final_mix.rows == 6 && final_mix.cols == 16
+
+        // Tap order: every layer reports its PLE, attention, and completion checkpoint.
+        assert seen.len() == 7
+        assert seen[0] == "embed"
+        assert seen[1] == "after_ple0"
+        assert seen[2] == "after_attn0"
+        assert seen[3] == "layer0"
+        assert seen[4] == "indexer1"
+        assert seen[5] == "after_attn1"
+        assert seen[6] == "layer1"
+
+        // The embedding never leaves integer and multiply-add arithmetic, so it is pinned bit
+        // for bit. The GDN layer, the PLE block and the final hyper-connection mixer come out
+        // bit-identical too. The rotary tables are the one place Blood departs from the Rust
+        // reference: `std.f32.sin`/`cos` differ from libm by up to one ULP, so the indexer
+        // keys and the attention output (which that rotation feeds) carry that difference.
+        // The observed gaps on the weighted-sum fingerprints are 0 ULP on the GDN, PLE and
+        // final-mixer checkpoints, 1 on the layer-1 checkpoints, 5 on `attn_out` and 12 on the
+        // indexer keys; each bound below leaves a small margin over those.
+        assert embed_hash == 0x58FF49A835D85AA5
+        assert embed_wsum == 0x46128400
+        assert ulp_distance(std.f32.from_bits(after_ple0_wsum), 0x480EF770) == 0
+        assert ulp_distance(std.f32.from_bits(after_attn0_wsum), 0x480ED2AB) == 0
+        assert ulp_distance(std.f32.from_bits(layer0_wsum), 0x480B43C3) == 0
+        assert ulp_distance(std.f32.from_bits(after_attn1_wsum), 0x480C853B) <= 2
+        assert ulp_distance(std.f32.from_bits(layer1_wsum), 0x48092B33) <= 2
+        assert ulp_distance(std.f32.from_bits(kc_wsum), 0xC1EF426F) <= 16
+        assert ulp_distance(std.f32.from_bits(attn_out_wsum), 0x42A1BF91) <= 8
+        let final_wsum = std.f32.to_bits(weighted_sum(final_mix.data.view_of()))
+        assert ulp_distance(std.f32.from_bits(final_wsum), 0x44C6CC92) == 0
+
+        // Group selection and the padded selection rows are discrete, so they must match the
+        // Rust reference exactly.
+        let want_groups: [[u32; 3]; 6] = [
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 1, 0],
+            [1, 0, 0],
+            [0, 1, 2],
+        ]
+        let group_lens: [u64; 6] = [0, 1, 1, 2, 2, 3]
+        assert groups.len() == 6
+        for t in 0..6 {
+            assert groups[t].len() == group_lens[t]
+            for i in 0..group_lens[t] {
+                assert groups[t][i] == want_groups[t][i]
+            }
+        }
+        let want_rows: [[i32; 7]; 6] = [
+            [-1, -1, -1, -1, -1, -1, 0],
+            [0, 1, -1, -1, -1, -1, -1],
+            [0, 1, -1, -1, -1, -1, 2],
+            [0, 1, 2, 3, -1, -1, -1],
+            [2, 3, 0, 1, -1, -1, 4],
+            [0, 1, 2, 3, 4, 5, -1],
+        ]
+        assert token_rows.len() == 6
+        for t in 0..6 {
+            assert token_rows[t].len() == 7
+            for i in 0..7 {
+                assert token_rows[t][i] == want_rows[t][i]
+            }
+        }
+    }
+}

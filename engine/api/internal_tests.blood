@@ -1,0 +1,221 @@
+/// Differential checks for `engine/api/internal.blood`: error bodies, logprob JSON and request
+/// helpers, matched byte-for-byte against the Rust reference.
+namespace engine.api.internal
+
+fn j(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn byte_tok() -> engine.tokenizer.Tokenizer {
+    engine.tokenizer.Tokenizer.from_byte_vocab()
+}
+
+fn defaults() -> engine.sampler.SampleParams {
+    engine.sampler.SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 }
+}
+
+test "chat_sync_stopped_error_body" {
+    let err = engine.sched.SchedError.Stopped
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"engine stopped","type":"server_error"}}"#
+}
+
+test "error_body_invalid_none" {
+    let err = engine.sched.SchedError.Invalid { param: Option.None, message: "missing messages" }
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"missing messages","type":"invalid_request_error"}}"#
+}
+
+test "error_body_invalid_param" {
+    let err = engine.sched.SchedError.Invalid { param: Option.Some("messages"), message: "missing messages" }
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"missing messages","type":"invalid_request_error","param":"messages"}}"#
+}
+
+test "error_body_unsupported" {
+    let err = engine.sched.SchedError.Unsupported { param: "n", message: "n > 1 is not supported" }
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"n > 1 is not supported","type":"invalid_request_error","param":"n"}}"#
+}
+
+test "error_body_prompt_too_long" {
+    let err = engine.sched.SchedError.PromptTooLong { got: 5, max: 3 }
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"prompt is 5 tokens, longer than the model's 3","type":"invalid_request_error"}}"#
+}
+
+test "error_body_body_too_large" {
+    let err = engine.sched.SchedError.BodyTooLarge { got: 9, max: 4 }
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"request body is 9 bytes, larger than the 4 byte limit","type":"invalid_request_error"}}"#
+}
+
+test "error_body_device" {
+    let err = engine.sched.SchedError.Device("hip launch failed")
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"hip launch failed","type":"server_error"}}"#
+}
+
+test "error_body_at_capacity" {
+    let err = engine.sched.SchedError.AtCapacity
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"engine is at capacity","type":"server_error"}}"#
+}
+
+test "error_body_queue_full" {
+    let err = engine.sched.SchedError.QueueFull
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"request queue is full","type":"rate_limit_error"}}"#
+}
+
+test "error_body_stopped" {
+    let err = engine.sched.SchedError.Stopped
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"engine stopped","type":"server_error"}}"#
+}
+
+test "anth_error_invalid" {
+    let err = engine.sched.SchedError.Invalid { param: Option.None, message: "missing messages" }
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"missing messages"}}"#
+}
+
+test "anth_error_unsupported" {
+    let err = engine.sched.SchedError.Unsupported { param: "n", message: "x" }
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"x"}}"#
+}
+
+test "anth_error_prompt_too_long" {
+    let err = engine.sched.SchedError.PromptTooLong { got: 5, max: 3 }
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is 5 tokens, longer than the model's 3"}}"#
+}
+
+test "anth_error_body_too_large" {
+    let err = engine.sched.SchedError.BodyTooLarge { got: 9, max: 4 }
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"request_too_large","message":"request body is 9 bytes, larger than the 4 byte limit"}}"#
+}
+
+test "anth_error_device" {
+    let err = engine.sched.SchedError.Device("hip launch failed")
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"api_error","message":"hip launch failed"}}"#
+}
+
+test "anth_error_at_capacity" {
+    let err = engine.sched.SchedError.AtCapacity
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"overloaded_error","message":"engine is at capacity"}}"#
+}
+
+test "anth_error_queue_full" {
+    let err = engine.sched.SchedError.QueueFull
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"rate_limit_error","message":"request queue is full"}}"#
+}
+
+test "anth_error_stopped" {
+    let err = engine.sched.SchedError.Stopped
+    assert std.json.Value.encode(anthropic_error_body(err)) == r#"{"type":"error","error":{"type":"overloaded_error","message":"engine stopped"}}"#
+}
+
+test "logprob_json_shape" {
+    let tok = byte_tok()
+    let top: Vec<(u32, f32)> = [(65u32, 1e-30f32), (66u32, std.f32.NEG_INFINITY), (67u32, 0.1f32)]
+    let lp = engine.sampler.TokenLogprob { token: 65u32, logprob: 0.1f32, top }
+    assert std.json.Value.encode(logprob_json(lp, tok)) == r#"{"id":65,"token":"A","bytes":[65],"logprob":0.10000000149011612,"top_logprobs":[{"id":65,"token":"A","bytes":[65],"logprob":1.0000000031710769e-30},{"id":66,"token":"B","bytes":[66],"logprob":-9999.0},{"id":67,"token":"C","bytes":[67],"logprob":0.10000000149011612}]}"#
+}
+
+test "internal_merge_kwargs_overlays_and_keeps_order" {
+    let base = j(r#"{"a":1,"b":2}"#)
+    let merged = merge_kwargs(base, .Some(j(r#"{"b":3,"c":4}"#)))
+    assert std.json.Value.encode(merged) == r#"{"a":1,"b":3,"c":4}"#
+    assert std.json.Value.encode(merge_kwargs(base, .None)) == r#"{"a":1,"b":2}"#
+    assert std.json.Value.encode(merge_kwargs(base, .Some(std.json.Value.Null))) == r#"{"a":1,"b":2}"#
+}
+
+test "internal_json_set_and_remove_keep_order" {
+    let object = j(r#"{"a":1,"b":2,"c":3}"#)
+    let replaced = json_set(move object, "a", json_u64(9))
+    assert std.json.Value.encode(replaced) == r#"{"a":9,"b":2,"c":3}"#
+    let added = json_set(move replaced, "d", json_u64(4))
+    assert std.json.Value.encode(added) == r#"{"a":9,"b":2,"c":3,"d":4}"#
+    let removed = json_remove(move added, "b")
+    assert std.json.Value.encode(removed) == r#"{"a":9,"c":3,"d":4}"#
+    let untouched = json_remove(move removed, "zz")
+    assert std.json.Value.encode(untouched) == r#"{"a":9,"c":3,"d":4}"#
+}
+
+test "internal_json_pointer_get_walks_objects" {
+    let req = j(r#"{"a":{"b":[1,2]},"n":null}"#)
+    assert json_pointer_get(req, "/a/b").is_some()
+    assert json_pointer_get(req, "/n").is_some()
+    assert json_pointer_get(req, "/a/x").is_none()
+    assert json_pointer_get(req, "/x/y").is_none()
+    assert json_pointer_get(req, "a").is_none()
+    assert json_pointer_get(j("null"), "/a").is_none()
+}
+
+test "internal_parse_token_id_checks_range_and_integers" {
+    let tok = byte_tok()
+    assert (parse_token_id(j("65"), tok).ok() ?? 0u32) == 65u32
+    assert parse_token_id(j("-1"), tok).is_err()
+    assert parse_token_id(j("256"), tok).is_err()
+    assert parse_token_id(j("1.5"), tok).is_err()
+    assert parse_token_id(j("\"65\""), tok).is_err()
+}
+
+test "internal_parse_sampling_defaults_and_bounds" {
+    provide { std.sys.Clock.Fixed } {
+        let params = parse_sampling(
+            j(r#"{"temperature":0.5,"top_k":-1,"top_p":0.9,"min_p":0.1}"#),
+            defaults()
+        )?
+        assert "${params.temperature}" == "0.5"
+        assert params.top_k == 0
+        assert "${params.top_p}" == "0.9"
+        assert "${params.min_p}" == "0.1"
+        assert params.seed == 0
+        let fallback = parse_sampling(j("{}"), defaults())?
+        assert fallback.temperature == 0.0
+        assert fallback.top_k == 1
+        assert fallback.top_p == 1.0
+        assert fallback.min_p == 0.0
+        let seeded = parse_sampling(j(r#"{"seed":42}"#), defaults())?
+        assert seeded.seed == 42
+    }
+}
+
+test "internal_parse_stop_and_unsupported_order" {
+    let stops = parse_stop(j(r#"{"stop":["a","b"]}"#), "stop")?
+    assert stops.len() == 2
+    assert stops[0] == "a" && stops[1] == "b"
+    assert parse_stop(j(r#"{"stop":"END"}"#), "stop")?.len() == 1
+    assert parse_stop(j(r#"{"stop":null}"#), "stop")?.len() == 0
+    assert parse_stop(j("{}"), "stop")?.len() == 0
+    // Rust checks presence_penalty before frequency_penalty.
+    let outcome = try reject_unsupported(j(r#"{"presence_penalty":1,"frequency_penalty":1}"#))
+    let err = match outcome {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            engine.sched.SchedError.Stopped
+        }
+    }
+    assert std.json.Value.encode(openai_error_body(err)) == r#"{"error":{"message":"presence_penalty is not supported, got 1","type":"invalid_request_error","param":"presence_penalty"}}"#
+}
+
+test "internal_tools_allowed_choices" {
+    assert tools_allowed(j("{}"))?
+    assert tools_allowed(j(r#"{"tool_choice":null}"#))?
+    assert tools_allowed(j(r#"{"tool_choice":"auto"}"#))?
+    assert !(tools_allowed(j(r#"{"tool_choice":"none"}"#))?)
+    assert tools_allowed(j(r#"{"tool_choice":{"type":"auto"}}"#))?
+}
+
+test "internal_prompt_round_trips_with_tokenizer" {
+    let tok = byte_tok()
+    let text = Prompt.Text("AB")
+    assert std.slice.eq(text.to_ids(tok).view_of(), [65u32, 66u32])
+    assert text.to_text(tok) == "AB"
+    let ids = Prompt.Ids([65u32, 66u32])
+    assert ids.to_text(tok) == "AB"
+}
+
+test "internal_gen_request_default_matches_rust_default" {
+    let req = GenRequest.default()
+    assert "${req.max_tokens}" == "18446744073709551615"
+    assert req.stream == false && req.stream_include_usage == false && req.echo == false && req.return_tokens == false
+    assert req.thinking == Thinking.Enabled
+    assert req.logprobs.is_none()
+    assert req.tools.is_empty()
+    assert "${req.sampling.temperature}" == "1.0"
+    assert req.sampling.top_k == 40
+    assert "${req.sampling.top_p}" == "0.95"
+    assert req.sampling.seed == 0
+}

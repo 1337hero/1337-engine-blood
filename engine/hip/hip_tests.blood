@@ -1,0 +1,2774 @@
+namespace engine.hip
+
+// Tests for `engine/hip.blood`, `engine/hip/rt.blood`, `engine/hip/dev.blood` and the generated
+// kernel ABI `engine/hip/abi.blood`.
+//
+// The first ten tests are device-free: the handle round trip, the P2P geometry arithmetic, the C
+// flag constants, the scalar dispatch table and the `HipError` messages. Nothing there calls HIP.
+//
+// The last eleven are ports of `src/hip/tests.rs`, the kernel-correctness gate for the engine
+// (every Rust test there is `#[ignore = "requires ROCm GPU"]`). They build device buffers, launch
+// the kernel ABI (`engine.hip.abi.KernelsAbi.fk_*`) and compare against a CPU reference or an
+// unpinned/sequential variant with the Rust test's own assertion: bit-exact (`f32::to_bits`)
+// where Rust compares bits, and the same tolerances where Rust allows slack. Multi-GPU tests
+// guard on `init()` and return early when the machine has fewer devices.
+//
+// Conventions of this port:
+// - `test` blocks cannot carry `needs`, so each test body wraps its work in
+//   `provide { engine.hip.HipRt, engine.hip.abi.KernelsAbi, std.Unsafe } { .. }` (plus
+//   `std.sys.Host` where the Rust test prints timing or cosines to stderr).
+// - Every Rust `unsafe { .. }` call site is inside that `provide { std.Unsafe, .. }`; the buffer
+//   methods themselves declare `needs { std.Unsafe }` (see `engine/hip/dev.blood`).
+// - Blood has no destructors, so every `DevBuf`/`FinegrainedBuf` is released by exactly one
+//   `close(move b)` (usually through `defer`), and every stream by one `stream_destroy`.
+// - Blood `assert` takes only a boolean; the Rust `assert!`/`assert_eq!` messages are dropped,
+//   the compared values and tolerances are not.
+//
+// CONTRACTS (`tests/hip_contracts.rs`, documented not executed)
+//
+// The Rust crate's three compile-fail tests cannot be re-run from Blood: each one shells out to
+// `rustc` on a probe source that `#[path]`-includes `src/hip/mod.rs`. The Blood equivalent would
+// run `blood check` on a throwaway package whose probe calls into this one; Blood refuses
+// `Package { name: "probe", entry: "probe.main" }` without `deps`, and a package cannot depend on
+// the crate it is part of, so no such probe is constructible from a test here. The three are
+// therefore enumerated below with exactly how this port enforces each:
+//
+// 1. `asynchronous_copies_require_unsafe_at_call_sites` probes that `b.upload(..)`,
+//    `b.download(..)`, `hip::upload_raw(..)` and `hip::download_raw(..)` fail to compile outside
+//    an `unsafe` block (rustc E0133). Blood enforces the same thing with the capability row:
+//    `DevBuf.upload`, `DevBuf.upload_at`, `DevBuf.download`, `DevBuf.zero_at`,
+//    `download_ptr`, `copy_d2d`, `copy_peer`, `upload_raw`, `download_raw`, `stream_destroy` and
+//    `CapturedGraph.capture`/`launch` all declare `needs { HipRt, std.Unsafe }` in
+//    `engine/hip/dev.blood`. A call site must sit under `provide { std.Unsafe } { .. }` or
+//    declare `needs { std.Unsafe }` itself, so a call without that capability is a
+//    `service_wiring` check error. Every call site in this file is under `provide { ..,
+//    std.Unsafe }` or inside a helper that declares `needs { .., std.Unsafe }`.
+//
+// 2. `ownership_bearing_types_cannot_be_downloaded` probes that `DevBuf<String>::download` and
+//    `FinegrainedBuf::<String>::zeroed` fail with a `DeviceScalar` bound error. Blood enforces
+//    the same bound: `DevBuf<T>`, `FinegrainedBuf<T>`, `HostMappedBuf<T>` and every buffer
+//    method bound `T: DeviceScalar` (the trait in `engine/hip/dev.blood`), which only the eight
+//    scalar types implement; `str` (Blood's owned text type) has no impl, so `DevBuf<str>` is a
+//    missing-impl check error.
+//
+// 3. `scalar_copies_compile_with_explicit_unsafe` probes that `unsafe { b.upload(..);
+//    b.download(..); }` on `DevBuf<i32>` compiles. Blood enforces the same call-site rule in the
+//    other direction: with `provide { std.Unsafe }` (or a `needs { std.Unsafe }` row) in scope,
+//    `DevBuf.upload`/`DevBuf.download` need nothing beyond `HipRt` and compile for any
+//    `T: DeviceScalar`. The GPU tests below exercise exactly this on `DevBuf<f32>`,
+//    `DevBuf<i32>` and `DevBuf<u16>`.
+
+// ---------------------------------------------------------------------------------------------
+// Device-free helpers and tests.
+// ---------------------------------------------------------------------------------------------
+
+priv fn width_of<T: DeviceScalar>() -> u64 { T.width() }
+
+priv fn kind_of<T: DeviceScalar>() -> ScalarKind { T.kind() }
+
+priv fn wrap_ptr_of<T: DeviceScalar>(p: std.ffi.MutPtr<T>) -> TypedPtr { T.wrap_ptr(p) }
+
+priv fn unwrap_ptr_of<T: DeviceScalar>(t: TypedPtr) -> std.ffi.MutPtr<T> { T.unwrap_ptr(t) }
+
+priv fn pack_in_of<T: DeviceScalar>(dst: std.ffi.MutPtr<T>, xs: [T]) -> TypedCopyIn { T.pack_in(dst, xs) }
+
+priv fn pack_out_of<T: DeviceScalar>(mut xs: [T], src: std.ffi.Ptr<T>) -> TypedCopyOut { T.pack_out(mut xs, src) }
+
+test "hip handles carry their raw pointer" {
+    assert Stream.from_raw(0x1000).raw() == 0x1000
+    assert Event.from_raw(0x2000).raw() == 0x2000
+    assert Graph.from_raw(0x3000).raw() == 0x3000
+    assert GraphExec.from_raw(0x4000).raw() == 0x4000
+}
+
+test "p2p geometry constants match the rust reference" {
+    assert P2P_MAX_BLOCKS == 1024
+    assert P2P_CHUNK_ELEMS == 131072
+    assert P2P_DEFAULT_SPIN == 80_000_000
+}
+
+test "p2p scratch and flag lengths are two times tp times stride" {
+    assert p2p_scratch_len(1) == 262144
+    assert p2p_scratch_len(2) == 524288
+    assert p2p_scratch_len(3) == 786432
+    assert p2p_flags_len(1) == 2048
+    assert p2p_flags_len(2) == 4096
+    assert p2p_flags_len(3) == 6144
+    assert p2p_scratch_len(3) == 3 * 262144
+    assert p2p_flags_len(3) == 3 * 2048
+}
+
+test "hip flag constants match the c api" {
+    assert HOST_TO_DEVICE == 1
+    assert DEVICE_TO_HOST == 2
+    assert DEVICE_TO_DEVICE == 3
+    assert STREAM_CAPTURE_MODE_THREAD_LOCAL == 1
+    assert DEVICE_MALLOC_FINEGRAINED == 0x1
+    assert HOST_MALLOC_PORTABLE == 0x1
+    assert HOST_MALLOC_MAPPED == 0x2
+    assert HIP_EVENT_DISABLE_TIMING == 0x2
+    assert HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED == 704
+}
+
+test "device scalars expose their widths and kinds" {
+    assert width_of<u8>() == 1
+    assert width_of<i8>() == 1
+    assert width_of<u16>() == 2
+    assert width_of<i32>() == 4
+    assert width_of<u32>() == 4
+    assert width_of<i64>() == 8
+    assert width_of<u64>() == 8
+    assert width_of<f32>() == 4
+    assert kind_of<u8>() is .U8
+    assert kind_of<i8>() is .I8
+    assert kind_of<u16>() is .U16
+    assert kind_of<i32>() is .I32
+    assert kind_of<u32>() is .U32
+    assert kind_of<i64>() is .I64
+    assert kind_of<u64>() is .U64
+    assert kind_of<f32>() is .F32
+}
+
+test "host mapped byte size matches the element width and reports overflow" {
+    assert host_mapped_bytes(1, 1024)? == 1024
+    assert host_mapped_bytes(2, 1024)? == 2048
+    assert host_mapped_bytes(4, 1024)? == 4096
+    assert host_mapped_bytes(8, 1024)? == 8192
+    assert host_mapped_bytes(4, 4_611_686_018_427_387_903)? == 18_446_744_073_709_551_612
+    assert host_mapped_bytes(1, std.u64.MAX)? == std.u64.MAX
+    match try host_mapped_bytes(4, 4_611_686_018_427_387_904) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "HostMappedBuf byte size overflow"
+    }
+    match try host_mapped_bytes(8, 2_305_843_009_213_693_952) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "HostMappedBuf byte size overflow"
+    }
+}
+
+test "hip error messages match the rust relay strings" {
+    let id_range = HipError.DeviceIdRange { dev: 7 }
+    assert id_range.format() == "GPU device id 7 out of range"
+    let check = HipError.PeerAccessCheck { a: 0, b: 1, code: 401, msg: "hipErrorInvalidDevice" }
+    assert check.format() == "hipDeviceCanAccessPeer(0, 1) failed (401): hipErrorInvalidDevice"
+    let no_access = HipError.NoPeerAccess { a: 0, b: 2 }
+    assert no_access.format() == "GPU 0 cannot access peer GPU 2 over PCIe BAR1"
+    let peer = HipError.PeerAccess { a: 1, b: 2, code: 400, msg: "hipErrorInvalidValue" }
+    assert peer.format() == "hipDeviceEnablePeerAccess(1 -> 2) failed (400): hipErrorInvalidValue"
+    let overflow = HipError.HostMappedOverflow
+    assert overflow.format() == "HostMappedBuf byte size overflow"
+    let host_malloc = HipError.HostMalloc { bytes: 4096, rc: 2 }
+    assert host_malloc.format() == "hipHostMalloc(4096) failed with rc=2"
+    let dev_ptr = HipError.HostGetDevicePointer { rc: 401 }
+    assert dev_ptr.format() == "hipHostGetDevicePointer failed with rc=401"
+}
+
+test "typed device pointers round-trip through the scalar tag" {
+    match wrap_ptr_of(std.ffi.MutPtr.null<u8>()) {
+        .U8(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<i8>()) {
+        .I8(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<u16>()) {
+        .U16(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<i32>()) {
+        .I32(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<u32>()) {
+        .U32(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<i64>()) {
+        .I64(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<u64>()) {
+        .U64(p) => assert p.is_null()
+        _ => assert false
+    }
+    match wrap_ptr_of(std.ffi.MutPtr.null<f32>()) {
+        .F32(p) => assert p.is_null()
+        _ => assert false
+    }
+    assert unwrap_ptr_of<u8>(wrap_ptr_of(std.ffi.MutPtr.null<u8>())).is_null()
+    assert unwrap_ptr_of<i8>(wrap_ptr_of(std.ffi.MutPtr.null<i8>())).is_null()
+    assert unwrap_ptr_of<u16>(wrap_ptr_of(std.ffi.MutPtr.null<u16>())).is_null()
+    assert unwrap_ptr_of<i32>(wrap_ptr_of(std.ffi.MutPtr.null<i32>())).is_null()
+    assert unwrap_ptr_of<u32>(wrap_ptr_of(std.ffi.MutPtr.null<u32>())).is_null()
+    assert unwrap_ptr_of<i64>(wrap_ptr_of(std.ffi.MutPtr.null<i64>())).is_null()
+    assert unwrap_ptr_of<u64>(wrap_ptr_of(std.ffi.MutPtr.null<u64>())).is_null()
+    assert unwrap_ptr_of<f32>(wrap_ptr_of(std.ffi.MutPtr.null<f32>())).is_null()
+}
+
+test "upload slices pack under their own scalar variant" {
+    let x_u8: [u8; 2] = [1, 2]
+    match pack_in_of(std.ffi.MutPtr.null<u8>(), x_u8) {
+        .U8(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[1] == 2
+        }
+        _ => assert false
+    }
+    let x_i8: [i8; 2] = [-1, 2]
+    match pack_in_of(std.ffi.MutPtr.null<i8>(), x_i8) {
+        .I8(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[0] == -1
+        }
+        _ => assert false
+    }
+    let x_u16: [u16; 2] = [1, 65535]
+    match pack_in_of(std.ffi.MutPtr.null<u16>(), x_u16) {
+        .U16(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[1] == 65535
+        }
+        _ => assert false
+    }
+    let x_i32: [i32; 2] = [-7, 9]
+    match pack_in_of(std.ffi.MutPtr.null<i32>(), x_i32) {
+        .I32(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[0] == -7
+        }
+        _ => assert false
+    }
+    let x_u32: [u32; 2] = [8, 9]
+    match pack_in_of(std.ffi.MutPtr.null<u32>(), x_u32) {
+        .U32(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[1] == 9
+        }
+        _ => assert false
+    }
+    let x_i64: [i64; 2] = [-11, 13]
+    match pack_in_of(std.ffi.MutPtr.null<i64>(), x_i64) {
+        .I64(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[0] == -11
+        }
+        _ => assert false
+    }
+    let x_u64: [u64; 2] = [15, 17]
+    match pack_in_of(std.ffi.MutPtr.null<u64>(), x_u64) {
+        .U64(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[1] == 17
+        }
+        _ => assert false
+    }
+    let x_f32: [f32; 2] = [1.5, -2.25]
+    match pack_in_of(std.ffi.MutPtr.null<f32>(), x_f32) {
+        .F32(p, xs) => {
+            assert p.is_null()
+            assert xs.len() == 2
+            assert xs[1] == -2.25
+        }
+        _ => assert false
+    }
+}
+
+test "download slices pack under their own scalar variant" {
+    let o_u8: [u8; 2] = [0, 0]
+    match pack_out_of(mut o_u8, std.ffi.Ptr.null<u8>()) {
+        .U8(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_i8: [i8; 2] = [0, 0]
+    match pack_out_of(mut o_i8, std.ffi.Ptr.null<i8>()) {
+        .I8(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_u16: [u16; 2] = [0, 0]
+    match pack_out_of(mut o_u16, std.ffi.Ptr.null<u16>()) {
+        .U16(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_i32: [i32; 2] = [0, 0]
+    match pack_out_of(mut o_i32, std.ffi.Ptr.null<i32>()) {
+        .I32(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_u32: [u32; 2] = [0, 0]
+    match pack_out_of(mut o_u32, std.ffi.Ptr.null<u32>()) {
+        .U32(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_i64: [i64; 2] = [0, 0]
+    match pack_out_of(mut o_i64, std.ffi.Ptr.null<i64>()) {
+        .I64(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_u64: [u64; 2] = [0, 0]
+    match pack_out_of(mut o_u64, std.ffi.Ptr.null<u64>()) {
+        .U64(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+    let o_f32: [f32; 2] = [0.0, 0.0]
+    match pack_out_of(mut o_f32, std.ffi.Ptr.null<f32>()) {
+        .F32(xs, p) => {
+            assert xs.len() == 2
+            assert p.is_null()
+        }
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared helpers for the GPU tests.
+// ---------------------------------------------------------------------------------------------
+
+// Batch and hidden sizes `fk_p2p_*` are sized for (`P2P_BF16_MAX_B` / `MAX_H` in tests.rs).
+priv const P2P_TEST_MAX_B: u64 = 64
+priv const P2P_TEST_MAX_H: u64 = 2560
+
+/// Rust's `test_pattern`: a deterministic rank-scaled f32 sequence.
+priv fn test_pattern(rank: u64, iter: u64, idx: u64) -> f32 {
+    let s1 = std.u32.wrapping_mul((rank + 1).to_u32(), 0x9e37_79b9)
+    let s2 = std.u32.wrapping_mul((iter + 1).to_u32(), 0x85eb_ca6b)
+    let s3 = std.u32.wrapping_mul(idx.to_u32(), 0xc2b2_ae35)
+    let seed = s1 ^ s2 ^ s3
+    let norm = (seed & 0xFFFF).to_f32() / 32768.0 - 1.0
+    norm * (1.0 + 0.125 * rank.to_f32())
+}
+
+/// Rust's `2f32.powi(n)` for the small integer exponents the fp16/fp32 patterns use.
+priv fn pow2i(n: i32) -> f32 {
+    let r: f32 = 1.0
+    let i: i32 = 0
+    while i < n {
+        r *= 2.0
+        i += 1
+    }
+    while i > n {
+        r /= 2.0
+        i -= 1
+    }
+    r
+}
+
+/// Rust's `f32_to_bf16` (truncating high half, as the Rust tests write it).
+priv fn f32_to_bf16(v: f32) -> u16 {
+    (std.f32.to_bits(v) >> 16).to_u16()
+}
+
+/// Rust's `bf16_to_f32`.
+priv fn bf16_to_f32(u: u16) -> f32 {
+    std.f32.from_bits(u.to_u32() << 16)
+}
+
+/// Rust's `bf16_roundtrip`: the `(__bf16)` cast in `f4_to_bf16_u64` (round to nearest even).
+priv fn bf16_roundtrip(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    std.f32.from_bits(std.u32.wrapping_add(bits, 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000)
+}
+
+/// Rust's `f16_to_f32`.
+priv fn f16_to_f32(h: u16) -> f32 {
+    let sign: f32 = if (h & 0x8000) != 0 { -1.0 } else { 1.0 }
+    let exp = (h >> 10) & 0x1f
+    let frac = h & 0x3ff
+    let v: f32 = if exp == 0 {
+        frac.to_f32() / 1024.0 * pow2i(-14)
+    } else if exp == 31 {
+        if frac == 0 { std.f32.INFINITY } else { std.f32.NAN }
+    } else {
+        (1.0 + frac.to_f32() / 1024.0) * pow2i(exp.to_i32() - 15)
+    }
+    sign * v
+}
+
+/// Rust's `f32_to_f16` (truncating; the qsa tests' inline `f16` closure computes the same bits).
+priv fn f32_to_f16(v: f32) -> u16 {
+    let bits = std.f32.to_bits(v)
+    let sign = ((bits >> 16) & 0x8000).to_u16()
+    let frac = bits & 0x7fffff
+    let e = ((bits >> 23) & 0xff).to_i32() - 127 + 15
+    if e <= 0 {
+        return sign
+    }
+    if e >= 31 {
+        return sign | 0x7c00
+    }
+    sign | (e.to_u16() << 10) | (frac >> 13).to_u16()
+}
+
+/// Rust's `f32::total_cmp`: -0.0 < +0.0 and every NaN past the infinities.
+priv fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let left = std.f32.to_bits(a).to_i32()
+    let right = std.f32.to_bits(b).to_i32()
+    let left_key = left ^ ((left >> 31).to_u32() >> 1).to_i32()
+    let right_key = right ^ ((right >> 31).to_u32() >> 1).to_i32()
+    if left_key < right_key {
+        return .Less
+    }
+    if left_key > right_key {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Rust's `f64::total_cmp`.
+priv fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let left = std.f64.to_bits(a).to_i64()
+    let right = std.f64.to_bits(b).to_i64()
+    let left_key = left ^ ((left >> 63).to_u64() >> 1).to_i64()
+    let right_key = right ^ ((right >> 63).to_u64() >> 1).to_i64()
+    if left_key < right_key {
+        return .Less
+    }
+    if left_key > right_key {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Wrap a device pointer for a nullable kernel argument.
+///
+/// Rust passes `ptr::null_mut()` for an absent peer; Blood traps when a null `Ptr` rides in
+/// `Option.Some` into an `extern service`, so a null pointer becomes `Option.None` instead.
+priv fn opt_ptr<T>(p: std.ffi.MutPtr<T>) -> Option<std.ffi.MutPtr<T>> {
+    if p.is_null() {
+        return .None
+    }
+    Option.Some(p)
+}
+
+/// Cosine similarity over two equal-length f32 slices (the Rust tests' `cos` closure).
+priv fn cosine(a: [f32], b: [f32]) -> f64 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        dot += x * y
+        na += x * x
+        nb += y * y
+        i += 1
+    }
+    dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+}
+
+/// Largest `|a[i] - b[i]|` over two equal-length f32 slices.
+priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let worst: f32 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > worst {
+            worst = d
+        }
+        i += 1
+    }
+    worst
+}
+
+/// `vec![-1.0; ..]` style fill helper: `v` gets `f(i)` at every index.
+priv fn fill_pattern(mut v: Vec<f32>, rank: u64, iter: u64, scale: f32) -> () {
+    let i: u64 = 0
+    while i < v.len() {
+        v[i] = test_pattern(rank, iter, i) * scale
+        i += 1
+    }
+}
+
+/// Download `d` into a fresh `Vec<f32>` of `len` elements and sync the stream.
+priv fn download_f32(d: DevBuf<f32>, len: u64, s: Stream) -> Vec<f32> needs { HipRt, std.Unsafe } {
+    let out = Vec.filled<f32>(len, 0.0)
+    DevBuf.download(d, mut out.view_of_mut(), s)
+    sync(s)
+    out
+}
+
+/// Download `d` into a fresh `Vec<u32>` of `len` elements holding each element's bit pattern.
+priv fn download_bits(d: DevBuf<f32>, len: u64, s: Stream) -> Vec<u32> needs { HipRt, std.Unsafe } {
+    let raw = download_f32(d, len, s)
+    let bits: Vec<u32> = []
+    for v in raw {
+        bits.push(std.f32.to_bits(v))
+    }
+    bits
+}
+
+// ---------------------------------------------------------------------------------------------
+// p2p_allreduce_tp1_tp2_tp3_bit_exact
+// ---------------------------------------------------------------------------------------------
+
+/// One rank's buffers for the P2P all-reduce check (Rust's `TestRank`).
+priv struct P2pRank {
+    dev: u64,
+    s: Stream,
+    own: DevBuf<f32>,
+    residual: DevBuf<f32>,
+    out: DevBuf<f32>,
+    hidden: DevBuf<f32>,
+    inj: DevBuf<f32>,
+    scratch: FinegrainedBuf<f32>,
+    flags: FinegrainedBuf<u64>,
+    seq_ctrs: DevBuf<u32>,
+    err: DevBuf<i32>
+}
+
+priv fn close_p2p_rank(move r: P2pRank) -> () needs { HipRt } {
+    DevBuf.close(r.own)
+    DevBuf.close(r.residual)
+    DevBuf.close(r.out)
+    DevBuf.close(r.hidden)
+    DevBuf.close(r.inj)
+    FinegrainedBuf.close(r.scratch)
+    FinegrainedBuf.close(r.flags)
+    DevBuf.close(r.seq_ctrs)
+    DevBuf.close(r.err)
+}
+
+/// Rust's `verify_p2p_tp`: 64 iterations of the three all-reduce shapes over `devs`.
+priv fn verify_p2p_tp(devs: [u64]) -> () needs { HipRt, abi.KernelsAbi, std.Unsafe } fails { HipError } {
+    let tp = devs.len()
+    enable_peer_mesh(devs)?
+    let ranks: Vec<P2pRank> = []
+    for dev in devs {
+        set_device(dev)
+        let s = stream_create()
+        let r = P2pRank {
+            dev: dev,
+            s: s,
+            own: DevBuf.zeroed<f32>(P2P_TEST_MAX_B * P2P_TEST_MAX_H, s),
+            residual: DevBuf.zeroed<f32>(P2P_TEST_MAX_B * P2P_TEST_MAX_H, s),
+            out: DevBuf.zeroed<f32>(P2P_TEST_MAX_B * P2P_TEST_MAX_H, s),
+            hidden: DevBuf.zeroed<f32>(4 * P2P_TEST_MAX_B * P2P_TEST_MAX_H, s),
+            inj: DevBuf.zeroed<f32>(P2P_TEST_MAX_B * 4, s),
+            scratch: FinegrainedBuf.zeroed<f32>(p2p_scratch_len(tp), s),
+            flags: FinegrainedBuf.zeroed<u64>(p2p_flags_len(tp), s),
+            seq_ctrs: DevBuf.zeroed<u32>(P2P_MAX_BLOCKS, s),
+            err: DevBuf.zeroed<i32>(1, s)
+        }
+        sync(s)
+        ranks.push(r)
+    }
+
+    let scr_ptrs: Vec<std.ffi.MutPtr<f32>> = []
+    let flg_ptrs: Vec<std.ffi.MutPtr<u64>> = []
+    for r in ranks {
+        scr_ptrs.push(r.scratch.ptr())
+        flg_ptrs.push(r.flags.ptr())
+    }
+    let peer_scratch: Vec<[std.ffi.MutPtr<f32>; 2]> = []
+    let peer_flags: Vec<[std.ffi.MutPtr<u64>; 2]> = []
+    let i: u64 = 0
+    while i < tp {
+        let sc: [std.ffi.MutPtr<f32>; 2] = [std.ffi.MutPtr.null<f32>(), std.ffi.MutPtr.null<f32>()]
+        let fl: [std.ffi.MutPtr<u64>; 2] = [std.ffi.MutPtr.null<u64>(), std.ffi.MutPtr.null<u64>()]
+        let slot: u64 = 0
+        let peer: u64 = 0
+        while peer < tp {
+            if peer != i {
+                sc[slot] = scr_ptrs[peer]
+                fl[slot] = flg_ptrs[peer]
+                slot += 1
+            }
+            peer += 1
+        }
+        peer_scratch.push(sc)
+        peer_flags.push(fl)
+        i += 1
+    }
+
+    let shapes: [(u64, u64, u64); 4] = [(1, 2048, 0), (8, 2048, 1), (64, 2560, 2), (1, 2560, 1)]
+    let none_c_f32: Option<std.ffi.Ptr<f32>> = .None
+
+    let iter: u64 = 0
+    while iter < 64 {
+        let shape = shapes[iter % 4]
+        let b = shape.0
+        let h = shape.1
+        let mode = shape.2
+        let n = b * h
+
+        let host_own: Vec<Vec<f32>> = []
+        let rank_i: u64 = 0
+        while rank_i < tp {
+            let own_row = Vec.filled<f32>(n, 0.0)
+            fill_pattern(mut own_row, rank_i, iter, 1.0)
+            host_own.push(own_row)
+            rank_i += 1
+        }
+        let host_res = Vec.filled<f32>(n, 0.0)
+        fill_pattern(mut host_res, 7, iter, 1.0)
+        let host_h4 = Vec.filled<f32>(4 * n, 0.0)
+        fill_pattern(mut host_h4, 9, iter, 1.0)
+        let host_inj = Vec.filled<f32>(b * 4, 0.0)
+        let idx: u64 = 0
+        while idx < b * 4 {
+            host_inj[idx] = -0.75 + 0.35 * (idx % 7).to_f32()
+            idx += 1
+        }
+
+        let check_iter = iter < 4 || iter >= 60
+        if check_iter {
+            let i: u64 = 0
+            while i < tp {
+                set_device(ranks[i].dev)
+                DevBuf.upload(ranks[i].own, host_own[i].view_of(), ranks[i].s)
+                if mode == 2 {
+                    DevBuf.upload(ranks[i].residual, host_res.view_of(), ranks[i].s)
+                } else if mode == 1 {
+                    DevBuf.upload(ranks[i].hidden, host_h4.view_of(), ranks[i].s)
+                    DevBuf.upload(ranks[i].inj, host_inj.view_of(), ranks[i].s)
+                }
+                i += 1
+            }
+        }
+
+        let i: u64 = 0
+        while i < tp {
+            set_device(ranks[i].dev)
+            let s = ranks[i].s
+            let p_own = ranks[i].own.ptr()
+            let p_res = ranks[i].residual.ptr()
+            let p_out = ranks[i].out.ptr()
+            let p_hid = ranks[i].hidden.ptr()
+            let p_inj = ranks[i].inj.ptr()
+            let p_scr = ranks[i].scratch.ptr()
+            let p_flg = ranks[i].flags.ptr()
+            let p_seq = ranks[i].seq_ctrs.ptr()
+            let p_err = ranks[i].err.ptr()
+            if mode == 0 {
+                abi.KernelsAbi.fk_p2p_allreduce(
+                    s,
+                    Option.Some(std.ffi.Ptr.as_const(p_own)),
+                    none_c_f32,
+                    Option.Some(p_own),
+                    Option.Some(p_scr),
+                    Option.Some(p_flg),
+                    Option.Some(p_seq),
+                    opt_ptr(peer_scratch[i][0]),
+                    opt_ptr(peer_flags[i][0]),
+                    opt_ptr(peer_scratch[i][1]),
+                    opt_ptr(peer_flags[i][1]),
+                    n.to_i32(),
+                    i.to_i32(),
+                    tp.to_i32(),
+                    P2P_DEFAULT_SPIN,
+                    Option.Some(p_err)
+                )
+            } else if mode == 1 {
+                abi.KernelsAbi.fk_p2p_allreduce_hc_inject(
+                    s,
+                    Option.Some(std.ffi.Ptr.as_const(p_own)),
+                    Option.Some(p_hid),
+                    Option.Some(std.ffi.Ptr.as_const(p_inj)),
+                    Option.Some(p_scr),
+                    Option.Some(p_flg),
+                    Option.Some(p_seq),
+                    opt_ptr(peer_scratch[i][0]),
+                    opt_ptr(peer_flags[i][0]),
+                    opt_ptr(peer_scratch[i][1]),
+                    opt_ptr(peer_flags[i][1]),
+                    b.to_i32(),
+                    h.to_i32(),
+                    i.to_i32(),
+                    tp.to_i32(),
+                    P2P_DEFAULT_SPIN,
+                    Option.Some(p_err)
+                )
+            } else {
+                abi.KernelsAbi.fk_p2p_allreduce(
+                    s,
+                    Option.Some(std.ffi.Ptr.as_const(p_own)),
+                    Option.Some(std.ffi.Ptr.as_const(p_res)),
+                    Option.Some(p_out),
+                    Option.Some(p_scr),
+                    Option.Some(p_flg),
+                    Option.Some(p_seq),
+                    opt_ptr(peer_scratch[i][0]),
+                    opt_ptr(peer_flags[i][0]),
+                    opt_ptr(peer_scratch[i][1]),
+                    opt_ptr(peer_flags[i][1]),
+                    n.to_i32(),
+                    i.to_i32(),
+                    tp.to_i32(),
+                    P2P_DEFAULT_SPIN,
+                    Option.Some(p_err)
+                )
+            }
+            i += 1
+        }
+
+        if check_iter {
+            let out_len = if mode == 1 { 4 * n } else { n }
+            let rank_results: Vec<Vec<u32>> = []
+            let ri: u64 = 0
+            while ri < tp {
+                set_device(ranks[ri].dev)
+                let got_err = Vec.filled<i32>(1, 0)
+                DevBuf.download(ranks[ri].err, mut got_err.view_of_mut(), ranks[ri].s)
+                let bits = if mode == 0 {
+                    download_bits(ranks[ri].own, out_len, ranks[ri].s)
+                } else if mode == 1 {
+                    download_bits(ranks[ri].hidden, out_len, ranks[ri].s)
+                } else {
+                    download_bits(ranks[ri].out, out_len, ranks[ri].s)
+                }
+                sync(ranks[ri].s)
+                assert got_err[0] == 0
+                rank_results.push(bits)
+                ri += 1
+            }
+
+            let rank: u64 = 1
+            while rank < tp {
+                assert rank_results[rank] == rank_results[0]
+                rank += 1
+            }
+
+            if mode == 1 {
+                let expected = host_h4.clone()
+                let row: u64 = 0
+                while row < b {
+                    let st: u64 = 0
+                    while st < 4 {
+                        let w = 2.0 / (1.0 + std.f32.exp(-host_inj[row * 4 + st]))
+                        let d: u64 = 0
+                        while d < h {
+                            let at = row * h + d
+                            let sum = host_own[0][at]
+                            let r2: u64 = 1
+                            while r2 < tp {
+                                sum += host_own[r2][at]
+                                r2 += 1
+                            }
+                            expected[row * 4 * h + st * h + d] += sum * w
+                            d += 1
+                        }
+                        st += 1
+                    }
+                    row += 1
+                }
+                let idx: u64 = 0
+                while idx < 4 * n {
+                    let got = std.f32.from_bits(rank_results[0][idx])
+                    assert (got - expected[idx]).abs() <= 1e-5
+                    idx += 1
+                }
+            } else {
+                let idx: u64 = 0
+                while idx < n {
+                    let sum = host_own[0][idx]
+                    let r2: u64 = 1
+                    while r2 < tp {
+                        sum += host_own[r2][idx]
+                        r2 += 1
+                    }
+                    if mode == 2 {
+                        sum += host_res[idx]
+                    }
+                    assert rank_results[0][idx] == std.f32.to_bits(sum)
+                    idx += 1
+                }
+            }
+        }
+        iter += 1
+    }
+
+    let i: u64 = 0
+    while i < tp {
+        set_device(ranks[i].dev)
+        let got_err = Vec.filled<i32>(1, 0)
+        DevBuf.download(ranks[i].err, mut got_err.view_of_mut(), ranks[i].s)
+        sync(ranks[i].s)
+        assert got_err[0] == 0
+        i += 1
+    }
+
+    let streams: Vec<(u64, Stream)> = []
+    for r in ranks {
+        streams.push((r.dev, r.s))
+    }
+    for r in move ranks {
+        close_p2p_rank(move r)
+    }
+    for item in streams {
+        set_device(item.0)
+        stream_destroy(item.1)
+    }
+}
+
+test "p2p_allreduce_tp1_tp2_tp3_bit_exact" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        let n_dev = init()
+        if n_dev == 0 {
+            return
+        }
+        verify_p2p_tp([0])?
+        if n_dev >= 2 {
+            verify_p2p_tp([0, 1])?
+        }
+        if n_dev >= 3 {
+            verify_p2p_tp([0, 1, 2])?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// p2p_allreduce_timeout_sets_error_flag
+// ---------------------------------------------------------------------------------------------
+
+priv fn p2p_timeout_error_flag() -> () needs { HipRt, abi.KernelsAbi, std.Unsafe } {
+    set_device(0)
+    let s = stream_create()
+    defer stream_destroy(s)
+    let max_elems: u64 = 2048
+    let own = DevBuf.zeroed<f32>(max_elems, s)
+    defer DevBuf.close(own)
+    let out = DevBuf.zeroed<f32>(max_elems, s)
+    defer DevBuf.close(out)
+    let my_scratch = FinegrainedBuf.zeroed<f32>(p2p_scratch_len(2), s)
+    defer FinegrainedBuf.close(my_scratch)
+    let my_flags = FinegrainedBuf.zeroed<u64>(p2p_flags_len(2), s)
+    defer FinegrainedBuf.close(my_flags)
+    let peer_scratch = FinegrainedBuf.zeroed<f32>(p2p_scratch_len(2), s)
+    defer FinegrainedBuf.close(peer_scratch)
+    let peer_flags = FinegrainedBuf.zeroed<u64>(p2p_flags_len(2), s)
+    defer FinegrainedBuf.close(peer_flags)
+    let seq_ctrs = DevBuf.zeroed<u32>(P2P_MAX_BLOCKS, s)
+    defer DevBuf.close(seq_ctrs)
+    let err = DevBuf.zeroed<i32>(1, s)
+    defer DevBuf.close(err)
+    sync(s)
+
+    // The peer never signals: the kernel must give up after 500 spins and raise the flag.
+    let none_c_f32: Option<std.ffi.Ptr<f32>> = .None
+    let none_m_f32: Option<std.ffi.MutPtr<f32>> = .None
+    let none_m_u64: Option<std.ffi.MutPtr<u64>> = .None
+    abi.KernelsAbi.fk_p2p_allreduce(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(own.ptr())),
+        none_c_f32,
+        Option.Some(out.ptr()),
+        Option.Some(my_scratch.ptr()),
+        Option.Some(my_flags.ptr()),
+        Option.Some(seq_ctrs.ptr()),
+        Option.Some(peer_scratch.ptr()),
+        Option.Some(peer_flags.ptr()),
+        none_m_f32,
+        none_m_u64,
+        max_elems.to_i32(),
+        0,
+        2,
+        500,
+        Option.Some(err.ptr())
+    )
+
+    let got_err = Vec.filled<i32>(1, 0)
+    DevBuf.download(err, mut got_err.view_of_mut(), s)
+    sync(s)
+    assert got_err[0] == 1
+
+    FinegrainedBuf.zero(peer_flags, s)
+    FinegrainedBuf.zero(my_flags, s)
+    DevBuf.zero(seq_ctrs, s)
+    DevBuf.zero(err, s)
+    DevBuf.download(err, mut got_err.view_of_mut(), s)
+    sync(s)
+    assert got_err[0] == 0
+}
+
+test "p2p_allreduce_timeout_sets_error_flag" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        if init() == 0 {
+            return
+        }
+        p2p_timeout_error_flag()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// unpinned_kernels_match_cpu_reference
+// ---------------------------------------------------------------------------------------------
+
+/// Rust's `unpinned_kernels_match_cpu_reference` body: five kernels against CPU references.
+priv fn unpinned_kernels_check() -> () needs { HipRt, abi.KernelsAbi, std.Unsafe } {
+    set_device(0)
+    let s = stream_create()
+    defer stream_destroy(s)
+    let none_c_u32: Option<std.ffi.Ptr<u32>> = .None
+    let none_m_i8: Option<std.ffi.MutPtr<i8>> = .None
+    let none_m_f32: Option<std.ffi.MutPtr<f32>> = .None
+    let none_m_u32: Option<std.ffi.MutPtr<u32>> = .None
+    let none_c_i32: Option<std.ffi.Ptr<i32>> = .None
+    let none_m_i32: Option<std.ffi.MutPtr<i32>> = .None
+
+    // 1. fk_rmsnorm (H=5120, zero-centered and plain).
+    let h: u64 = 5120
+    let b: u64 = 2
+    let eps: f32 = 1e-6
+    let hx = Vec.filled<f32>(b * h, 0.0)
+    fill_pattern(mut hx, 0, 1, 1.0)
+    let hw = Vec.filled<u16>(h, 0)
+    let i: u64 = 0
+    while i < h {
+        hw[i] = f32_to_bf16(test_pattern(1, 2, i) * 0.5)
+        i += 1
+    }
+    let dx = DevBuf.from_slice(hx.view_of(), s)
+    defer DevBuf.close(dx)
+    let dw = DevBuf.from_slice(hw.view_of(), s)
+    defer DevBuf.close(dw)
+    let dout = DevBuf.new<f32>(b * h)
+    defer DevBuf.close(dout)
+    for zc in [0i32, 1] {
+        abi.KernelsAbi.fk_rmsnorm(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(dx.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(dw.ptr())),
+            Option.Some(dout.ptr()),
+            h.to_i32(),
+            b.to_i32(),
+            eps,
+            zc
+        )
+        let got = download_f32(dout, b * h, s)
+        let bias: f32 = if zc != 0 { 1.0 } else { 0.0 }
+        let row: u64 = 0
+        while row < b {
+            let ms: f32 = 0.0
+            let j: u64 = 0
+            while j < h {
+                let v = hx[row * h + j]
+                ms += v * v
+                j += 1
+            }
+            ms = ms / h.to_f32()
+            let rs = 1.0 / std.f32.sqrt(ms + eps)
+            let j: u64 = 0
+            while j < h {
+                let exp_v = hx[row * h + j] * rs * (bias + bf16_to_f32(hw[j]))
+                assert (got[row * h + j] - exp_v).abs() < 1e-4
+                j += 1
+            }
+            row += 1
+        }
+    }
+
+    // 2. fk_swiglu_split (inter=5888, B=2).
+    let inter: u64 = 5888
+    let hgu = Vec.filled<f32>(b * 2 * inter, 0.0)
+    fill_pattern(mut hgu, 2, 3, 1.0)
+    let dgu = DevBuf.from_slice(hgu.view_of(), s)
+    defer DevBuf.close(dgu)
+    let dact = DevBuf.new<f32>(b * inter)
+    defer DevBuf.close(dact)
+    abi.KernelsAbi.fk_swiglu_split(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(dgu.ptr())),
+        Option.Some(dact.ptr()),
+        inter.to_i32(),
+        b.to_i32()
+    )
+    let got_act = download_f32(dact, b * inter, s)
+    let row: u64 = 0
+    while row < b {
+        let j: u64 = 0
+        while j < inter {
+            let g = hgu[row * 2 * inter + j]
+            let u = hgu[row * 2 * inter + inter + j]
+            let exp_v = (g / (1.0 + std.f32.exp(-g))) * u
+            assert (got_act[row * inter + j] - exp_v).abs() < 1e-5
+            j += 1
+        }
+        row += 1
+    }
+
+    // 3. fk_moe_route (512 experts, top-10, owned experts [171..342)).
+    let n_exp: u64 = 512
+    let top_k: u64 = 10
+    let hlog = Vec.filled<f32>(b * n_exp, 0.0)
+    fill_pattern(mut hlog, 0, 7, 3.0)
+    let dlog = DevBuf.from_slice(hlog.view_of(), s)
+    defer DevBuf.close(dlog)
+    let dtok = DevBuf.new<i32>(b * top_k)
+    defer DevBuf.close(dtok)
+    let dids = DevBuf.new<i32>(b * top_k)
+    defer DevBuf.close(dids)
+    let dwts = DevBuf.new<f32>(b * top_k)
+    defer DevBuf.close(dwts)
+    abi.KernelsAbi.fk_moe_route(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(dlog.ptr())),
+        Option.Some(dtok.ptr()),
+        Option.Some(dids.ptr()),
+        Option.Some(dwts.ptr()),
+        b.to_i32(),
+        n_exp.to_i32(),
+        top_k.to_i32(),
+        171,
+        342
+    )
+    let got_ids = Vec.filled<i32>(b * top_k, 0)
+    DevBuf.download(dids, mut got_ids.view_of_mut(), s)
+    let got_wts = download_f32(dwts, b * top_k, s)
+    let row: u64 = 0
+    while row < b {
+        let mx: f32 = std.f32.NEG_INFINITY
+        let j: u64 = 0
+        while j < n_exp {
+            mx = std.f32.max(mx, hlog[row * n_exp + j])
+            j += 1
+        }
+        let exps = Vec.filled<f32>(n_exp, 0.0)
+        let sm: f32 = 0.0
+        let j: u64 = 0
+        while j < n_exp {
+            exps[j] = std.f32.exp(hlog[row * n_exp + j] - mx)
+            sm += exps[j]
+            j += 1
+        }
+        let probs: Vec<(f32, u64)> = []
+        let j: u64 = 0
+        while j < n_exp {
+            probs.push((exps[j] / sm, j))
+            j += 1
+        }
+        probs.sort_by { x, y => f32_total_cmp(y.0, x.0).then(x.1.cmp(y.1)) }
+        let wsum: f32 = 0.0
+        let j: u64 = 0
+        while j < top_k {
+            wsum += probs[j].0
+            j += 1
+        }
+        let k: u64 = 0
+        while k < top_k {
+            let pr = probs[k]
+            if pr.1 >= 171 && pr.1 < 342 {
+                assert got_ids[row * top_k + k] == (pr.1 - 171).to_i32()
+                assert (got_wts[row * top_k + k] - pr.0 / wsum).abs() < 1e-5
+            } else {
+                assert got_ids[row * top_k + k] == -1
+                assert got_wts[row * top_k + k] == 0.0
+            }
+            k += 1
+        }
+        row += 1
+    }
+
+    // 4. fk_hc_norm_quant_inject general path (H=2560, rot_in=128).
+    let hf: u64 = 2560
+    let hc_dim = 4 * hf
+    let h_in = Vec.filled<f32>(hc_dim, 0.0)
+    fill_pattern(mut h_in, 1, 5, 1.0)
+    let h_nw = Vec.filled<u16>(hc_dim, 0)
+    let i: u64 = 0
+    while i < hc_dim {
+        h_nw[i] = f32_to_bf16(0.1 * test_pattern(0, 2, i))
+        i += 1
+    }
+    let h_wi = Vec.filled<u16>(4 * hc_dim, 0)
+    let i: u64 = 0
+    while i < 4 * hc_dim {
+        h_wi[i] = f32_to_bf16(0.05 * test_pattern(2, 4, i))
+        i += 1
+    }
+    let dh = DevBuf.from_slice(h_in.view_of(), s)
+    defer DevBuf.close(dh)
+    let dnw = DevBuf.from_slice(h_nw.view_of(), s)
+    defer DevBuf.close(dnw)
+    let dwi = DevBuf.from_slice(h_wi.view_of(), s)
+    defer DevBuf.close(dwi)
+    let dnormed = DevBuf.new<f32>(hc_dim)
+    defer DevBuf.close(dnormed)
+    let dinj = DevBuf.new<f32>(4)
+    defer DevBuf.close(dinj)
+    let dxq = DevBuf.new<i8>(hc_dim)
+    defer DevBuf.close(dxq)
+    let dxd = DevBuf.new<f32>(hc_dim / 32)
+    defer DevBuf.close(dxd)
+    let dxtot = DevBuf.new<f32>(1)
+    defer DevBuf.close(dxtot)
+    abi.KernelsAbi.fk_hc_norm_quant_inject(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(dh.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(dnw.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(dwi.ptr())),
+        none_c_u32,
+        Option.Some(dnormed.ptr()),
+        Option.Some(dinj.ptr()),
+        Option.Some(dxq.ptr()),
+        Option.Some(dxd.ptr()),
+        Option.Some(dxtot.ptr()),
+        1,
+        hf.to_i32(),
+        128,
+        1,
+        eps
+    )
+    let got_normed = Vec.filled<f32>(hc_dim, 0.0)
+    DevBuf.download(dnormed, mut got_normed.view_of_mut(), s)
+    let got_inj = download_f32(dinj, 4, s)
+    let ref_normed = Vec.filled<f32>(hc_dim, 0.0)
+    let st: u64 = 0
+    while st < 4 {
+        let off = st * hf
+        let ms: f32 = 0.0
+        let j: u64 = 0
+        while j < hf {
+            let v = h_in[off + j]
+            ms += v * v
+            j += 1
+        }
+        ms = ms / hf.to_f32()
+        let rs = 1.0 / std.f32.sqrt(ms + eps)
+        let j: u64 = 0
+        while j < hf {
+            ref_normed[off + j] = h_in[off + j] * rs * (1.0 + bf16_to_f32(h_nw[off + j]))
+            assert (got_normed[off + j] - ref_normed[off + j]).abs() < 1e-4
+            j += 1
+        }
+        st += 1
+    }
+    let st: u64 = 0
+    while st < 4 {
+        let exp_inj: f32 = 0.0
+        let g: u64 = 0
+        while g < hc_dim {
+            exp_inj += ref_normed[g] * 0.25 * bf16_to_f32(h_wi[st * hc_dim + g])
+            g += 1
+        }
+        assert (got_inj[st] - exp_inj).abs() < 2e-3
+        st += 1
+    }
+
+    // 5. fk_gdn_step (v_per_k=3: hk=6, hv=18) with both sigmoid and silu gates.
+    let hk: u64 = 6
+    let hv: u64 = 18
+    let conv_dim = (2 * hk + hv) * 128
+    let z_stride = hv * 128
+    let ab_stride = 2 * hv
+    let qkv_h = Vec.filled<f32>(conv_dim, 0.0)
+    fill_pattern(mut qkv_h, 0, 9, 0.1)
+    let z_h = Vec.filled<f32>(z_stride, 0.0)
+    fill_pattern(mut z_h, 1, 9, 1.0)
+    let ab_h = Vec.filled<f32>(ab_stride, 0.0)
+    fill_pattern(mut ab_h, 2, 9, 0.2)
+    let alog_h = Vec.filled<u16>(hv, f32_to_bf16(-1.0))
+    let dtb_h = Vec.filled<u16>(hv, f32_to_bf16(0.0))
+    let gnw_h = Vec.filled<u16>(128, f32_to_bf16(1.0))
+    let dqkv = DevBuf.from_slice(qkv_h.view_of(), s)
+    defer DevBuf.close(dqkv)
+    let dz = DevBuf.from_slice(z_h.view_of(), s)
+    defer DevBuf.close(dz)
+    let dab = DevBuf.from_slice(ab_h.view_of(), s)
+    defer DevBuf.close(dab)
+    let dalog = DevBuf.from_slice(alog_h.view_of(), s)
+    defer DevBuf.close(dalog)
+    let ddtb = DevBuf.from_slice(dtb_h.view_of(), s)
+    defer DevBuf.close(ddtb)
+    let dgnw = DevBuf.from_slice(gnw_h.view_of(), s)
+    defer DevBuf.close(dgnw)
+    let dstate = DevBuf.zeroed<u16>(hv * 128 * 128, s)
+    defer DevBuf.close(dstate)
+    let gout_sig = DevBuf.new<f32>(hv * 128)
+    defer DevBuf.close(gout_sig)
+    let gout_silu = DevBuf.new<f32>(hv * 128)
+    defer DevBuf.close(gout_silu)
+    for gate in [0i32, 1] {
+        let p_out: std.ffi.MutPtr<f32> = if gate == 0 { gout_sig.ptr() } else { gout_silu.ptr() }
+        abi.KernelsAbi.fk_gdn_step(
+            s,
+            Option.Some(dstate.ptr()),
+            none_m_f32,
+            none_m_f32,
+            none_m_f32,
+            Option.Some(std.ffi.Ptr.as_const(dqkv.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(dz.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(dab.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(dab.ptr().add(hv))),
+            Option.Some(std.ffi.Ptr.as_const(dalog.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(ddtb.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(dgnw.ptr())),
+            Option.Some(p_out),
+            hk.to_i32(),
+            hv.to_i32(),
+            z_stride.to_i32(),
+            ab_stride.to_i32(),
+            1,
+            eps,
+            0,
+            gate,
+            none_c_u32,
+            none_m_i8,
+            none_m_f32,
+            none_m_f32,
+            0,
+            none_m_u32,
+            P2P_DEFAULT_SPIN,
+            none_m_i32,
+            none_c_i32,
+            0
+        )
+    }
+    let o_sig = download_f32(gout_sig, hv * 128, s)
+    let o_silu = download_f32(gout_silu, hv * 128, s)
+    // silu(z) = z * sigmoid(z), so o_silu[i] == z_h[i] * o_sig[i] for every element.
+    let i: u64 = 0
+    while i < hv * 128 {
+        assert (o_silu[i] - z_h[i] * o_sig[i]).abs() < 1e-4
+        i += 1
+    }
+}
+
+test "unpinned_kernels_match_cpu_reference" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        if init() == 0 {
+            return
+        }
+        unpinned_kernels_check()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_sample_topk_shard_matches_cpu_exact
+// ---------------------------------------------------------------------------------------------
+
+/// The scratch/output buffers `fk_sample_topk_shard` writes for one shard.
+priv struct TopkBufs {
+    part_i: DevBuf<i32>,
+    part_v: DevBuf<f32>,
+    part_stats: DevBuf<f32>,
+    out_i: DevBuf<i32>,
+    out_v: DevBuf<f32>,
+    out_stats: DevBuf<f32>
+}
+
+priv fn close_topk_bufs(move b: TopkBufs) -> () needs { HipRt } {
+    DevBuf.close(b.part_i)
+    DevBuf.close(b.part_v)
+    DevBuf.close(b.part_stats)
+    DevBuf.close(b.out_i)
+    DevBuf.close(b.out_v)
+    DevBuf.close(b.out_stats)
+}
+
+/// One shard's top-`k` ids, values and `(max, sum_exp)` stats for `rows` rows.
+priv struct TopkOut {
+    ids: Vec<i32>,
+    vals: Vec<f32>,
+    stats: Vec<f32>
+}
+
+/// Launch `fk_sample_topk_shard` on one shard buffer and read back `rows` shards' worth of output.
+priv fn run_topk_shard(
+    s: Stream,
+    buf: DevBuf<f32>,
+    bufs: TopkBufs,
+    n: u64,
+    vocab0: u64,
+    k: u64,
+    rows: u64
+) -> TopkOut needs { HipRt, abi.KernelsAbi, std.Unsafe } {
+    abi.KernelsAbi.fk_sample_topk_shard(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(buf.ptr())),
+        n.to_i32(),
+        vocab0.to_i32(),
+        k.to_i32(),
+        Option.Some(bufs.part_i.ptr()),
+        Option.Some(bufs.part_v.ptr()),
+        Option.Some(bufs.part_stats.ptr()),
+        Option.Some(bufs.out_i.ptr()),
+        Option.Some(bufs.out_v.ptr()),
+        Option.Some(bufs.out_stats.ptr()),
+        rows.to_i32()
+    )
+    let ids = Vec.filled<i32>(rows * k, 0)
+    let vals = Vec.filled<f32>(rows * k, 0.0)
+    let stats = Vec.filled<f32>(rows * 2, 0.0)
+    DevBuf.download(bufs.out_i, mut ids.view_of_mut(), s)
+    DevBuf.download(bufs.out_v, mut vals.view_of_mut(), s)
+    DevBuf.download(bufs.out_stats, mut stats.view_of_mut(), s)
+    sync(s)
+    TopkOut { ids: ids, vals: vals, stats: stats }
+}
+
+/// Merge the two shards' top-`k` candidates, descending by logit then ascending by token id.
+priv fn merge_shards(ids0: [i32], vals0: [f32], ids1: [i32], vals1: [f32], k: u64) -> Vec<(u32, f32)> {
+    let merged: Vec<(u32, f32)> = []
+    let j: u64 = 0
+    while j < k {
+        merged.push((ids0[j].to_u32(), vals0[j]))
+        j += 1
+    }
+    let j: u64 = 0
+    while j < k {
+        merged.push((ids1[j].to_u32(), vals1[j]))
+        j += 1
+    }
+    merged.sort_by { a, b => f32_total_cmp(b.1, a.1).then(a.0.cmp(b.0)) }
+    merged.truncate(k)
+    merged
+}
+
+/// The global `(max, sum_exp)` from the two shards' partial stats.
+priv fn merge_stats(max0: f32, sum0: f32, max1: f32, sum1: f32) -> (f64, f64) {
+    let gmax = std.f64.max(max0.to_f64(), max1.to_f64())
+    let gsum = sum0.to_f64() * std.f64.exp(max0.to_f64() - gmax)
+        + sum1.to_f64() * std.f64.exp(max1.to_f64() - gmax)
+    (gmax, gsum)
+}
+
+test "gpu_sample_topk_shard_matches_cpu_exact" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        let vocab: u64 = 248_320
+        let shard0_n = vocab / 2
+        let shard1_n = vocab - shard0_n
+
+        // Adversarial distribution: a cluster of high logits in chunk 0 plus a cross-shard tie.
+        let logits = Vec.filled<f32>(vocab, 0.0)
+        let i: u64 = 0
+        while i < vocab {
+            logits[i] = -7.0 + (std.u64.wrapping_mul(i, 2654435761) & 1023).to_f32() * 0.003
+            i += 1
+        }
+        let i: u64 = 0
+        while i < 300 {
+            logits[17 + i] = 10.0 - i.to_f32() * 0.015
+            i += 1
+        }
+        logits[shard0_n + 5] = 10.0
+        logits[vocab - 1] = 9.95
+
+        let d_s0 = DevBuf.from_slice(logits[0..shard0_n], s)
+        defer DevBuf.close(d_s0)
+        let d_s1 = DevBuf.from_slice(logits[shard0_n..], s)
+        defer DevBuf.close(d_s1)
+        let bufs = TopkBufs {
+            part_i: DevBuf.new<i32>(64 * 256),
+            part_v: DevBuf.new<f32>(64 * 256),
+            part_stats: DevBuf.new<f32>(64 * 2),
+            out_i: DevBuf.new<i32>(256),
+            out_v: DevBuf.new<f32>(256),
+            out_stats: DevBuf.new<f32>(2)
+        }
+        defer close_topk_bufs(bufs)
+
+        let params_list: [engine.sampler.SampleParams; 3] = [
+            engine.sampler.SampleParams { temperature: 0.7, top_k: 40, top_p: 0.9, min_p: 0.01, seed: 0 },
+            engine.sampler.SampleParams { temperature: 0.8, top_k: 0, top_p: 0.95, min_p: 0.0, seed: 0 },
+            engine.sampler.SampleParams { temperature: 0.6, top_k: 256, top_p: 1.0, min_p: 0.05, seed: 0 }
+        ]
+        for params in params_list {
+            let k = if params.top_k > 0 { params.top_k } else { 256 }
+            let r0 = run_topk_shard(s, d_s0, bufs, shard0_n, 0, k, 1)
+            let r1 = run_topk_shard(s, d_s1, bufs, shard1_n, shard0_n, k, 1)
+            let merged = merge_shards(r0.ids.view_of(), r0.vals.view_of(), r1.ids.view_of(), r1.vals.view_of(), k)
+            let g = merge_stats(r0.stats[0], r0.stats[1], r1.stats[0], r1.stats[1])
+            let gmax = g.0
+            let gsum = g.1
+
+            // Exact tie-breaking: token 17 before token shard0_n + 5.
+            assert merged[0].0 == 17
+            assert merged[1].0 == (shard0_n + 5).to_u32()
+
+            let seed: u64 = 1
+            while seed <= 20 {
+                let r_cpu = engine.sampler.Rng.new(seed)
+                let r_gpu = engine.sampler.Rng.new(seed)
+                let exp = engine.sampler.sample(logits.view_of(), params, mut r_cpu)
+                let got = engine.sampler.sample_from_top_candidates(merged.view_of(), gmax, gsum, params, mut r_gpu)
+                    ?? std.u32.MAX
+                assert got == exp
+                seed += 1
+            }
+        }
+
+        // Multi-row batched reduction (`rows = 4`, both Top32 and Top256 paths).
+        let rows: u64 = 4
+        let multi0 = Vec.filled<f32>(rows * shard0_n, 0.0)
+        let multi1 = Vec.filled<f32>(rows * shard1_n, 0.0)
+        let row_refs: Vec<Vec<f32>> = []
+        let r: u64 = 0
+        while r < rows {
+            let rl = logits.clone()
+            rl[42 + r * 7] = 11.5 + r.to_f32() * 0.25
+            rl[shard0_n + 9 + r * 3] = 11.2 + r.to_f32() * 0.25
+            let j: u64 = 0
+            while j < shard0_n {
+                multi0[r * shard0_n + j] = rl[j]
+                j += 1
+            }
+            let j: u64 = 0
+            while j < shard1_n {
+                multi1[r * shard1_n + j] = rl[shard0_n + j]
+                j += 1
+            }
+            row_refs.push(rl)
+            r += 1
+        }
+        let dm0 = DevBuf.from_slice(multi0.view_of(), s)
+        defer DevBuf.close(dm0)
+        let dm1 = DevBuf.from_slice(multi1.view_of(), s)
+        defer DevBuf.close(dm1)
+        let mbufs = TopkBufs {
+            part_i: DevBuf.new<i32>(rows * 64 * 256),
+            part_v: DevBuf.new<f32>(rows * 64 * 256),
+            part_stats: DevBuf.new<f32>(rows * 64 * 2),
+            out_i: DevBuf.new<i32>(rows * 256),
+            out_v: DevBuf.new<f32>(rows * 256),
+            out_stats: DevBuf.new<f32>(rows * 2)
+        }
+        defer close_topk_bufs(mbufs)
+
+        let kparams: [(u64, engine.sampler.SampleParams); 2] = [
+            (32, engine.sampler.SampleParams { temperature: 0.7, top_k: 20, top_p: 0.95, min_p: 0.0, seed: 0 }),
+            (256, engine.sampler.SampleParams { temperature: 0.8, top_k: 0, top_p: 0.95, min_p: 0.0, seed: 0 })
+        ]
+        for kp in kparams {
+            let k = kp.0
+            let params = kp.1
+            let r0 = run_topk_shard(s, dm0, mbufs, shard0_n, 0, k, rows)
+            let r1 = run_topk_shard(s, dm1, mbufs, shard1_n, shard0_n, k, rows)
+            let rr: u64 = 0
+            while rr < rows {
+                let merged = merge_shards(
+                    r0.ids[rr * k..rr * k + k],
+                    r0.vals[rr * k..rr * k + k],
+                    r1.ids[rr * k..rr * k + k],
+                    r1.vals[rr * k..rr * k + k],
+                    k
+                )
+                let g = merge_stats(r0.stats[2 * rr], r0.stats[2 * rr + 1], r1.stats[2 * rr], r1.stats[2 * rr + 1])
+                let gmax = g.0
+                let gsum = g.1
+                let seed: u64 = 1
+                while seed <= 10 {
+                    let r_cpu = engine.sampler.Rng.new(seed)
+                    let r_gpu = engine.sampler.Rng.new(seed)
+                    let exp = engine.sampler.sample(row_refs[rr].view_of(), params, mut r_cpu)
+                    let got = engine.sampler.sample_from_top_candidates(merged.view_of(), gmax, gsum, params, mut r_gpu)
+                        ?? std.u32.MAX
+                    assert got == exp
+                    seed += 1
+                }
+                rr += 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_plain8_tiled_m64_matches_m16_exact
+// ---------------------------------------------------------------------------------------------
+
+/// One `n` of the tiled plain8 comparison: `fk_plain8_tiled_m64` against 16-row `fk_plain8_tiled`.
+priv fn plain8_m64_case(
+    s: Stream,
+    d_w: DevBuf<u8>,
+    d_sr: DevBuf<u16>,
+    d_xq: DevBuf<i8>,
+    d_xd: DevBuf<f32>,
+    rows: u64,
+    cols: u64,
+    xs: u64,
+    n: u64
+) -> () needs { HipRt, abi.KernelsAbi, std.Unsafe } {
+    let d_ref = DevBuf.new<f32>(n * rows)
+    defer DevBuf.close(d_ref)
+    let d_m64 = DevBuf.new<f32>(n * rows)
+    defer DevBuf.close(d_m64)
+    let off: u64 = 0
+    while off < n {
+        let chunk = std.num.min(n - off, 16)
+        abi.KernelsAbi.fk_plain8_tiled(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_sr.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+            xs.to_i32(),
+            off.to_i32(),
+            Option.Some(d_ref.ptr().add(off * rows)),
+            rows.to_i64(),
+            cols.to_i32(),
+            chunk.to_i32(),
+            rows.to_i32()
+        )
+        off += chunk
+    }
+    abi.KernelsAbi.fk_plain8_tiled_m64(
+        s,
+        Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_sr.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xq.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_xd.ptr())),
+        xs.to_i32(),
+        0,
+        Option.Some(d_m64.ptr()),
+        rows.to_i64(),
+        cols.to_i32(),
+        n.to_i32(),
+        rows.to_i32()
+    )
+    let h_ref = download_f32(d_ref, n * rows, s)
+    let h_m64 = download_f32(d_m64, n * rows, s)
+    assert max_abs_diff(h_ref.view_of(), h_m64.view_of()) < 1e-3
+}
+
+test "gpu_plain8_tiled_m64_matches_m16_exact" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        let rows: u64 = 128
+        let cols: u64 = 512
+        let xs: u64 = 64
+        let n_blks = cols / 32
+        let u8_tiled = Vec.filled<u8>((rows / 16) * n_blks * 32 * 16, 0)
+        let i: u64 = 0
+        while i < u8_tiled.len() {
+            u8_tiled[i] = (std.u64.wrapping_mul(i, 37) ^ (i >> 3)).to_u8()
+            i += 1
+        }
+        let s_row = Vec.filled<u16>(rows, 0x3800)
+        let xq = Vec.filled<i8>(n_blks * xs * 32, 0)
+        let i: u64 = 0
+        while i < xq.len() {
+            xq[i] = ((std.u64.wrapping_mul(i, 13) % 251).to_i32() - 125).to_i8()
+            i += 1
+        }
+        let xd = Vec.filled<f32>(n_blks * xs, 0.0)
+        let i: u64 = 0
+        while i < xd.len() {
+            xd[i] = 0.01 + ((i * 19) % 100).to_f32() * 0.001
+            i += 1
+        }
+        let d_w = DevBuf.from_slice(u8_tiled.view_of(), s)
+        defer DevBuf.close(d_w)
+        let d_sr = DevBuf.from_slice(s_row.view_of(), s)
+        defer DevBuf.close(d_sr)
+        let d_xq = DevBuf.from_slice(xq.view_of(), s)
+        defer DevBuf.close(d_xq)
+        let d_xd = DevBuf.from_slice(xd.view_of(), s)
+        defer DevBuf.close(d_xd)
+        for n in [64u64, 53] {
+            plain8_m64_case(s, d_w, d_sr, d_xq, d_xd, rows, cols, xs, n)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_gdn_chunked_matches_sequential_exact
+// ---------------------------------------------------------------------------------------------
+
+/// One `(b, gate_is_silu)` of the chunked-vs-sequential GDN comparison.
+priv fn gdn_chunked_case(s: Stream, b: u64, gate_is_silu: i32) -> () needs { HipRt, abi.KernelsAbi, std.Unsafe } {
+    let hk: u64 = 4
+    let hv: u64 = 8
+    let conv_dim = (2 * hk + hv) * 128
+    let z_stride = hv * 128
+    let ab_stride = 2 * hv
+    let eps: f32 = 1e-6
+    let none_c_u32: Option<std.ffi.Ptr<u32>> = .None
+    let none_m_i8: Option<std.ffi.MutPtr<i8>> = .None
+    let none_m_f32: Option<std.ffi.MutPtr<f32>> = .None
+    let none_m_u32: Option<std.ffi.MutPtr<u32>> = .None
+    let none_c_i32: Option<std.ffi.Ptr<i32>> = .None
+    let none_m_i32: Option<std.ffi.MutPtr<i32>> = .None
+
+    let state0 = Vec.filled<f32>(hv * 128 * 128, 0.0)
+    let i: u64 = 0
+    while i < state0.len() {
+        state0[i] = ((std.u64.wrapping_mul(i, 17) % 200).to_f32() - 100.0) * 0.002
+        i += 1
+    }
+    let qkv = Vec.filled<f32>(b * conv_dim, 0.0)
+    let i: u64 = 0
+    while i < qkv.len() {
+        qkv[i] = ((std.u64.wrapping_mul(i, 31) % 200).to_f32() - 100.0) * 0.01
+        i += 1
+    }
+    let z = Vec.filled<f32>(b * z_stride, 0.0)
+    let i: u64 = 0
+    while i < z.len() {
+        z[i] = ((std.u64.wrapping_mul(i, 13) % 200).to_f32() - 100.0) * 0.02
+        i += 1
+    }
+    let a_in = Vec.filled<f32>(b * ab_stride, 0.0)
+    let i: u64 = 0
+    while i < a_in.len() {
+        a_in[i] = -1.5 + ((i * 7) % 30).to_f32() * 0.1
+        i += 1
+    }
+    let b_in = Vec.filled<f32>(b * ab_stride, 0.0)
+    let i: u64 = 0
+    while i < b_in.len() {
+        b_in[i] = -1.0 + ((i * 11) % 20).to_f32() * 0.1
+        i += 1
+    }
+    let a_log = Vec.filled<u16>(hv, 0x3f80)
+    let dt_bias = Vec.filled<u16>(hv, 0x3f00)
+    let norm_w = Vec.filled<u16>(128, 0x3f80)
+
+    let state0_h = Vec.filled<u16>(hv * 128 * 128, 0)
+    let i: u64 = 0
+    while i < state0_h.len() {
+        state0_h[i] = f32_to_f16(state0[i])
+        i += 1
+    }
+    let d_s_seq = DevBuf.from_slice(state0_h.view_of(), s)
+    defer DevBuf.close(d_s_seq)
+    let d_s_chk = DevBuf.from_slice(state0_h.view_of(), s)
+    defer DevBuf.close(d_s_chk)
+    let d_qkv = DevBuf.from_slice(qkv.view_of(), s)
+    defer DevBuf.close(d_qkv)
+    let d_z = DevBuf.from_slice(z.view_of(), s)
+    defer DevBuf.close(d_z)
+    let d_a = DevBuf.from_slice(a_in.view_of(), s)
+    defer DevBuf.close(d_a)
+    let d_b = DevBuf.from_slice(b_in.view_of(), s)
+    defer DevBuf.close(d_b)
+    let d_alog = DevBuf.from_slice(a_log.view_of(), s)
+    defer DevBuf.close(d_alog)
+    let d_dtb = DevBuf.from_slice(dt_bias.view_of(), s)
+    defer DevBuf.close(d_dtb)
+    let d_nw = DevBuf.from_slice(norm_w.view_of(), s)
+    defer DevBuf.close(d_nw)
+    let d_o_seq = DevBuf.new<f32>(b * hv * 128)
+    defer DevBuf.close(d_o_seq)
+    let d_o_chk = DevBuf.new<f32>(b * hv * 128)
+    defer DevBuf.close(d_o_chk)
+
+    // Ground truth: B sequential B=1 steps through fk_gdn_step.
+    let t: u64 = 0
+    while t < b {
+        abi.KernelsAbi.fk_gdn_step(
+            s,
+            Option.Some(d_s_seq.ptr()),
+            none_m_f32,
+            none_m_f32,
+            none_m_f32,
+            Option.Some(std.ffi.Ptr.as_const(d_qkv.ptr().add(t * conv_dim))),
+            Option.Some(std.ffi.Ptr.as_const(d_z.ptr().add(t * z_stride))),
+            Option.Some(std.ffi.Ptr.as_const(d_a.ptr().add(t * ab_stride))),
+            Option.Some(std.ffi.Ptr.as_const(d_b.ptr().add(t * ab_stride))),
+            Option.Some(std.ffi.Ptr.as_const(d_alog.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_dtb.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_nw.ptr())),
+            Option.Some(d_o_seq.ptr().add(t * hv * 128)),
+            hk.to_i32(),
+            hv.to_i32(),
+            z_stride.to_i32(),
+            ab_stride.to_i32(),
+            1,
+            eps,
+            1,
+            gate_is_silu,
+            none_c_u32,
+            none_m_i8,
+            none_m_f32,
+            none_m_f32,
+            0,
+            none_m_u32,
+            P2P_DEFAULT_SPIN,
+            none_m_i32,
+            none_c_i32,
+            0
+        )
+        t += 1
+    }
+    // Candidate: single chunked parallel call (B >= 16).
+    abi.KernelsAbi.fk_gdn_step(
+        s,
+        Option.Some(d_s_chk.ptr()),
+        none_m_f32,
+        none_m_f32,
+        none_m_f32,
+        Option.Some(std.ffi.Ptr.as_const(d_qkv.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_z.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_a.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_b.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_alog.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_dtb.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_nw.ptr())),
+        Option.Some(d_o_chk.ptr()),
+        hk.to_i32(),
+        hv.to_i32(),
+        z_stride.to_i32(),
+        ab_stride.to_i32(),
+        b.to_i32(),
+        eps,
+        1,
+        gate_is_silu,
+        none_c_u32,
+        none_m_i8,
+        none_m_f32,
+        none_m_f32,
+        0,
+        none_m_u32,
+        P2P_DEFAULT_SPIN,
+        none_m_i32,
+        none_c_i32,
+        0
+    )
+
+    let o_seq = download_f32(d_o_seq, b * hv * 128, s)
+    let o_chk = download_f32(d_o_chk, b * hv * 128, s)
+    let s_seq_h = Vec.filled<u16>(hv * 128 * 128, 0)
+    DevBuf.download(d_s_seq, mut s_seq_h.view_of_mut(), s)
+    let s_chk_h = Vec.filled<u16>(hv * 128 * 128, 0)
+    DevBuf.download(d_s_chk, mut s_chk_h.view_of_mut(), s)
+    sync(s)
+    let s_seq = Vec.filled<f32>(hv * 128 * 128, 0.0)
+    let s_chk = Vec.filled<f32>(hv * 128 * 128, 0.0)
+    let i: u64 = 0
+    while i < hv * 128 * 128 {
+        s_seq[i] = f16_to_f32(s_seq_h[i])
+        s_chk[i] = f16_to_f32(s_chk_h[i])
+        i += 1
+    }
+    let max_o = max_abs_diff(o_seq.view_of(), o_chk.view_of())
+    let max_s = max_abs_diff(s_seq.view_of(), s_chk.view_of())
+    assert max_o < 1e-4 && max_s < 1e-4
+}
+
+test "gpu_gdn_chunked_matches_sequential_exact" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        gdn_chunked_case(s, 64, 0)
+        gdn_chunked_case(s, 53, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_bf16_wmma_32x32_and_shared_mlp_match_scalar
+// ---------------------------------------------------------------------------------------------
+
+test "gpu_bf16_wmma_32x32_and_shared_mlp_match_scalar" {
+    provide { std.sys.Host, HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        let m: u64 = 256
+        let k: u64 = 512
+        let b: u64 = 73
+        let w = Vec.filled<u16>(m * k, 0)
+        let i: u64 = 0
+        while i < m * k {
+            w[i] = f32_to_bf16(((std.u64.wrapping_mul(i, 29) % 200).to_f32() - 100.0) * 0.004)
+            i += 1
+        }
+        let w2 = Vec.filled<u16>(m * k, 0)
+        let i: u64 = 0
+        while i < m * k {
+            w2[i] = f32_to_bf16(((std.u64.wrapping_mul(i, 43) % 200).to_f32() - 100.0) * 0.004)
+            i += 1
+        }
+        let wgsc = Vec.filled<u16>(k, 0)
+        let i: u64 = 0
+        while i < k {
+            wgsc[i] = f32_to_bf16(((std.u64.wrapping_mul(i, 17) % 100).to_f32() - 50.0) * 0.01)
+            i += 1
+        }
+        let x = Vec.filled<f32>(b * k, 0.0)
+        let i: u64 = 0
+        while i < b * k {
+            x[i] = ((std.u64.wrapping_mul(i, 37) % 200).to_f32() - 100.0) * 0.01
+            i += 1
+        }
+
+        let d_w = DevBuf.from_slice(w.view_of(), s)
+        defer DevBuf.close(d_w)
+        let d_w2 = DevBuf.from_slice(w2.view_of(), s)
+        defer DevBuf.close(d_w2)
+        let d_gsc_w = DevBuf.from_slice(wgsc.view_of(), s)
+        defer DevBuf.close(d_gsc_w)
+        let d_x = DevBuf.from_slice(x.view_of(), s)
+        defer DevBuf.close(d_x)
+
+        let d_y_wmma = DevBuf.new<f32>(b * m)
+        defer DevBuf.close(d_y_wmma)
+        let d_y_ref = DevBuf.new<f32>(b * m)
+        defer DevBuf.close(d_y_ref)
+        let d_act_wmma = DevBuf.new<f32>(b * m)
+        defer DevBuf.close(d_act_wmma)
+        let d_act_ref = DevBuf.new<f32>(b * m)
+        defer DevBuf.close(d_act_ref)
+        let d_gsc_wmma = DevBuf.new<f32>(b)
+        defer DevBuf.close(d_gsc_wmma)
+        let d_gsc_ref = DevBuf.new<f32>(b)
+        defer DevBuf.close(d_gsc_ref)
+        let d_out_wmma = DevBuf.zeroed<f32>(b * k, s)
+        defer DevBuf.close(d_out_wmma)
+        let d_out_ref = DevBuf.zeroed<f32>(b * k, s)
+        defer DevBuf.close(d_out_ref)
+
+        // B = 73 WMMA path.
+        abi.KernelsAbi.fk_bf16_gemm(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_x.ptr())),
+            Option.Some(d_y_wmma.ptr()),
+            m.to_i32(),
+            k.to_i32(),
+            b.to_i32(),
+            m.to_i32()
+        )
+        abi.KernelsAbi.fk_shared_gate_up_swiglu(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_w2.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_gsc_w.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_x.ptr())),
+            Option.Some(d_act_wmma.ptr()),
+            Option.Some(d_gsc_wmma.ptr()),
+            m.to_i32(),
+            k.to_i32(),
+            b.to_i32()
+        )
+        abi.KernelsAbi.fk_shared_down_add(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_act_wmma.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_gsc_wmma.ptr())),
+            Option.Some(d_out_wmma.ptr()),
+            k.to_i32(),
+            m.to_i32(),
+            b.to_i32()
+        )
+
+        // B <= 16 scalar path, chunked.
+        let off: u64 = 0
+        while off < b {
+            let n = std.num.min(b - off, 16)
+            abi.KernelsAbi.fk_bf16_gemm(
+                s,
+                Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_x.ptr().add(off * k))),
+                Option.Some(d_y_ref.ptr().add(off * m)),
+                m.to_i32(),
+                k.to_i32(),
+                n.to_i32(),
+                m.to_i32()
+            )
+            abi.KernelsAbi.fk_shared_gate_up_swiglu(
+                s,
+                Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_w2.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_gsc_w.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_x.ptr().add(off * k))),
+                Option.Some(d_act_ref.ptr().add(off * m)),
+                Option.Some(d_gsc_ref.ptr().add(off)),
+                m.to_i32(),
+                k.to_i32(),
+                n.to_i32()
+            )
+            abi.KernelsAbi.fk_shared_down_add(
+                s,
+                Option.Some(std.ffi.Ptr.as_const(d_w.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_act_ref.ptr().add(off * m))),
+                Option.Some(std.ffi.Ptr.as_const(d_gsc_ref.ptr().add(off))),
+                Option.Some(d_out_ref.ptr().add(off * k)),
+                k.to_i32(),
+                m.to_i32(),
+                n.to_i32()
+            )
+            off += n
+        }
+
+        let h_yw = download_f32(d_y_wmma, b * m, s)
+        let h_yr = download_f32(d_y_ref, b * m, s)
+        let h_ow = download_f32(d_out_wmma, b * k, s)
+        let h_or = download_f32(d_out_ref, b * k, s)
+        let dy = max_abs_diff(h_yw.view_of(), h_yr.view_of())
+        let dout = max_abs_diff(h_ow.view_of(), h_or.view_of())
+        let cy = cosine(h_yw.view_of(), h_yr.view_of())
+        let cout = cosine(h_ow.view_of(), h_or.view_of())
+        std.sys.Stdio.eprintln("bf16 WMMA 32x32: dy=${dy} cos_y=${cy} | dout=${dout} cos_out=${cout}")
+        assert cy > 0.9999 && cout > 0.9999 && dy < 2e-2 && dout < 1e-1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_gdn_wy_wmma_matches_sequential
+// ---------------------------------------------------------------------------------------------
+
+/// One `(b, gate_is_silu)` of the WY-prefill-vs-sequential GDN comparison.
+priv fn gdn_wy_case(s: Stream, b: u64, gate_is_silu: i32) -> () needs { HipRt, abi.KernelsAbi, std.Unsafe, std.sys.Stdio } {
+    let hk: u64 = 4
+    let hv: u64 = 8
+    let conv_dim = (2 * hk + hv) * 128
+    let z_stride = hv * 128
+    let ab_stride = 2 * hv
+    let eps: f32 = 1e-6
+    let n_chunks = (b + 63) / 64
+    let none_c_u32: Option<std.ffi.Ptr<u32>> = .None
+    let none_m_i8: Option<std.ffi.MutPtr<i8>> = .None
+    let none_m_f32: Option<std.ffi.MutPtr<f32>> = .None
+    let none_m_u32: Option<std.ffi.MutPtr<u32>> = .None
+    let none_c_i32: Option<std.ffi.Ptr<i32>> = .None
+    let none_m_i32: Option<std.ffi.MutPtr<i32>> = .None
+
+    let state0 = Vec.filled<f32>(hv * 128 * 128, 0.0)
+    let i: u64 = 0
+    while i < state0.len() {
+        state0[i] = ((std.u64.wrapping_mul(i, 17) % 200).to_f32() - 100.0) * 0.002
+        i += 1
+    }
+    let qkv = Vec.filled<f32>(b * conv_dim, 0.0)
+    let i: u64 = 0
+    while i < qkv.len() {
+        qkv[i] = ((std.u64.wrapping_mul(i, 31) % 200).to_f32() - 100.0) * 0.01
+        i += 1
+    }
+    let z = Vec.filled<f32>(b * z_stride, 0.0)
+    let i: u64 = 0
+    while i < z.len() {
+        z[i] = ((std.u64.wrapping_mul(i, 13) % 200).to_f32() - 100.0) * 0.02
+        i += 1
+    }
+    let a_in = Vec.filled<f32>(b * ab_stride, 0.0)
+    let i: u64 = 0
+    while i < a_in.len() {
+        a_in[i] = -1.5 + ((i * 7) % 30).to_f32() * 0.1
+        i += 1
+    }
+    let b_in = Vec.filled<f32>(b * ab_stride, 0.0)
+    let i: u64 = 0
+    while i < b_in.len() {
+        b_in[i] = -1.0 + ((i * 11) % 20).to_f32() * 0.1
+        i += 1
+    }
+    let a_log = Vec.filled<u16>(hv, 0x3f80)
+    let dt_bias = Vec.filled<u16>(hv, 0x3f00)
+    let norm_w = Vec.filled<u16>(128, 0x3f80)
+
+    let state0_h = Vec.filled<u16>(hv * 128 * 128, 0)
+    let i: u64 = 0
+    while i < state0_h.len() {
+        state0_h[i] = f32_to_f16(state0[i])
+        i += 1
+    }
+    let d_s_seq = DevBuf.from_slice(state0_h.view_of(), s)
+    defer DevBuf.close(d_s_seq)
+    let d_s_wy = DevBuf.from_slice(state0_h.view_of(), s)
+    defer DevBuf.close(d_s_wy)
+    let d_qkv = DevBuf.from_slice(qkv.view_of(), s)
+    defer DevBuf.close(d_qkv)
+    let d_z = DevBuf.from_slice(z.view_of(), s)
+    defer DevBuf.close(d_z)
+    let d_a = DevBuf.from_slice(a_in.view_of(), s)
+    defer DevBuf.close(d_a)
+    let d_b = DevBuf.from_slice(b_in.view_of(), s)
+    defer DevBuf.close(d_b)
+    let d_alog = DevBuf.from_slice(a_log.view_of(), s)
+    defer DevBuf.close(d_alog)
+    let d_dtb = DevBuf.from_slice(dt_bias.view_of(), s)
+    defer DevBuf.close(d_dtb)
+    let d_nw = DevBuf.from_slice(norm_w.view_of(), s)
+    defer DevBuf.close(d_nw)
+    let d_o_seq = DevBuf.new<f32>(b * hv * 128)
+    defer DevBuf.close(d_o_seq)
+    let d_o_wy = DevBuf.new<f32>(b * hv * 128)
+    defer DevBuf.close(d_o_wy)
+    let d_wy_w = DevBuf.new<u16>(n_chunks * 64 * hv * 128)
+    defer DevBuf.close(d_wy_w)
+    let d_wy_u = DevBuf.new<f32>(n_chunks * 64 * hv * 128)
+    defer DevBuf.close(d_wy_u)
+    let d_wy_q = DevBuf.new<u16>(n_chunks * 64 * hv * 128)
+    defer DevBuf.close(d_wy_q)
+    let d_wy_k = DevBuf.new<u16>(n_chunks * 64 * hv * 128)
+    defer DevBuf.close(d_wy_k)
+    let d_wy_qk = DevBuf.new<u16>(n_chunks * hv * 64 * 64)
+    defer DevBuf.close(d_wy_qk)
+    let d_wy_ge = DevBuf.new<f32>(n_chunks * hv)
+    defer DevBuf.close(d_wy_ge)
+
+    let t: u64 = 0
+    while t < b {
+        abi.KernelsAbi.fk_gdn_step(
+            s,
+            Option.Some(d_s_seq.ptr()),
+            none_m_f32,
+            none_m_f32,
+            none_m_f32,
+            Option.Some(std.ffi.Ptr.as_const(d_qkv.ptr().add(t * conv_dim))),
+            Option.Some(std.ffi.Ptr.as_const(d_z.ptr().add(t * z_stride))),
+            Option.Some(std.ffi.Ptr.as_const(d_a.ptr().add(t * ab_stride))),
+            Option.Some(std.ffi.Ptr.as_const(d_b.ptr().add(t * ab_stride))),
+            Option.Some(std.ffi.Ptr.as_const(d_alog.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_dtb.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_nw.ptr())),
+            Option.Some(d_o_seq.ptr().add(t * hv * 128)),
+            hk.to_i32(),
+            hv.to_i32(),
+            z_stride.to_i32(),
+            ab_stride.to_i32(),
+            1,
+            eps,
+            1,
+            gate_is_silu,
+            none_c_u32,
+            none_m_i8,
+            none_m_f32,
+            none_m_f32,
+            0,
+            none_m_u32,
+            P2P_DEFAULT_SPIN,
+            none_m_i32,
+            none_c_i32,
+            0
+        )
+        t += 1
+    }
+    abi.KernelsAbi.fk_gdn_wy_prefill(
+        s,
+        Option.Some(d_s_wy.ptr()),
+        Option.Some(std.ffi.Ptr.as_const(d_qkv.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_z.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_a.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_b.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_alog.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_dtb.ptr())),
+        Option.Some(std.ffi.Ptr.as_const(d_nw.ptr())),
+        Option.Some(d_o_wy.ptr()),
+        Option.Some(d_wy_w.ptr()),
+        Option.Some(d_wy_u.ptr()),
+        Option.Some(d_wy_q.ptr()),
+        Option.Some(d_wy_k.ptr()),
+        Option.Some(d_wy_qk.ptr()),
+        Option.Some(d_wy_ge.ptr()),
+        hk.to_i32(),
+        hv.to_i32(),
+        z_stride.to_i32(),
+        ab_stride.to_i32(),
+        b.to_i32(),
+        eps,
+        gate_is_silu
+    )
+
+    let o_seq = download_f32(d_o_seq, b * hv * 128, s)
+    let o_wy = download_f32(d_o_wy, b * hv * 128, s)
+    let s_seq_h = Vec.filled<u16>(hv * 128 * 128, 0)
+    DevBuf.download(d_s_seq, mut s_seq_h.view_of_mut(), s)
+    let s_wy_h = Vec.filled<u16>(hv * 128 * 128, 0)
+    DevBuf.download(d_s_wy, mut s_wy_h.view_of_mut(), s)
+    sync(s)
+    let s_seq = Vec.filled<f32>(hv * 128 * 128, 0.0)
+    let s_wy = Vec.filled<f32>(hv * 128 * 128, 0.0)
+    let i: u64 = 0
+    while i < hv * 128 * 128 {
+        s_seq[i] = f16_to_f32(s_seq_h[i])
+        s_wy[i] = f16_to_f32(s_wy_h[i])
+        i += 1
+    }
+    let max_o = max_abs_diff(o_seq.view_of(), o_wy.view_of())
+    let max_s = max_abs_diff(s_seq.view_of(), s_wy.view_of())
+    let co = cosine(o_seq.view_of(), o_wy.view_of())
+    let cs = cosine(s_seq.view_of(), s_wy.view_of())
+    std.sys.Stdio.eprintln("GDN WY WMMA B=${b} silu=${gate_is_silu}: max_o=${max_o} cos_o=${co} | max_s=${max_s} cos_s=${cs}")
+    assert co > 0.9999 && cs > 0.9999
+}
+
+test "gpu_gdn_wy_wmma_matches_sequential" {
+    provide { std.sys.Host, HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        gdn_wy_case(s, 128, 0)
+        gdn_wy_case(s, 97, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_qsa_attn_matches_scalar
+// ---------------------------------------------------------------------------------------------
+
+test "gpu_qsa_attn_matches_scalar" {
+    provide { std.sys.Host, HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        let hq: u64 = 8
+        let hkv: u64 = 2
+        let kv_group_size: u64 = 4
+        let pos0: u64 = 73
+        let b: u64 = 73
+        let kv_len = pos0 + b
+
+        let q_in = Vec.filled<f32>(b * hq * 256, 0.0)
+        let i: u64 = 0
+        while i < q_in.len() {
+            q_in[i] = ((std.u64.wrapping_mul(i, 19) % 200).to_f32() - 100.0) * 0.015
+            i += 1
+        }
+        let qg_in = Vec.filled<f32>(b * hq * 512, 0.0)
+        let i: u64 = 0
+        while i < qg_in.len() {
+            qg_in[i] = ((std.u64.wrapping_mul(i, 29) % 200).to_f32() - 100.0) * 0.01
+            i += 1
+        }
+        let kc = Vec.filled<u16>(kv_len * hkv * 256, 0)
+        let i: u64 = 0
+        while i < kc.len() {
+            kc[i] = f32_to_f16(((std.u64.wrapping_mul(i, 37) % 200).to_f32() - 100.0) * 0.015)
+            i += 1
+        }
+        let vc = Vec.filled<u16>(kv_len * hkv * 256, 0)
+        let i: u64 = 0
+        while i < vc.len() {
+            vc[i] = f32_to_f16(((std.u64.wrapping_mul(i, 43) % 200).to_f32() - 100.0) * 0.015)
+            i += 1
+        }
+
+        let d_q = DevBuf.from_slice(q_in.view_of(), s)
+        defer DevBuf.close(d_q)
+        let d_qg = DevBuf.from_slice(qg_in.view_of(), s)
+        defer DevBuf.close(d_qg)
+        let d_kc = DevBuf.from_slice(kc.view_of(), s)
+        defer DevBuf.close(d_kc)
+        let d_vc = DevBuf.from_slice(vc.view_of(), s)
+        defer DevBuf.close(d_vc)
+        let d_pos = DevBuf.new<i32>(b)
+        defer DevBuf.close(d_pos)
+        let d_slot = DevBuf.new<i32>(b)
+        defer DevBuf.close(d_slot)
+        let pages = (kv_len + 15) / 16
+        let page_tbl = Vec.filled<i32>(pages, 0)
+        let i: u64 = 0
+        while i < pages {
+            page_tbl[i] = i.to_i32()
+            i += 1
+        }
+        let d_tbl = DevBuf.from_slice(page_tbl.view_of(), s)
+        defer DevBuf.close(d_tbl)
+        let d_out_flash = DevBuf.new<f32>(b * hq * 256)
+        defer DevBuf.close(d_out_flash)
+        let d_out_split = DevBuf.new<f32>(b * hq * 256)
+        defer DevBuf.close(d_out_split)
+        let d_out_ref = DevBuf.new<f32>(b * hq * 256)
+        defer DevBuf.close(d_out_ref)
+
+        let pos_rows = Vec.filled<i32>(b, 0)
+        let i: u64 = 0
+        while i < b {
+            pos_rows[i] = (pos0 + i).to_i32()
+            i += 1
+        }
+        let slot_rows = Vec.filled<i32>(b, 0)
+        DevBuf.upload(d_pos, pos_rows.view_of(), s)
+        DevBuf.upload(d_slot, slot_rows.view_of(), s)
+        abi.KernelsAbi.fk_qsa_attn(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_q.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_qg.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_kc.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_vc.ptr())),
+            Option.Some(d_out_flash.ptr()),
+            hq.to_i32(),
+            hkv.to_i32(),
+            0,
+            0,
+            kv_group_size.to_i32(),
+            Option.Some(std.ffi.Ptr.as_const(d_pos.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_slot.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_tbl.ptr())),
+            pages.to_i32(),
+            b.to_i32()
+        )
+        abi.KernelsAbi.fk_qsa_attn_split4(
+            s,
+            Option.Some(std.ffi.Ptr.as_const(d_q.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_qg.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_kc.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_vc.ptr())),
+            Option.Some(d_out_split.ptr()),
+            hq.to_i32(),
+            hkv.to_i32(),
+            0,
+            0,
+            kv_group_size.to_i32(),
+            Option.Some(std.ffi.Ptr.as_const(d_pos.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_slot.ptr())),
+            Option.Some(std.ffi.Ptr.as_const(d_tbl.ptr())),
+            pages.to_i32(),
+            b.to_i32()
+        )
+        // Reference: run B=1 scalar fk_qsa_attn for each token t in 0..b.
+        let t: u64 = 0
+        while t < b {
+            let pt: [i32; 1] = [(pos0 + t).to_i32()]
+            DevBuf.upload(d_pos, pt, s)
+            abi.KernelsAbi.fk_qsa_attn(
+                s,
+                Option.Some(std.ffi.Ptr.as_const(d_q.ptr().add(t * hq * 256))),
+                Option.Some(std.ffi.Ptr.as_const(d_qg.ptr().add(t * hq * 512))),
+                Option.Some(std.ffi.Ptr.as_const(d_kc.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_vc.ptr())),
+                Option.Some(d_out_ref.ptr().add(t * hq * 256)),
+                hq.to_i32(),
+                hkv.to_i32(),
+                0,
+                0,
+                kv_group_size.to_i32(),
+                Option.Some(std.ffi.Ptr.as_const(d_pos.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_slot.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(d_tbl.ptr())),
+                pages.to_i32(),
+                1
+            )
+            sync(s)
+            t += 1
+        }
+
+        let hf = download_f32(d_out_flash, b * hq * 256, s)
+        let hs = download_f32(d_out_split, b * hq * 256, s)
+        let hr = download_f32(d_out_ref, b * hq * 256, s)
+        let max_diff = max_abs_diff(hf.view_of(), hr.view_of())
+        let max_diff_split = max_abs_diff(hs.view_of(), hr.view_of())
+        std.sys.Stdio.eprintln("qsa_attn_flash B=${b} pos0=${pos0}: max_diff=${max_diff}")
+        std.sys.Stdio.eprintln("qsa_attn_split4 B=${b} pos0=${pos0}: max_diff=${max_diff_split}")
+        assert max_diff < 5e-3
+        assert max_diff_split < 5e-3
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gpu_qsa_attn_timing
+// ---------------------------------------------------------------------------------------------
+
+/// Rust's `rnd` closure of `gpu_qsa_attn_timing`: a hashed pattern in [-1, 1).
+priv fn timing_rnd(i: u64, salt: u32) -> f32 {
+    let x0 = std.u32.wrapping_add(
+        std.u32.wrapping_mul(i.to_u32(), 2654435761),
+        std.u32.wrapping_mul(salt, 40503)
+    )
+    let x1 = std.u32.wrapping_mul(x0 ^ (x0 >> 13), 1274126177)
+    ((x1 ^ (x1 >> 16)) % 2001).to_f32() / 1000.0 - 1.0
+}
+
+/// The buffers the QSA timing loop launches against.
+priv struct QsaTimingBufs {
+    d_q: DevBuf<f32>,
+    d_qg: DevBuf<f32>,
+    d_kc: DevBuf<u16>,
+    d_vc: DevBuf<u16>,
+    d_pos: DevBuf<i32>,
+    d_slot: DevBuf<i32>,
+    d_tbl: DevBuf<i32>,
+    d_out: DevBuf<f32>
+}
+
+/// Median per-call microseconds of `fk_qsa_attn` (or `fk_qsa_attn_split4`) over 7 samples.
+priv fn qsa_time(
+    s: Stream,
+    bufs: QsaTimingBufs,
+    hq: u64,
+    hkv: u64,
+    kv_group_size: u64,
+    pages: u64,
+    b: u64,
+    pos0: u64,
+    iters: u64,
+    split4: bool
+) -> f64 needs { HipRt, abi.KernelsAbi, std.Unsafe } {
+    let p = Vec.filled<i32>(b, 0)
+    let r: u64 = 0
+    while r < b {
+        p[r] = (pos0 + r).to_i32()
+        r += 1
+    }
+    let slots = Vec.filled<i32>(b, 0)
+    DevBuf.upload(bufs.d_pos, p.view_of(), s)
+    DevBuf.upload(bufs.d_slot, slots.view_of(), s)
+    sync(s)
+    let e0 = event_create()
+    defer event_destroy(e0)
+    let e1 = event_create()
+    defer event_destroy(e1)
+    let samples = Vec.filled<f64>(7, 0.0)
+    let si: u64 = 0
+    while si < 7 {
+        event_record(e0, s)
+        let it: u64 = 0
+        while it < iters {
+            if split4 {
+                abi.KernelsAbi.fk_qsa_attn_split4(
+                    s,
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_q.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_qg.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_kc.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_vc.ptr())),
+                    Option.Some(bufs.d_out.ptr()),
+                    hq.to_i32(),
+                    hkv.to_i32(),
+                    0,
+                    0,
+                    kv_group_size.to_i32(),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_pos.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_slot.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_tbl.ptr())),
+                    pages.to_i32(),
+                    b.to_i32()
+                )
+            } else {
+                abi.KernelsAbi.fk_qsa_attn(
+                    s,
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_q.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_qg.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_kc.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_vc.ptr())),
+                    Option.Some(bufs.d_out.ptr()),
+                    hq.to_i32(),
+                    hkv.to_i32(),
+                    0,
+                    0,
+                    kv_group_size.to_i32(),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_pos.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_slot.ptr())),
+                    Option.Some(std.ffi.Ptr.as_const(bufs.d_tbl.ptr())),
+                    pages.to_i32(),
+                    b.to_i32()
+                )
+            }
+            it += 1
+        }
+        event_record(e1, s)
+        samples[si] = event_elapsed_ms(e0, e1).to_f64() * 1000.0 / iters.to_f64()
+        si += 1
+    }
+    samples.sort_by { x, y => f64_total_cmp(x, y) }
+    samples[samples.len() / 2]
+}
+
+test "gpu_qsa_attn_timing" {
+    provide { std.sys.Host, HipRt, abi.KernelsAbi, std.Unsafe } {
+        set_device(0)
+        let s = stream_create()
+        defer stream_destroy(s)
+        let hq: u64 = 8
+        let hkv: u64 = 1
+        let kv_group_size: u64 = 8
+        let max_kv: u64 = 1100
+        let max_b: u64 = 64
+        let q = Vec.filled<f32>(max_b * hq * 256, 0.0)
+        let i: u64 = 0
+        while i < q.len() {
+            q[i] = timing_rnd(i, 1) * 0.6
+            i += 1
+        }
+        let qg = Vec.filled<f32>(max_b * hq * 512, 0.0)
+        let i: u64 = 0
+        while i < qg.len() {
+            qg[i] = timing_rnd(i, 2) * 0.5
+            i += 1
+        }
+        let kc = Vec.filled<u16>(max_kv * hkv * 256, 0)
+        let i: u64 = 0
+        while i < kc.len() {
+            kc[i] = f32_to_f16(timing_rnd(i, 3) * 0.5)
+            i += 1
+        }
+        let vc = Vec.filled<u16>(max_kv * hkv * 256, 0)
+        let i: u64 = 0
+        while i < vc.len() {
+            vc[i] = f32_to_f16(timing_rnd(i, 4) * 0.5)
+            i += 1
+        }
+        let pages = (max_kv + 15) / 16
+        let page_tbl = Vec.filled<i32>(pages, 0)
+        let i: u64 = 0
+        while i < pages {
+            page_tbl[i] = i.to_i32()
+            i += 1
+        }
+        let bufs = QsaTimingBufs {
+            d_q: DevBuf.from_slice(q.view_of(), s),
+            d_qg: DevBuf.from_slice(qg.view_of(), s),
+            d_kc: DevBuf.from_slice(kc.view_of(), s),
+            d_vc: DevBuf.from_slice(vc.view_of(), s),
+            d_pos: DevBuf.new<i32>(max_b),
+            d_slot: DevBuf.new<i32>(max_b),
+            d_tbl: DevBuf.from_slice(page_tbl.view_of(), s),
+            d_out: DevBuf.new<f32>(max_b * hq * 256)
+        }
+        defer DevBuf.close(bufs.d_q)
+        defer DevBuf.close(bufs.d_qg)
+        defer DevBuf.close(bufs.d_kc)
+        defer DevBuf.close(bufs.d_vc)
+        defer DevBuf.close(bufs.d_pos)
+        defer DevBuf.close(bufs.d_slot)
+        defer DevBuf.close(bufs.d_tbl)
+        defer DevBuf.close(bufs.d_out)
+
+        let shapes: [(u64, u64, u64); 7] = [
+            (8, 300, 200), (1, 300, 200), (8, 64, 200), (8, 1024, 200), (8, 0, 200), (44, 0, 200), (64, 300, 100)
+        ]
+        for shape in shapes {
+            let b = shape.0
+            let pos0 = shape.1
+            let iters = shape.2
+            let us = qsa_time(s, bufs, hq, hkv, kv_group_size, pages, b, pos0, iters, false)
+            let us_split = qsa_time(s, bufs, hq, hkv, kv_group_size, pages, b, pos0, iters, true)
+            let kv_len = pos0 + b + 1
+            std.sys.Stdio.eprintln("qsa_attn b=${b} pos0=${pos0} kv_len=${kv_len}: serial=${us} us split4=${us_split} us/call")
+            assert us > 0.0 && us_split > 0.0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// p2p_bf16_push_recv_tp2_tp3_bit_exact
+// ---------------------------------------------------------------------------------------------
+
+/// The bf16 wire's own round-trip pattern: exponents spread wide plus a per-64-element triple
+/// whose sum is order-sensitive (2^24 beside terms small enough to be lost if added after it).
+priv fn bf16_wire_pattern(rank: u64, iter: u64, idx: u64) -> f32 {
+    let m = idx % 64
+    if m == 0 && rank == 0 {
+        return 16_777_216.0
+    }
+    if m == 0 && rank == 1 {
+        return 1.0
+    }
+    if m == 0 && rank == 2 {
+        return 0.5
+    }
+    if m == 1 && rank == 0 {
+        return 1.0
+    }
+    if m == 1 && rank == 1 {
+        return 0.5
+    }
+    if m == 1 && rank == 2 {
+        return 16_777_216.0
+    }
+    test_pattern(rank, iter, idx) * pow2i((idx % 13).to_i32() - 6)
+}
+
+/// One rank's buffers for the bf16 push/recv wire check (Rust's `WireRank`).
+priv struct WireRank {
+    dev: u64,
+    s: Stream,
+    own: DevBuf<f32>,
+    hidden: DevBuf<f32>,
+    inj: DevBuf<f32>,
+    scratch: FinegrainedBuf<u64>,
+    flags: FinegrainedBuf<u64>,
+    push_seq: DevBuf<u32>,
+    recv_seq: DevBuf<u32>,
+    arrival: DevBuf<u32>,
+    row_hash: DevBuf<u32>,
+    err: DevBuf<i32>
+}
+
+priv fn close_wire_rank(move r: WireRank) -> () needs { HipRt } {
+    DevBuf.close(r.own)
+    DevBuf.close(r.hidden)
+    DevBuf.close(r.inj)
+    FinegrainedBuf.close(r.scratch)
+    FinegrainedBuf.close(r.flags)
+    DevBuf.close(r.push_seq)
+    DevBuf.close(r.recv_seq)
+    DevBuf.close(r.arrival)
+    DevBuf.close(r.row_hash)
+    DevBuf.close(r.err)
+}
+
+/// Rust's `verify_p2p_bf16_tp`: 12 iterations of `fk_p2p_push_bf16` + `fk_p2p_recv_bf16`.
+priv fn verify_p2p_bf16_tp(devs: [u64]) -> () needs { HipRt, abi.KernelsAbi, std.Unsafe } fails { HipError } {
+    let tp = devs.len()
+    enable_peer_mesh(devs)?
+    let ranks: Vec<WireRank> = []
+    for dev in devs {
+        set_device(dev)
+        let s = stream_create()
+        let w = WireRank {
+            dev: dev,
+            s: s,
+            own: DevBuf.zeroed<f32>(P2P_TEST_MAX_B * P2P_TEST_MAX_H, s),
+            hidden: DevBuf.zeroed<f32>(4 * P2P_TEST_MAX_B * P2P_TEST_MAX_H, s),
+            inj: DevBuf.zeroed<f32>(P2P_TEST_MAX_B * 4, s),
+            scratch: FinegrainedBuf.zeroed<u64>(2 * tp * P2P_TEST_MAX_B * (P2P_TEST_MAX_H / 4), s),
+            flags: FinegrainedBuf.zeroed<u64>(2 * tp * P2P_TEST_MAX_B, s),
+            push_seq: DevBuf.zeroed<u32>(1, s),
+            recv_seq: DevBuf.zeroed<u32>(P2P_TEST_MAX_B, s),
+            arrival: DevBuf.zeroed<u32>(1, s),
+            row_hash: DevBuf.zeroed<u32>(2 * P2P_TEST_MAX_B, s),
+            err: DevBuf.zeroed<i32>(1, s)
+        }
+        sync(s)
+        ranks.push(w)
+    }
+
+    let scr_ptrs: Vec<std.ffi.MutPtr<u64>> = []
+    let flg_ptrs: Vec<std.ffi.MutPtr<u64>> = []
+    for w in ranks {
+        scr_ptrs.push(w.scratch.ptr())
+        flg_ptrs.push(w.flags.ptr())
+    }
+    let peer_scratch: Vec<[std.ffi.MutPtr<u64>; 2]> = []
+    let peer_flags: Vec<[std.ffi.MutPtr<u64>; 2]> = []
+    let i: u64 = 0
+    while i < tp {
+        let sc: [std.ffi.MutPtr<u64>; 2] = [std.ffi.MutPtr.null<u64>(), std.ffi.MutPtr.null<u64>()]
+        let fl: [std.ffi.MutPtr<u64>; 2] = [std.ffi.MutPtr.null<u64>(), std.ffi.MutPtr.null<u64>()]
+        let slot: u64 = 0
+        let peer: u64 = 0
+        while peer < tp {
+            if peer != i {
+                sc[slot] = scr_ptrs[peer]
+                fl[slot] = flg_ptrs[peer]
+                slot += 1
+            }
+            peer += 1
+        }
+        peer_scratch.push(sc)
+        peer_flags.push(fl)
+        i += 1
+    }
+
+    let shapes: [(u64, u64, i32); 5] = [(1, 2048, 0), (8, 2048, 1), (16, 2560, 0), (2, 2560, 1), (64, 2048, 0)]
+    let none_c_u32: Option<std.ffi.Ptr<u32>> = .None
+    let none_c_f32: Option<std.ffi.Ptr<f32>> = .None
+
+    let iter: u64 = 0
+    while iter < 12 {
+        let shape = shapes[iter % 5]
+        let b = shape.0
+        let h = shape.1
+        let inject = shape.2
+        let n = b * h
+        let out_len = if inject == 1 { 4 * n } else { n }
+
+        // One iteration is one forward: the engine clears the wire, both seq counters and the
+        // row-hash state before every bf16 forward, so a receiver cannot accept a stale flag.
+        for w in ranks {
+            set_device(w.dev)
+            FinegrainedBuf.zero(w.flags, w.s)
+            FinegrainedBuf.zero(w.scratch, w.s)
+            DevBuf.zero(w.push_seq, w.s)
+            DevBuf.zero(w.recv_seq, w.s)
+            DevBuf.zero(w.arrival, w.s)
+            DevBuf.zero(w.row_hash, w.s)
+            sync(w.s)
+        }
+
+        let host_own: Vec<Vec<f32>> = []
+        let rank_i: u64 = 0
+        while rank_i < tp {
+            let own_row = Vec.filled<f32>(n, 0.0)
+            let idx: u64 = 0
+            while idx < n {
+                own_row[idx] = bf16_wire_pattern(rank_i, iter, idx)
+                idx += 1
+            }
+            host_own.push(own_row)
+            rank_i += 1
+        }
+        let host_h4 = Vec.filled<f32>(out_len, 0.0)
+        fill_pattern(mut host_h4, 9, iter, 1.0)
+        let host_inj = Vec.filled<f32>(b * 4, 0.0)
+        let idx: u64 = 0
+        while idx < b * 4 {
+            host_inj[idx] = -0.75 + 0.35 * (idx % 7).to_f32()
+            idx += 1
+        }
+
+        let i: u64 = 0
+        while i < tp {
+            set_device(ranks[i].dev)
+            DevBuf.upload(ranks[i].own, host_own[i].view_of(), ranks[i].s)
+            DevBuf.upload(ranks[i].hidden, host_h4.view_of(), ranks[i].s)
+            DevBuf.upload(ranks[i].inj, host_inj.view_of(), ranks[i].s)
+            sync(ranks[i].s)
+            i += 1
+        }
+
+        let i: u64 = 0
+        while i < tp {
+            set_device(ranks[i].dev)
+            abi.KernelsAbi.fk_p2p_push_bf16(
+                ranks[i].s,
+                Option.Some(ranks[i].own.ptr()),
+                none_c_u32,
+                0,
+                Option.Some(ranks[i].push_seq.ptr()),
+                Option.Some(ranks[i].arrival.ptr()),
+                Option.Some(ranks[i].row_hash.ptr()),
+                opt_ptr(peer_scratch[i][0]),
+                opt_ptr(peer_flags[i][0]),
+                opt_ptr(peer_scratch[i][1]),
+                opt_ptr(peer_flags[i][1]),
+                h.to_i32(),
+                b.to_i32(),
+                i.to_i32(),
+                tp.to_i32()
+            )
+            i += 1
+        }
+        let i: u64 = 0
+        while i < tp {
+            set_device(ranks[i].dev)
+            let inj_ptr: Option<std.ffi.Ptr<f32>> = if inject == 1 {
+                Option.Some(std.ffi.Ptr.as_const(ranks[i].inj.ptr()))
+            } else {
+                none_c_f32
+            }
+            abi.KernelsAbi.fk_p2p_recv_bf16(
+                ranks[i].s,
+                Option.Some(std.ffi.Ptr.as_const(ranks[i].own.ptr())),
+                Option.Some(ranks[i].hidden.ptr()),
+                inj_ptr,
+                Option.Some(std.ffi.Ptr.as_const(ranks[i].scratch.ptr())),
+                Option.Some(std.ffi.Ptr.as_const(ranks[i].flags.ptr())),
+                Option.Some(ranks[i].recv_seq.ptr()),
+                h.to_i32(),
+                b.to_i32(),
+                i.to_i32(),
+                tp.to_i32(),
+                inject,
+                P2P_DEFAULT_SPIN,
+                Option.Some(ranks[i].err.ptr())
+            )
+            i += 1
+        }
+
+        let rank_results: Vec<Vec<u32>> = []
+        let ri: u64 = 0
+        while ri < tp {
+            set_device(ranks[ri].dev)
+            let got_err = Vec.filled<i32>(1, 0)
+            DevBuf.download(ranks[ri].err, mut got_err.view_of_mut(), ranks[ri].s)
+            let bits = download_bits(ranks[ri].hidden, out_len, ranks[ri].s)
+            sync(ranks[ri].s)
+            assert got_err[0] == 0
+            rank_results.push(bits)
+            ri += 1
+        }
+
+        let rank: u64 = 1
+        while rank < tp {
+            assert rank_results[rank] == rank_results[0]
+            rank += 1
+        }
+
+        let expected = Vec.filled<f32>(out_len, 0.0)
+        let row: u64 = 0
+        while row < b {
+            let d: u64 = 0
+            while d < h {
+                let at = row * h + d
+                let sum = bf16_roundtrip(host_own[0][at])
+                let r2: u64 = 1
+                while r2 < tp {
+                    sum += bf16_roundtrip(host_own[r2][at])
+                    r2 += 1
+                }
+                if inject == 1 {
+                    let st: u64 = 0
+                    while st < 4 {
+                        let w = 2.0 / (1.0 + std.f32.exp(-host_inj[row * 4 + st]))
+                        let target = row * 4 * h + st * h + d
+                        expected[target] = host_h4[target] + sum * w
+                        st += 1
+                    }
+                } else {
+                    expected[at] = host_h4[at] + sum
+                }
+                d += 1
+            }
+            row += 1
+        }
+
+        let idx: u64 = 0
+        while idx < out_len {
+            let got = std.f32.from_bits(rank_results[0][idx])
+            let exp_v = expected[idx]
+            if inject == 1 {
+                // The inject write is `cur += sum * w`, which the compiler contracts into an FMA;
+                // the host expression rounds the product first. Rank agreement is exact (asserted
+                // above), the host value is the uncontracted reference.
+                let tol = 1e-5 * std.f32.max(std.f32.abs(exp_v), 1.0)
+                assert std.f32.abs(got - exp_v) <= tol
+            } else {
+                assert rank_results[0][idx] == std.f32.to_bits(exp_v)
+            }
+            idx += 1
+        }
+        iter += 1
+    }
+
+    let i: u64 = 0
+    while i < tp {
+        set_device(ranks[i].dev)
+        let got_err = Vec.filled<i32>(1, 0)
+        DevBuf.download(ranks[i].err, mut got_err.view_of_mut(), ranks[i].s)
+        sync(ranks[i].s)
+        assert got_err[0] == 0
+        i += 1
+    }
+
+    let streams: Vec<(u64, Stream)> = []
+    for w in ranks {
+        streams.push((w.dev, w.s))
+    }
+    for w in move ranks {
+        close_wire_rank(move w)
+    }
+    for item in streams {
+        set_device(item.0)
+        stream_destroy(item.1)
+    }
+}
+
+test "p2p_bf16_push_recv_tp2_tp3_bit_exact" {
+    provide { HipRt, abi.KernelsAbi, std.Unsafe } {
+        let n_dev = init()
+        if n_dev < 2 {
+            return
+        }
+        verify_p2p_bf16_tp([0, 1])?
+        if n_dev >= 3 {
+            verify_p2p_bf16_tp([0, 1, 2])?
+        }
+    }
+}

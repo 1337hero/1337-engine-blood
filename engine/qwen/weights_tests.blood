@@ -1,0 +1,1962 @@
+namespace engine.qwen.weights
+
+// Tests ported from `src/qwen/weights/{mod,plain8,mtp}.rs`, plus the device-phase model
+// loads and Rust-reference fingerprint checks.
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the ported unit tests.
+// ---------------------------------------------------------------------------
+
+priv fn rec_with_shape(shape: [u64]) -> engine.fitq.TensorRec {
+    let shape_v: Vec<u64> = []
+    let i: u64 = 0
+    while i < shape.len() {
+        shape_v.push(shape[i])
+        i += 1
+    }
+    engine.fitq.TensorRec {
+        name: "t"
+        layer: 0
+        role: "weight"
+        shape: shape_v
+        kind: engine.fitq.RecordKind.Exact {
+            dtype: "BF16"
+            data: engine.fitq.Span { offset: 0, len: 0 }
+        }
+    }
+}
+
+test "tiled_pack_rejects_unaligned_shapes" {
+    let a = Vec.filled<u8>(15 * 32, 0)
+    let r1 = try pack_plain8_tiled(a.view_of(), 15, 32)
+    assert r1.is_err()
+    let b = Vec.filled<u8>(16 * 30, 0)
+    let r2 = try pack_plain8_tiled(b.view_of(), 16, 30)
+    assert r2.is_err()
+    let c = Vec.filled<u8>(16 * 32, 0)
+    let ok = pack_plain8_tiled(c.view_of(), 16, 32)?
+    assert ok.len() == 16 * 32
+}
+
+test "rank3_records_flatten_to_rows_and_cols" {
+    let rec = rec_with_shape([8192u64, 1, 4])
+    check_2d(rec, "conv1d", 6144, 4)?
+    let bad = try check_2d(rec, "conv1d", 8193, 4)
+    assert bad.is_err()
+    let (rows, cols) = shape2(rec, "conv1d")?
+    assert rows == 8192 && cols == 4
+}
+
+test "rank1_records_read_as_single_column" {
+    let rec = rec_with_shape([32u64])
+    let (rows, cols) = shape2(rec, "A_log")?
+    assert rows == 32 && cols == 1
+    check_2d(rec, "A_log", 16, 1)?
+    let bad = try check_2d(rec, "A_log", 16, 4)
+    assert bad.is_err()
+}
+
+test "shape_guards_reject_short_records" {
+    let rec = rec_with_shape([128u64, 2048])
+    check_2d(rec, "t", 128, 2048)?
+    let r1 = try check_2d(rec, "t", 129, 2048)
+    assert r1.is_err()
+    let r2 = try check_2d(rec, "t", 128, 1024)
+    assert r2.is_err()
+    let empty_cols = rec_with_shape([2048u64, 0])
+    let s1 = try shape2(empty_cols, "t")
+    assert s1.is_ok()
+    let no_shape = rec_with_shape(Vec.new<u64>())
+    let s2 = try shape2(no_shape, "t")
+    assert s2.is_err()
+}
+
+test "slices_report_instead_of_panicking" {
+    let v: Vec<u16> = [1, 2, 3]
+    let ok = try slice_range(v.view_of(), 0, 3, "t", "rows")
+    assert ok.is_ok()
+    let err = match try slice_range(v.view_of(), 1, 4, "t", "rows") {
+        .Err(e) => e.format()
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+    assert err.contains("record holds 3")
+}
+
+test "concat_compatibility_splits_onesided_v_proj" {
+    let k = engine.fitq.RecordKind.Plain8 {
+        rot_in: 1024
+        rot_out: 128
+        sign_in: .Some("s0")
+        s_row: engine.fitq.Span { offset: 0, len: 2048 }
+        u8_part: engine.fitq.Span { offset: 0, len: 1024 * 5120 }
+        out_signs: .Some(engine.fitq.Span { offset: 0, len: 128 })
+    }
+    let v_onesided = engine.fitq.RecordKind.Plain8 {
+        rot_in: 1024
+        rot_out: 1
+        sign_in: .Some("s0")
+        s_row: engine.fitq.Span { offset: 0, len: 2048 }
+        u8_part: engine.fitq.Span { offset: 0, len: 1024 * 5120 }
+        out_signs: .None
+    }
+    let k_same = k.clone()
+    assert can_concat_kinds(k, k_same)
+    assert !can_concat_kinds(k, v_onesided)
+}
+
+test "packed_stream_row_and_col_slicing" {
+    // 32 rows (2 row tiles), 64 cols (4 col tiles), code_w = 2 => 2 * 4 * 2 = 16 u32s.
+    let streams: Vec<u32> = []
+    let n: u64 = 16
+    let i: u64 = 0
+    while i < n {
+        streams.push(i.to_u32())
+        i += 1
+    }
+    let row_ranges: [(u64, u64)] = [(16, 32)]
+    let row1 = packed_streams_row_slice(streams.view_of(), 32, 64, 2, row_ranges, "t")?
+    assert row1.len() == 8
+    let j: u64 = 0
+    while j < 8 {
+        assert row1[j] == (8 + j).to_u32()
+        j += 1
+    }
+    let col_mid = packed_streams_col_slice(streams.view_of(), 32, 64, 2, 16, 48, "t")?
+    let exp: [u32; 8] = [2, 3, 4, 5, 10, 11, 12, 13]
+    assert col_mid.len() == 8
+    let k: u64 = 0
+    while k < 8 {
+        assert col_mid[k] == exp[k]
+        k += 1
+    }
+}
+
+test "row_cut_align_covers_the_rotation_group" {
+    // out_signs indexes 32-row groups, but fk_had_out128 rotates 128-row groups,
+    // so a rot_out=128 tensor needs 128-aligned cuts, not 32.
+    assert row_cut_align(128, true) == 128
+    assert row_cut_align(128, false) == 128
+    assert row_cut_align(1, true) == 32
+    assert row_cut_align(1, false) == 16
+
+    // A 32-aligned cut that is not 128-aligned is rejected for rot_out=128...
+    let rot: [(u64, u64)] = [(32, 160)]
+    assert (try validate_row_ranges("rot", rot, 512, row_cut_align(128, true))).is_err()
+    // ...but accepted for an unrotated tensor.
+    assert (try validate_row_ranges("flat", rot, 512, row_cut_align(1, true))).is_ok()
+    let ok: [(u64, u64)] = [(128, 256)]
+    assert (try validate_row_ranges("ok", ok, 512, row_cut_align(128, true))).is_ok()
+}
+
+test "span_len_reports_overflow_instead_of_wrapping" {
+    assert span_len("ok", "s_row", 128, 2)? == 256
+    let huge = std.u64.MAX / 2 + 1
+    let res = try span_len("huge", "s_row", huge, 2)
+    assert res.is_err()
+}
+
+test "validate_quant_rot_rejects_bad_params" {
+    assert (try validate_quant_rot("ok", 128, 5120, 1024, 128, true)).is_ok()
+    assert (try validate_quant_rot("onesided", 128, 5120, 1024, 1, false)).is_ok()
+    assert (try validate_quant_rot("no_os", 128, 5120, 1024, 128, false)).is_err()
+    assert (try validate_quant_rot("bad_rot_in", 128, 5120, 2048, 128, true)).is_err()
+    assert (try validate_quant_rot("huge_unrot", 128, 17408, 1, 1, false)).is_err()
+    assert (try validate_quant_rot("os_unaligned", 48, 5120, 1024, 1, true)).is_err()
+    assert (try validate_quant_rot("os_aligned", 64, 5120, 1024, 1, true)).is_ok()
+}
+
+test "real_mtp_projections_pass_the_quant_rotation_rules" {
+    assert (try validate_quant_rot("mtp.fc.weight", 5120, 10240, 2048, 128, true)).is_ok()
+    assert (try validate_quant_rot(
+        "mtp.layers.0.self_attn.q_proj.weight"
+        12288
+        5120
+        1024
+        128
+        true
+    )).is_ok()
+    assert (try validate_quant_rot(
+        "mtp.layers.0.mlp.gate_proj.weight"
+        17408
+        5120
+        1024
+        128
+        true
+    )).is_ok()
+    assert (try validate_quant_rot(
+        "mtp.layers.0.mlp.down_proj.weight"
+        5120
+        17408
+        128
+        128
+        true
+    )).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// MTP validation fixtures (Rust `mtp::tests::build_mtp_header`).
+// ---------------------------------------------------------------------------
+
+priv const TINY_HIDDEN: u64 = 128
+priv const TINY_HEADS: u64 = 2
+priv const TINY_KV_HEADS: u64 = 1
+priv const TINY_HEAD_DIM: u64 = 256
+priv const TINY_INTER: u64 = 128
+priv const TINY_CONFIG_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv const TINY_CONFIG: str = r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","hidden_size":128,"num_hidden_layers":1,"vocab_size":256,"linear_num_key_heads":1,"linear_num_value_heads":1,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":256,"intermediate_size":128,"layer_types":["full_attention"],"rope_parameters":{"rope_theta":10000000.0,"partial_rotary_factor":0.25}}}"#
+
+priv fn anchor(model_type: str, config_sha256: str) -> engine.qwen.geom.TargetAnchor {
+    engine.qwen.geom.TargetAnchor {
+        model_type: model_type.clone()
+        config_sha256: config_sha256.clone()
+    }
+}
+
+priv fn tiny_geom(
+    target_anchor: Option<engine.qwen.geom.TargetAnchor>,
+) -> engine.qwen.geom.QwenGeom fails { std.json.Bad, engine.qwen.geom.GeomError } {
+    let cfg = std.json.Value.parse(TINY_CONFIG)?
+    let geom = engine.qwen.geom.QwenGeom.from_config(cfg, engine.qwen.geom.PlePlacement.Vram)?
+    geom.target_anchor = target_anchor.clone()
+    geom
+}
+
+priv fn jarr(xs: [u64]) -> str {
+    let out = "["
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push_u64(xs[i])
+    }
+    out.push("]")
+    out
+}
+
+priv struct MtpFixture {
+    payload_len: u64
+    entries: Vec<str>
+}
+
+priv fn mtp_fixture_new() -> MtpFixture {
+    MtpFixture { payload_len: 0, entries: Vec.new<str>() }
+}
+
+priv fn mtp_fixture_blob(mut f: MtpFixture, bytes: u64) -> (u64, u64) {
+    let rem = f.payload_len % 64
+    if rem != 0 {
+        f.payload_len += 64 - rem
+    }
+    let off = f.payload_len
+    f.payload_len += bytes
+    (off, bytes)
+}
+
+priv fn mtp_fixture_exact(mut f: MtpFixture, name: str, shape: [u64]) {
+    let elems: u64 = 1
+    for n in shape {
+        elems = elems * n
+    }
+    let (off, len) = mtp_fixture_blob(mut f, elems * 2)
+    f.entries.push("\"$name\":{\"kind\":\"exact\",\"dtype\":\"BF16\",\"layer\":-1,\"role\":\"mtp\",\"shape\":${jarr(shape)},\"parts\":{\"data\":[$off,$len]}}")
+}
+
+priv fn mtp_fixture_signs(mut f: MtpFixture, name: str, n: u64, block: u64) {
+    let (off, len) = mtp_fixture_blob(mut f, (n / 32) * 4)
+    f.entries.push("\"$name\":{\"kind\":\"signs\",\"n\":$n,\"block\":$block,\"layer\":-1,\"role\":\"signs\",\"shape\":[$n],\"parts\":{\"bits\":[$off,$len]}}")
+}
+
+priv fn mtp_fixture_packed(
+    mut f: MtpFixture,
+    name: str,
+    rows: u64,
+    cols: u64,
+    rot_in: u64,
+    sign_in: str,
+    shape: [u64],
+) {
+    let (os_off, os_len) = mtp_fixture_blob(mut f, (rows / 32) * 4)
+    let (sr_off, sr_len) = mtp_fixture_blob(mut f, rows * 2)
+    let (st_off, st_len) = mtp_fixture_blob(mut f, (rows / 16) * (cols / 16) * 32 * 4)
+    f.entries.push("\"$name\":{\"kind\":\"packed\",\"code\":\"t4\",\"unit\":0.1,\"rot_in\":$rot_in,\"rot_out\":128,\"sign_in\":\"$sign_in\",\"layer\":-1,\"role\":\"mtp\",\"shape\":${jarr(shape)},\"parts\":{\"out_signs\":[$os_off,$os_len],\"s_row\":[$sr_off,$sr_len],\"streams\":[$st_off,$st_len]}}")
+}
+
+priv struct MtpMutation {
+    omit: Option<str>
+    shape_name: Option<str>
+    shape_value: [u64; 2]
+    rot_name: Option<str>
+    rot_value: u64
+}
+
+priv fn no_mutation() -> MtpMutation {
+    MtpMutation {
+        omit: .None
+        shape_name: .None
+        shape_value: [0, 0]
+        rot_name: .None
+        rot_value: 0
+    }
+}
+
+priv fn opt_name_eq(o: Option<str>, name: str) -> bool {
+    match o {
+        .Some(s) => s == name
+        .None => false
+    }
+}
+
+priv fn build_mtp_header(
+    declared: engine.qwen.geom.TargetAnchor,
+    mutation: MtpMutation,
+) -> (str, u64) {
+    let f = mtp_fixture_new()
+
+    // signs
+    if !opt_name_eq(mutation.omit, "MTP.in.fc") {
+        mtp_fixture_signs(mut f, "MTP.in.fc", 2 * TINY_HIDDEN, 2048)
+    }
+    if !opt_name_eq(mutation.omit, "MTP.in.layers.0.self_attn.q_proj") {
+        mtp_fixture_signs(mut f, "MTP.in.layers.0.self_attn.q_proj", TINY_HIDDEN, 1024)
+    }
+    if !opt_name_eq(mutation.omit, "MTP.in.layers.0.self_attn.o_proj") {
+        mtp_fixture_signs(
+            mut f
+            "MTP.in.layers.0.self_attn.o_proj"
+            TINY_HEADS * TINY_HEAD_DIM
+            128
+        )
+    }
+    if !opt_name_eq(mutation.omit, "MTP.in.layers.0.mlp.gate_proj") {
+        mtp_fixture_signs(mut f, "MTP.in.layers.0.mlp.gate_proj", TINY_HIDDEN, 1024)
+    }
+    if !opt_name_eq(mutation.omit, "MTP.in.layers.0.mlp.down_proj") {
+        mtp_fixture_signs(mut f, "MTP.in.layers.0.mlp.down_proj", TINY_INTER, 128)
+    }
+
+    // exact tensors
+    let exact_names: [str; 7] = [
+        "mtp.pre_fc_norm_embedding.weight"
+        "mtp.pre_fc_norm_hidden.weight"
+        "mtp.layers.0.input_layernorm.weight"
+        "mtp.layers.0.post_attention_layernorm.weight"
+        "mtp.layers.0.self_attn.q_norm.weight"
+        "mtp.layers.0.self_attn.k_norm.weight"
+        "mtp.norm.weight"
+    ]
+    let exact_shapes: [[u64; 1]; 7] = [
+        [TINY_HIDDEN]
+        [TINY_HIDDEN]
+        [TINY_HIDDEN]
+        [TINY_HIDDEN]
+        [TINY_HEAD_DIM]
+        [TINY_HEAD_DIM]
+        [TINY_HIDDEN]
+    ]
+    let ei: u64 = 0
+    while ei < 7 {
+        let nm = exact_names[ei]
+        if !opt_name_eq(mutation.omit, nm) {
+            mtp_fixture_exact(mut f, nm, exact_shapes[ei])
+        }
+        ei += 1
+    }
+
+    // packed projections
+    mtp_add_packed(
+        mut f
+        MTP_PROBE
+        TINY_HIDDEN
+        2 * TINY_HIDDEN
+        256
+        "MTP.in.fc"
+        [TINY_HIDDEN, 2 * TINY_HIDDEN]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.self_attn.q_proj.weight"
+        TINY_HEADS * 2 * TINY_HEAD_DIM
+        TINY_HIDDEN
+        128
+        "MTP.in.layers.0.self_attn.q_proj"
+        [TINY_HEADS * 2 * TINY_HEAD_DIM, TINY_HIDDEN]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.self_attn.k_proj.weight"
+        TINY_KV_HEADS * TINY_HEAD_DIM
+        TINY_HIDDEN
+        128
+        "MTP.in.layers.0.self_attn.q_proj"
+        [TINY_KV_HEADS * TINY_HEAD_DIM, TINY_HIDDEN]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.self_attn.v_proj.weight"
+        TINY_KV_HEADS * TINY_HEAD_DIM
+        TINY_HIDDEN
+        128
+        "MTP.in.layers.0.self_attn.q_proj"
+        [TINY_KV_HEADS * TINY_HEAD_DIM, TINY_HIDDEN]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.self_attn.o_proj.weight"
+        TINY_HIDDEN
+        TINY_HEADS * TINY_HEAD_DIM
+        128
+        "MTP.in.layers.0.self_attn.o_proj"
+        [TINY_HIDDEN, TINY_HEADS * TINY_HEAD_DIM]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.mlp.gate_proj.weight"
+        TINY_INTER
+        TINY_HIDDEN
+        128
+        "MTP.in.layers.0.mlp.gate_proj"
+        [TINY_INTER, TINY_HIDDEN]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.mlp.up_proj.weight"
+        TINY_INTER
+        TINY_HIDDEN
+        128
+        "MTP.in.layers.0.mlp.gate_proj"
+        [TINY_INTER, TINY_HIDDEN]
+        mutation
+    )
+    mtp_add_packed(
+        mut f
+        "mtp.layers.0.mlp.down_proj.weight"
+        TINY_HIDDEN
+        TINY_INTER
+        128
+        "MTP.in.layers.0.mlp.down_proj"
+        [TINY_HIDDEN, TINY_INTER]
+        mutation
+    )
+
+    let tensors = "{"
+    let ti: u64 = 0
+    while ti < f.entries.len() {
+        if ti > 0 {
+            tensors.push(",")
+        }
+        tensors.push(f.entries[ti])
+        ti += 1
+    }
+    tensors.push("}")
+    let meta = "{\"model\":{\"model_type\":\"${declared.model_type}\",\"config_sha256\":\"${declared.config_sha256}\"}}"
+    let header = "{\"format\":\"FITQ\",\"version\":1,\"meta\":$meta,\"tensors\":$tensors}"
+    (header, f.payload_len)
+}
+
+priv fn mtp_add_packed(
+    mut f: MtpFixture,
+    name: str,
+    rows: u64,
+    cols: u64,
+    rot_in: u64,
+    sign_in: str,
+    shape: [u64; 2],
+    mutation: MtpMutation,
+) {
+    if opt_name_eq(mutation.omit, name) {
+        return
+    }
+    let rot = if opt_name_eq(mutation.rot_name, name) {
+        mutation.rot_value
+    } else {
+        rot_in
+    }
+    let sh: [u64; 2] = shape
+    if opt_name_eq(mutation.shape_name, name) {
+        sh = mutation.shape_value
+    }
+    mtp_fixture_packed(mut f, name, rows, cols, rot, sign_in, sh)
+}
+
+priv fn fixture_file_bytes(header: str, payload_len: u64) -> Vec<u8> {
+    let total_used = 16 + header.len()
+    let rem = total_used % 64
+    let padded_total = if rem == 0 { total_used } else { total_used + (64 - rem) }
+    let padded_len = padded_total - 16
+    let hdr = header.clone()
+    while hdr.len() < padded_len {
+        hdr.push(" ")
+    }
+    let out = std.bytes.Bytes.with_capacity(padded_total + payload_len)
+    out.push_str("FITQ")
+    out.push_u32_le(1)
+    out.push_u64_le(padded_len)
+    out.push_str(hdr)
+    let zeros = Vec.filled<u8>(payload_len, 0)
+    out.push_bytes(zeros.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_open_fixture(
+    path: str,
+    header: str,
+    payload_len: u64,
+) -> engine.fitq.Fitq
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, engine.fitq.FitqError } {
+    let bytes = fixture_file_bytes(header, payload_len)
+    std.sys.Fs.write(path, bytes)?
+    engine.fitq.Fitq.open(path)?
+}
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+test "validates_a_complete_builtin_mtp_block" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-valid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let target = anchor("qwen3_5", TINY_CONFIG_SHA)
+        let (header, payload_len) = build_mtp_header(target, no_mutation())
+        let fq = write_open_fixture(path, header, payload_len)?
+        assert fitq_has(fq, MTP_PROBE)
+        let geom = tiny_geom(.Some(target.clone()))?
+        let res = validate_mtp(fq, geom)?
+        assert res.is_some()
+    }
+}
+
+test "skips_checkpoints_without_mtp_tensors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-none")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let header = "{\"format\":\"FITQ\",\"version\":1,\"meta\":{},\"tensors\":{}}"
+        let fq = write_open_fixture(path, header, 0)?
+        let geom = tiny_geom(.None)?
+        let res = validate_mtp(fq, geom)?
+        assert res.is_none()
+    }
+}
+
+test "rejects_a_checkpoint_with_only_part_of_the_mtp_block" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-partial")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let target = anchor("qwen3_5", TINY_CONFIG_SHA)
+        let m = no_mutation()
+        m.omit = .Some(MTP_PROBE.clone())
+        let (header, payload_len) = build_mtp_header(target, m)
+        let fq = write_open_fixture(path, header, payload_len)?
+        let geom = tiny_geom(.Some(target.clone()))?
+        match try validate_mtp(fq, geom) {
+            .Err(e) => assert e.format().contains(MTP_PROBE)
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "rejects_an_mtp_block_missing_one_tensor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let target = anchor("qwen3_5", TINY_CONFIG_SHA)
+        let missing = "mtp.layers.0.self_attn.k_proj.weight"
+        let m = no_mutation()
+        m.omit = .Some(missing.clone())
+        let (header, payload_len) = build_mtp_header(target, m)
+        let fq = write_open_fixture(path, header, payload_len)?
+        let geom = tiny_geom(.Some(target.clone()))?
+        match try validate_mtp(fq, geom) {
+            .Err(e) => assert e.format().contains(missing)
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "rejects_an_mtp_block_with_a_wrong_shape" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-shape")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let target = anchor("qwen3_5", TINY_CONFIG_SHA)
+        let bad = "mtp.layers.0.mlp.up_proj.weight"
+        let m = no_mutation()
+        m.shape_name = .Some(bad.clone())
+        m.shape_value = [TINY_INTER, 2 * TINY_HIDDEN]
+        let (header, payload_len) = build_mtp_header(target, m)
+        let fq = write_open_fixture(path, header, payload_len)?
+        let geom = tiny_geom(.Some(target.clone()))?
+        match try validate_mtp(fq, geom) {
+            .Err(e) => {
+                let message = e.format()
+                assert message.contains(bad)
+                assert message.contains("[128, 128]")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "rejects_an_mtp_projection_whose_rotation_does_not_fit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-rot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let target = anchor("qwen3_5", TINY_CONFIG_SHA)
+        let bad = "mtp.layers.0.mlp.gate_proj.weight"
+        let m = no_mutation()
+        m.rot_name = .Some(bad.clone())
+        m.rot_value = 8192
+        let (header, payload_len) = build_mtp_header(target, m)
+        let fq = write_open_fixture(path, header, payload_len)?
+        let geom = tiny_geom(.Some(target.clone()))?
+        match try validate_mtp(fq, geom) {
+            .Err(e) => {
+                let message = e.format()
+                assert message.contains(bad)
+                assert message.contains("rot_in")
+            }
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "rejects_an_mtp_block_anchored_to_another_checkpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mtp-anchor")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a.fitq")?
+        let declared = anchor("qwen3_5", TINY_CONFIG_SHA)
+        let (header, payload_len) = build_mtp_header(declared, no_mutation())
+        let fq = write_open_fixture(path, header, payload_len)?
+
+        let other_sha_str = repeated("f", 64)
+        let other_sha = anchor("qwen3_5", other_sha_str)
+        let geom1 = tiny_geom(.Some(other_sha))?
+        match try validate_mtp(fq, geom1) {
+            .Err(e) => {
+                let message = e.format()
+                assert message.contains(TINY_CONFIG_SHA)
+                assert message.contains(other_sha_str)
+            }
+            .Ok(_) => assert false
+        }
+
+        let other_type = anchor("qwen4_moe", TINY_CONFIG_SHA)
+        let geom2 = tiny_geom(.Some(other_type))?
+        match try validate_mtp(fq, geom2) {
+            .Err(e) => {
+                let message = e.format()
+                assert message.contains("qwen3_5")
+                assert message.contains("qwen4_moe")
+            }
+            .Ok(_) => assert false
+        }
+
+        let geom3 = tiny_geom(.None)?
+        match try validate_mtp(fq, geom3) {
+            .Err(e) => assert e.format().contains("anchor")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "qwen38_27b_mtp_header_validates" {
+    provide { std.sys.Host } {
+        let dir = match engine.testsupport.fixture_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => {
+                std.sys.Stdio.eprintln("skipping: set QWEN38_MODEL_DIR to the Qwen3.8-27B-FITQ directory")
+                return
+            }
+        }
+        let model = std.path.join(dir, "model.fitq")
+        match try std.sys.Fs.exists(model) {
+            .Ok(b) => if !b {
+                return
+            }
+            .Err(_) => return
+        }
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        let res = validate_mtp(fq, geom)?
+        assert res.is_some()
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen38_27b_builtin_mtp_block_loads" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let dir = match engine.testsupport.fixture_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => {
+                std.sys.Stdio.eprintln("skipping: set QWEN38_MODEL_DIR to the Qwen3.8-27B-FITQ directory")
+                return
+            }
+        }
+        let model = std.path.join(dir, "model.fitq")
+        match try std.sys.Fs.exists(model) {
+            .Ok(b) => if !b {
+                return
+            }
+            .Err(_) => return
+        }
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        assert (validate_mtp(fq, geom)?).is_some()
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        let n_dev = engine.hip.init()
+        assert n_dev >= 1
+        engine.hip.set_device(0)
+        let s = engine.hip.stream_create()
+        defer engine.hip.stream_destroy(s)
+        let plan = engine.qwen.geom.ShardPlan.new(geom, 1, 0)?
+        let block_opt = load_mtp_block(fq, geom, plan, s)?
+        assert block_opt.is_some()
+        let block = match block_opt {
+            .Some(b) => b
+            .None => return
+        }
+        defer MtpBlock.close(move block)
+        assert block.fc.rows() == geom.hidden
+        assert block.layer.attn.q_proj.rows() == plan.hq_local * 2 * geom.head_dim
+        assert block.layer.mlp.inter_local == plan.dense_inter_len()
+        engine.hip.sync(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device-phase differential fingerprints (mirrors the Rust harness in
+// `/tmp/rust-harness/src/qwen/weights/fingerprint.rs`).
+// ---------------------------------------------------------------------------
+
+priv const FPB_OFFSET: u64 = 0xcbf29ce484222325
+priv const FPB_PRIME: u64 = 0x100000001b3
+priv const FPB_TAKE_U8: u64 = 1024
+priv const FPB_TAKE_U16: u64 = 256
+priv const FPB_TAKE_U32: u64 = 256
+priv const FPB_TAKE_U64: u64 = 64
+
+priv fn fpb_byte(h: u64, b: u8) -> u64 {
+    std.u64.wrapping_mul(h ^ b.to_u64(), FPB_PRIME)
+}
+
+priv fn fpb_mix_u64(h0: u64, v: u64) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < 8 {
+        h = fpb_byte(h, ((v >> (i * 8)) & 0xff).to_u8())
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_u8(h0: u64, xs: [u8]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < xs.len() {
+        let v: u8 = xs[i]
+        h = fpb_byte(h, v)
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_u16(h0: u64, xs: [u16]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < xs.len() {
+        let v: u16 = xs[i]
+        h = fpb_byte(h, (v & 0xff).to_u8())
+        h = fpb_byte(h, (v >> 8).to_u8())
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_u32(h0: u64, xs: [u32]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < xs.len() {
+        let v: u32 = xs[i]
+        let j: u64 = 0
+        while j < 4 {
+            h = fpb_byte(h, ((v >> (j * 8).to_u32()) & 0xff).to_u8())
+            j += 1
+        }
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_bits64(h0: u64, bits: u64) -> u64 {
+    let h = h0
+    let j: u64 = 0
+    while j < 8 {
+        h = fpb_byte(h, ((bits >> (j * 8)) & 0xff).to_u8())
+        j += 1
+    }
+    h
+}
+
+priv fn fpb_i64(h0: u64, xs: [i64]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < xs.len() {
+        let v: i64 = xs[i]
+        h = fpb_bits64(h, v.to_u64())
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_u64_arr(h0: u64, xs: [u64]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < xs.len() {
+        let v: u64 = xs[i]
+        h = fpb_bits64(h, v)
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_f32(h0: u64, xs: [f32]) -> u64 {
+    let h = h0
+    let i: u64 = 0
+    while i < xs.len() {
+        let v: f32 = xs[i]
+        let bits = std.f32.to_bits(v)
+        let j: u64 = 0
+        while j < 4 {
+            h = fpb_byte(h, ((bits >> (j * 8).to_u32()) & 0xff).to_u8())
+            j += 1
+        }
+        i += 1
+    }
+    h
+}
+
+priv fn fpb_dev_u8(b: engine.hip.DevBuf<u8>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let len = engine.hip.DevBuf.len(b)
+    let n = std.num.min(take, len)
+    let h = FPB_OFFSET
+    if n > 0 {
+        let first = Vec.filled<u8>(n, 0)
+        engine.hip.download_ptr(mut first.view_of_mut(), std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)), s)
+        engine.hip.sync(s)
+        h = fpb_u8(h, first.view_of())
+        if len > n {
+            let last = Vec.filled<u8>(n, 0)
+            let p = engine.hip.DevBuf.ptr(b).add(len - n)
+            engine.hip.download_ptr(mut last.view_of_mut(), std.ffi.Ptr.as_const(p), s)
+            engine.hip.sync(s)
+            h = fpb_u8(h, last.view_of())
+        }
+    }
+    fpb_mix_u64(h, len)
+}
+
+priv fn fpb_dev_u16(b: engine.hip.DevBuf<u16>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let len = engine.hip.DevBuf.len(b)
+    let n = std.num.min(take, len)
+    let h = FPB_OFFSET
+    if n > 0 {
+        let first = Vec.filled<u16>(n, 0)
+        engine.hip.download_ptr(mut first.view_of_mut(), std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)), s)
+        engine.hip.sync(s)
+        h = fpb_u16(h, first.view_of())
+        if len > n {
+            let last = Vec.filled<u16>(n, 0)
+            let p = engine.hip.DevBuf.ptr(b).add(len - n)
+            engine.hip.download_ptr(mut last.view_of_mut(), std.ffi.Ptr.as_const(p), s)
+            engine.hip.sync(s)
+            h = fpb_u16(h, last.view_of())
+        }
+    }
+    fpb_mix_u64(h, len)
+}
+
+priv fn fpb_dev_u32(b: engine.hip.DevBuf<u32>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let len = engine.hip.DevBuf.len(b)
+    let n = std.num.min(take, len)
+    let h = FPB_OFFSET
+    if n > 0 {
+        let first = Vec.filled<u32>(n, 0)
+        engine.hip.download_ptr(mut first.view_of_mut(), std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)), s)
+        engine.hip.sync(s)
+        h = fpb_u32(h, first.view_of())
+        if len > n {
+            let last = Vec.filled<u32>(n, 0)
+            let p = engine.hip.DevBuf.ptr(b).add(len - n)
+            engine.hip.download_ptr(mut last.view_of_mut(), std.ffi.Ptr.as_const(p), s)
+            engine.hip.sync(s)
+            h = fpb_u32(h, last.view_of())
+        }
+    }
+    fpb_mix_u64(h, len)
+}
+
+priv fn fpb_dev_i64(b: engine.hip.DevBuf<i64>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let len = engine.hip.DevBuf.len(b)
+    let n = std.num.min(take, len)
+    let h = FPB_OFFSET
+    if n > 0 {
+        let first = Vec.filled<i64>(n, 0)
+        engine.hip.download_ptr(mut first.view_of_mut(), std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)), s)
+        engine.hip.sync(s)
+        h = fpb_i64(h, first.view_of())
+        if len > n {
+            let last = Vec.filled<i64>(n, 0)
+            let p = engine.hip.DevBuf.ptr(b).add(len - n)
+            engine.hip.download_ptr(mut last.view_of_mut(), std.ffi.Ptr.as_const(p), s)
+            engine.hip.sync(s)
+            h = fpb_i64(h, last.view_of())
+        }
+    }
+    fpb_mix_u64(h, len)
+}
+
+priv fn fpb_dev_u64(b: engine.hip.DevBuf<u64>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let len = engine.hip.DevBuf.len(b)
+    let n = std.num.min(take, len)
+    let h = FPB_OFFSET
+    if n > 0 {
+        let first = Vec.filled<u64>(n, 0)
+        engine.hip.download_ptr(mut first.view_of_mut(), std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)), s)
+        engine.hip.sync(s)
+        h = fpb_u64_arr(h, first.view_of())
+        if len > n {
+            let last = Vec.filled<u64>(n, 0)
+            let p = engine.hip.DevBuf.ptr(b).add(len - n)
+            engine.hip.download_ptr(mut last.view_of_mut(), std.ffi.Ptr.as_const(p), s)
+            engine.hip.sync(s)
+            h = fpb_u64_arr(h, last.view_of())
+        }
+    }
+    fpb_mix_u64(h, len)
+}
+
+priv fn fpb_dev_f32(b: engine.hip.DevBuf<f32>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let len = engine.hip.DevBuf.len(b)
+    let n = std.num.min(take, len)
+    let h = FPB_OFFSET
+    if n > 0 {
+        let first = Vec.filled<f32>(n, 0.0)
+        engine.hip.download_ptr(mut first.view_of_mut(), std.ffi.Ptr.as_const(engine.hip.DevBuf.ptr(b)), s)
+        engine.hip.sync(s)
+        h = fpb_f32(h, first.view_of())
+        if len > n {
+            let last = Vec.filled<f32>(n, 0.0)
+            let p = engine.hip.DevBuf.ptr(b).add(len - n)
+            engine.hip.download_ptr(mut last.view_of_mut(), std.ffi.Ptr.as_const(p), s)
+            engine.hip.sync(s)
+            h = fpb_f32(h, last.view_of())
+        }
+    }
+    fpb_mix_u64(h, len)
+}
+
+priv fn fpb_host_u32(b: engine.hip.HostMappedBuf<u32>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let p = match try engine.hip.HostMappedBuf.dev_ptr(b) {
+        .Ok(x) => x
+        .Err(_) => {
+            assert false
+            std.ffi.Ptr.null<u32>()
+        }
+    }
+    let out = Vec.filled<u32>(take, 0)
+    engine.hip.download_ptr(mut out.view_of_mut(), p, s)
+    engine.hip.sync(s)
+    fpb_mix_u64(fpb_u32(FPB_OFFSET, out.view_of()), take)
+}
+
+priv fn fpb_host_u16(b: engine.hip.HostMappedBuf<u16>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let p = match try engine.hip.HostMappedBuf.dev_ptr(b) {
+        .Ok(x) => x
+        .Err(_) => {
+            assert false
+            std.ffi.Ptr.null<u16>()
+        }
+    }
+    let out = Vec.filled<u16>(take, 0)
+    engine.hip.download_ptr(mut out.view_of_mut(), p, s)
+    engine.hip.sync(s)
+    fpb_mix_u64(fpb_u16(FPB_OFFSET, out.view_of()), take)
+}
+
+priv fn fpb_opt_u32(o: Option<engine.hip.DevBuf<u32>>, take: u64, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match o {
+        .Some(b) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_dev_u32(b, take, s))
+        .None => fpb_mix_u64(FPB_OFFSET, 0)
+    }
+}
+
+priv fn fpb_plain8(w: Plain8Dev, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 2)
+    h = fpb_mix_u64(h, w.rows)
+    h = fpb_mix_u64(h, w.cols)
+    h = fpb_mix_u64(h, w.rot_in)
+    h = fpb_mix_u64(h, w.rot_out)
+    h = fpb_mix_u64(h, fpb_dev_u8(w.u8_w, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.s_row, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_opt_u32(w.sign_in, FPB_TAKE_U32, s))
+    h = fpb_mix_u64(h, fpb_opt_u32(w.out_signs, FPB_TAKE_U32, s))
+    h
+}
+
+priv fn fpb_proj(p: ProjDev, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match p {
+        .Exact(w) => {
+            let h = fpb_byte(FPB_OFFSET, 1)
+            h = fpb_mix_u64(h, w.rows)
+            h = fpb_mix_u64(h, w.cols)
+            h = fpb_mix_u64(h, fpb_dev_u16(w.w, FPB_TAKE_U16, s))
+            h
+        }
+        .Plain8(w) => fpb_plain8(w, s)
+        .Packed(w) => {
+            let h = fpb_byte(FPB_OFFSET, 3)
+            h = fpb_mix_u64(h, if w.is_t6 { 1 } else { 0 })
+            h = fpb_mix_u64(h, std.f32.to_bits(w.unit).to_u64())
+            h = fpb_mix_u64(h, w.rows)
+            h = fpb_mix_u64(h, w.cols)
+            h = fpb_mix_u64(h, w.rot_in)
+            h = fpb_mix_u64(h, w.rot_out)
+            h = fpb_mix_u64(h, fpb_dev_u32(w.streams, FPB_TAKE_U32, s))
+            h = fpb_mix_u64(h, fpb_dev_u16(w.s_row, FPB_TAKE_U16, s))
+            h = fpb_mix_u64(h, fpb_opt_u32(w.sign_in, FPB_TAKE_U32, s))
+            h = fpb_mix_u64(h, fpb_opt_u32(w.out_signs, FPB_TAKE_U32, s))
+            h
+        }
+    }
+}
+
+priv fn fpb_paired(p: PairedProj, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match p {
+        .Concat(inner) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_proj(inner, s))
+        .Split { first, second } => {
+            let h = fpb_byte(FPB_OFFSET, 2)
+            h = fpb_mix_u64(h, fpb_proj(first, s))
+            fpb_mix_u64(h, fpb_proj(second, s))
+        }
+    }
+}
+
+priv fn fpb_hc(w: HcWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 4)
+    h = fpb_mix_u64(h, fpb_dev_u16(w.hc_norm, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_plain8(w.w_down, s))
+    h = fpb_mix_u64(h, fpb_dev_u8(w.w_down_tiled, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_plain8(w.w_up, s))
+    h = fpb_mix_u64(h, fpb_dev_u8(w.w_up_tiled, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.w_inject, FPB_TAKE_U16, s))
+    h
+}
+
+priv fn fpb_residual(w: ResidualWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match w {
+        .HyperConn(hc) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_hc(hc, s))
+        .RmsNorm(n) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 2), fpb_dev_u16(n, FPB_TAKE_U16, s))
+    }
+}
+
+priv fn fpb_final_norm(w: FinalNormWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match w {
+        .HyperConn(f) => {
+            let h = fpb_byte(FPB_OFFSET, 1)
+            h = fpb_mix_u64(h, fpb_dev_u16(f.hc_norm, FPB_TAKE_U16, s))
+            h = fpb_mix_u64(h, fpb_dev_u16(f.w_down, FPB_TAKE_U16, s))
+            h = fpb_mix_u64(h, fpb_dev_u16(f.w_up, FPB_TAKE_U16, s))
+            h
+        }
+        .RmsNorm(n) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 2), fpb_dev_u16(n, FPB_TAKE_U16, s))
+    }
+}
+
+priv fn fpb_gdn(w: GdnWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 7)
+    h = fpb_mix_u64(h, w.hk_local)
+    h = fpb_mix_u64(h, w.hv_local)
+    h = fpb_mix_u64(h, fpb_proj(w.in_proj_qkvz, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.in_proj_ab, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.conv1d, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.a_log, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.dt_bias, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.norm_w, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_proj(w.out_proj, s))
+    h
+}
+
+priv fn fpb_indexer(w: QsaIndexerWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 8)
+    h = fpb_mix_u64(h, fpb_dev_u16(w.qk_proj, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.q_norm, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.k_norm, FPB_TAKE_U16, s))
+    h
+}
+
+priv fn fpb_full_attn(w: FullAttnWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 9)
+    h = fpb_mix_u64(h, w.hq_local)
+    h = fpb_mix_u64(h, w.hkv_local)
+    h = fpb_mix_u64(h, w.q_head_start)
+    h = fpb_mix_u64(h, w.kv_head_start)
+    h = fpb_mix_u64(h, w.kv_group_size)
+    h = fpb_mix_u64(h, fpb_proj(w.q_proj, s))
+    h = fpb_mix_u64(h, fpb_paired(w.kv_proj, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.q_norm, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.k_norm, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_proj(w.o_proj, s))
+    let ix = match w.indexer {
+        .Some(x) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_indexer(x, s))
+        .None => fpb_mix_u64(FPB_OFFSET, 0)
+    }
+    fpb_mix_u64(h, ix)
+}
+
+priv fn fpb_shared(w: SharedExpertWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 10)
+    h = fpb_mix_u64(h, w.inter_local)
+    h = fpb_mix_u64(h, if w.down_rot_in_128 { 1 } else { 0 })
+    h = fpb_mix_u64(h, fpb_dev_u8(w.gate_u8, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.gate_srow, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u8(w.up_u8, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.up_srow, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u8(w.down_u8, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.down_srow, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.gate_proj, FPB_TAKE_U16, s))
+    h
+}
+
+priv fn fpb_moe(w: MoeWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 11)
+    h = fpb_mix_u64(h, w.expert_offset)
+    h = fpb_mix_u64(h, w.n_local_experts)
+    h = fpb_mix_u64(h, w.inter_local)
+    h = fpb_mix_u64(h, w.gu_rot_in)
+    h = fpb_mix_u64(h, w.down_rot_in)
+    h = fpb_mix_u64(h, fpb_dev_u16(w.router, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u32(w.gu_sign_in, FPB_TAKE_U32, s))
+    h = fpb_mix_u64(h, fpb_dev_u32(w.gu_streams, FPB_TAKE_U32, s))
+    h = fpb_mix_u64(h, fpb_dev_i64(w.gu_word_off, FPB_TAKE_U64, s))
+    h = fpb_mix_u64(h, fpb_dev_u8(w.gu_is_t6, 64, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.gu_srow, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_f32(w.gu_units, FPB_TAKE_U64, s))
+    h = fpb_mix_u64(h, fpb_dev_u32(w.gu_out_signs, FPB_TAKE_U32, s))
+    h = fpb_mix_u64(h, fpb_dev_u32(w.down_in_signs, FPB_TAKE_U32, s))
+    h = fpb_mix_u64(h, fpb_dev_u32(w.down_streams, FPB_TAKE_U32, s))
+    h = fpb_mix_u64(h, fpb_dev_i64(w.down_word_off, FPB_TAKE_U64, s))
+    h = fpb_mix_u64(h, fpb_dev_u8(w.down_is_t6, 64, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.down_srow, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_f32(w.down_units, FPB_TAKE_U64, s))
+    h = fpb_mix_u64(h, fpb_dev_u32(w.down_out_signs, FPB_TAKE_U32, s))
+    let sh = match w.shared {
+        .Some(x) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_shared(x, s))
+        .None => fpb_mix_u64(FPB_OFFSET, 0)
+    }
+    fpb_mix_u64(h, sh)
+}
+
+priv fn fpb_dense(w: DenseSwiGluWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 12)
+    h = fpb_mix_u64(h, w.inter_local)
+    h = fpb_mix_u64(h, fpb_paired(w.gate_up, s))
+    h = fpb_mix_u64(h, fpb_proj(w.down, s))
+    h
+}
+
+priv fn fpb_ffn(w: FfnWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match w {
+        .Moe(m) => fpb_moe(m, s)
+        .DenseSwiGlu(d) => fpb_dense(d, s)
+    }
+}
+
+priv fn fpb_attn(w: AttnWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    match w {
+        .Gdn(g) => fpb_gdn(g, s)
+        .Full(f) => fpb_full_attn(f, s)
+    }
+}
+
+priv fn fpb_host_table_into(h0: u64, t: PleHostTable, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = h0
+    h = fpb_mix_u64(h, t.streams.len())
+    let i: u64 = 0
+    while i < t.streams.len() {
+        if i < 2 || i + 2 >= t.streams.len() {
+            h = fpb_mix_u64(h, fpb_host_u32(t.streams[i], FPB_TAKE_U32, s))
+        }
+        i += 1
+    }
+    h = fpb_mix_u64(h, t.scales.len())
+    let j: u64 = 0
+    while j < t.scales.len() {
+        if j < 2 || j + 2 >= t.scales.len() {
+            h = fpb_mix_u64(h, fpb_host_u16(t.scales[j], FPB_TAKE_U16, s))
+        }
+        j += 1
+    }
+    h
+}
+
+priv fn fpb_ple(w: PleWeights, fallback_table: Option<PleHostTable>, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 13)
+    h = fpb_mix_u64(h, w.shard_base)
+    h = fpb_mix_u64(h, w.n_local_shards)
+    h = fpb_mix_u64(h, if w.needs_allreduce { 1 } else { 0 })
+    h = fpb_mix_u64(h, std.f32.to_bits(w.unit).to_u64())
+    match w._storage {
+        .Vram { _streams, _scales } => {
+            h = fpb_byte(h, 1)
+            h = fpb_mix_u64(h, _streams.len())
+            let i: u64 = 0
+            while i < _streams.len() {
+                h = fpb_mix_u64(h, fpb_dev_u32(_streams[i], FPB_TAKE_U32, s))
+                i += 1
+            }
+            h = fpb_mix_u64(h, _scales.len())
+            let j: u64 = 0
+            while j < _scales.len() {
+                h = fpb_mix_u64(h, fpb_dev_u16(_scales[j], FPB_TAKE_U16, s))
+                j += 1
+            }
+        }
+        .HostMapped { _table } => {
+            h = fpb_byte(h, 2)
+            h = match _table {
+                .Some(t) => fpb_host_table_into(h, t, s)
+                .None => match fallback_table {
+                    .Some(t) => fpb_host_table_into(h, t, s)
+                    .None => h
+                }
+            }
+        }
+    }
+    // Device addresses are process-specific; mix the shard counts instead.
+    h = fpb_mix_u64(h, engine.hip.DevBuf.len(w.shard_streams_ptrs))
+    h = fpb_mix_u64(h, engine.hip.DevBuf.len(w.shard_scales_ptrs))
+    h = fpb_mix_u64(h, fpb_plain8(w.key_proj, s))
+    h = fpb_mix_u64(h, fpb_plain8(w.value_proj, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.norm_key, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.norm_query, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.norm_conv, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.conv1d, FPB_TAKE_U16, s))
+    h
+}
+
+priv fn fpb_layer(w: LayerWeights, fallback_table: Option<PleHostTable>, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 14)
+    let ple = match w.ple {
+        .Some(p) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_ple(p, fallback_table, s))
+        .None => fpb_mix_u64(FPB_OFFSET, 0)
+    }
+    h = fpb_mix_u64(h, ple)
+    h = fpb_mix_u64(h, fpb_residual(w.attn_res, s))
+    h = fpb_mix_u64(h, fpb_attn(w.attn, s))
+    h = fpb_mix_u64(h, fpb_residual(w.mlp_res, s))
+    h = fpb_mix_u64(h, fpb_ffn(w.ffn, s))
+    h
+}
+
+priv fn fpb_mtp_layer(w: MtpLayerWeights, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 15)
+    h = fpb_mix_u64(h, fpb_dev_u16(w.input_layernorm, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_full_attn(w.attn, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.post_attention_layernorm, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dense(w.mlp, s))
+    h
+}
+
+priv fn fpb_mtp(w: MtpBlock, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 16)
+    h = fpb_mix_u64(h, fpb_proj(w.fc, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.pre_fc_norm_embedding, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.pre_fc_norm_hidden, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, fpb_mtp_layer(w.layer, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.norm, FPB_TAKE_U16, s))
+    h
+}
+
+priv fn fpb_rank(w: QwenRankWeights, fallback_table: Option<PleHostTable>, s: engine.hip.Stream) -> u64 needs { engine.hip.HipRt, std.Unsafe } {
+    let h = fpb_byte(FPB_OFFSET, 17)
+    h = fpb_mix_u64(h, w.vocab0)
+    h = fpb_mix_u64(h, w.vocab_n)
+    h = fpb_mix_u64(h, fpb_dev_u8(w.embed_u8, FPB_TAKE_U8, s))
+    h = fpb_mix_u64(h, fpb_dev_u16(w.embed_scale, FPB_TAKE_U16, s))
+    h = fpb_mix_u64(h, w.layers.len())
+    let i: u64 = 0
+    while i < w.layers.len() {
+        h = fpb_mix_u64(h, fpb_layer(w.layers[i], fallback_table, s))
+        i += 1
+    }
+    h = fpb_mix_u64(h, fpb_final_norm(w.final_norm, s))
+    h = fpb_mix_u64(h, fpb_proj(w.lm_head, s))
+    let mtp = match w.mtp {
+        .Some(m) => fpb_mix_u64(fpb_byte(FPB_OFFSET, 1), fpb_mtp(m, s))
+        .None => fpb_mix_u64(FPB_OFFSET, 0)
+    }
+    fpb_mix_u64(h, mtp)
+}
+
+// The device-weight tests load multi-GiB models onto the shared GPUs. `blood test` runs tests
+// concurrently, so every GPU-using test takes this exclusive file lock to keep one model load
+// in flight at a time.
+priv fn acquire_gpu_lock() -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(dir, "engine-qwen-weights-gpu.lock")
+    std.sys.Fs.lock_path(path)?
+}
+
+priv fn fixture_model_dir(var: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match engine.testsupport.fixture_dir(var) {
+        .Some(dir) => {
+            let model = std.path.join(dir, "model.fitq")
+            match try std.sys.Fs.exists(model) {
+                .Ok(b) => if b { .Some(dir) } else { .None }
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn host_table_of(loaded: [(u64, engine.hip.Stream, QwenRankWeights)]) -> Option<PleHostTable> {
+    match loaded[0].2.layers[1].ple {
+        .Some(p) => match p._storage {
+            .HostMapped { _table } => _table.clone()
+            .Vram { .. } => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn pick_devs(needs: [u64]) -> Option<Vec<u64>> needs { engine.hip.HipRt } {
+    let n = engine.hip.init()
+    let free: Vec<u64> = []
+    let used: Vec<bool> = []
+    let d: u64 = 0
+    while d < n {
+        engine.hip.set_device(d)
+        let (f, _t) = engine.hip.mem_info()
+        free.push(f)
+        used.push(false)
+        d += 1
+    }
+    let out: Vec<u64> = []
+    for i in 0..needs.len() {
+        let need = needs[i]
+        let found: Option<u64> = .None
+        let k: u64 = 0
+        while k < n {
+            if !used[k] && free[k] >= need + 300000000 && found is .None {
+                found = .Some(k)
+            }
+            k += 1
+        }
+        let pick = match found {
+            .Some(x) => {
+                used[x] = true
+                free[x] -= need
+                x
+            }
+            .None => {
+                let any_ok: Option<u64> = .None
+                let j: u64 = 0
+                while j < n {
+                    if free[j] >= need + 300000000 && any_ok is .None {
+                        any_ok = .Some(j)
+                    }
+                    j += 1
+                }
+                match any_ok {
+                    .Some(x) => {
+                        free[x] -= need
+                        x
+                    }
+                    .None => return .None
+                }
+            }
+        }
+        out.push(pick)
+    }
+    .Some(out)
+}
+
+priv fn proj_cols(p: ProjDev) -> u64 {
+    match p {
+        .Exact(w) => w.cols
+        .Plain8(w) => w.cols
+        .Packed(w) => w.cols
+    }
+}
+
+priv fn proj_type_tag(p: ProjDev) -> u64 {
+    match p {
+        .Exact(_) => 1
+        .Plain8(_) => 2
+        .Packed(_) => 3
+    }
+}
+
+priv fn paired_total_rows(p: PairedProj) -> u64 {
+    match p {
+        .Concat(inner) => inner.rows()
+        .Split { first, second } => first.rows() + second.rows()
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen4_tp2_intra_vram_matches_rust_reference" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let dir = match fixture_model_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        let n_dev = engine.hip.init()
+        assert n_dev >= 2
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        // Qwen4 has 16 attention heads, so TP=3 is refused by the shard plan exactly as the
+        // Rust loader refuses it ("attention heads (16) not divisible by TP=3").
+        let tp3 = try engine.qwen.geom.ShardPlan.new(geom, 3, 0)
+        assert tp3.is_err()
+        let plans: Vec<engine.qwen.geom.ShardPlan> = []
+        let rank: u64 = 0
+        while rank < 2 {
+            plans.push(engine.qwen.geom.ShardPlan.new(geom, 2, rank)?)
+            rank += 1
+        }
+        let devs = match pick_devs([16907215488, 16907215488]) {
+            .Some(d) => d
+            .None => {
+                std.sys.Stdio.eprintln("skipping: not enough free GPU memory for Qwen4 TP=2 (other processes hold the GPUs)")
+                return
+            }
+        }
+        let loaded = load_all_ranks(fq, geom, plans.view_of(), devs.view_of())?
+        defer close_loaded_ranks(move loaded)
+        assert loaded.len() == 2
+
+        let i: u64 = 0
+        while i < loaded.len() {
+            let s = loaded[i].1
+            let w = loaded[i].2
+            let want_bytes: u64 = if i == 0 { 16907215488 } else { 16907215488 }
+            let want_hash: u64 = if i == 0 { 0xe9cb7e8158251c40 } else { 0xcb3cfa0f28b2c0bc }
+            let want_lm: u64 = if i == 0 { 0xdf1edb2807c7f200 } else { 0x0f8e5f460d37a2ed }
+            let want_gdn: u64 = if i == 0 { 0x617a7f4d839f9b8f } else { 0xf57e7ab4b336a715 }
+            let want_full: u64 = if i == 0 { 0x782e6b16a990e68e } else { 0x1b1fc56ec9459130 }
+            let want_ffn: u64 = if i == 0 { 0x297752e6ba2931ee } else { 0xc4d736d41cd2f0ba }
+            let want_shared: u64 = if i == 0 { 0xdf45eef39b78b04f } else { 0xb886392f2b2bacb2 }
+            let want_ple: u64 = if i == 0 { 0xfdef2f49e5b3e7fd } else { 0xf894f416196f52e8 }
+            let want_scale0: u64 = if i == 0 { 0x0a2694bd2c58d5d7 } else { 0x7920789eccd042f5 }
+            let want_stream0: u64 = if i == 0 { 0x7071a8ddf514aab7 } else { 0xd8c0381481aca4c9 }
+            let want_vocab0: u64 = if i == 0 { 0 } else { 124160 }
+            let want_ple_base: u64 = if i == 0 { 0 } else { 64 }
+            assert w.device_bytes() == want_bytes
+            let got_rank = fpb_rank(w, .None, s)
+            assert fpb_dev_u8(w.embed_u8, FPB_TAKE_U8, s) == 0x8750aaf0e51d1601
+            assert fpb_dev_u16(w.embed_scale, FPB_TAKE_U16, s) == 0x4105331eedd514b5
+            assert fpb_proj(w.lm_head, s) == want_lm
+            assert w.vocab0 == want_vocab0 && w.vocab_n == 124160
+            assert w.mtp.is_none()
+            assert w.layers.len() == 40
+            assert w.layers[0].ffn is .Moe(_)
+            let gdn = match w.layers[0].attn {
+                .Gdn(g) => g
+                .Full(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert gdn.hk_local == 8 && gdn.hv_local == 16
+            assert gdn.in_proj_qkvz.rows() == 6144
+            assert proj_type_tag(gdn.in_proj_qkvz) == 2
+            assert gdn.out_proj.rows() == 2048 && proj_cols(gdn.out_proj) == 2048
+            assert fpb_attn(w.layers[0].attn, s) == want_gdn
+            let full = match w.layers[3].attn {
+                .Full(f) => f
+                .Gdn(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert full.hq_local == 8 && full.hkv_local == 1 && full.kv_group_size == 8
+            assert full.q_proj.rows() == 4096 && proj_cols(full.q_proj) == 2048
+            assert paired_total_rows(full.kv_proj) == 512
+            assert full.o_proj.rows() == 2048 && proj_cols(full.o_proj) == 2048
+            assert full.indexer is .Some(_)
+            assert fpb_attn(w.layers[3].attn, s) == want_full
+            assert fpb_residual(w.layers[0].attn_res, s) == 0x98e4eef6f5a5d9ae
+            assert fpb_final_norm(w.final_norm, s) == 0xd6575b65eb9e97a0
+            assert fpb_ffn(w.layers[0].ffn, s) == want_ffn
+            let moe = match w.layers[0].ffn {
+                .Moe(m) => m
+                .DenseSwiGlu(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert moe.expert_offset == 0 && moe.n_local_experts == 256 && moe.inter_local == 256
+            assert moe.gu_streams.len() == 50331648
+            assert moe.down_streams.len() == 25165824
+            let shared = match moe.shared {
+                .Some(sh) => sh
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert shared.inter_local == 256
+            assert fpb_shared(shared, s) == want_shared
+            let ple = match w.layers[1].ple {
+                .Some(p) => p
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert ple.shard_base == want_ple_base && ple.n_local_shards == 64
+            assert ple.needs_allreduce
+            assert std.f32.to_bits(ple.unit) == 1039542991
+            assert fpb_ple(ple, .None, s) == want_ple
+            assert fpb_plain8(ple.key_proj, s) == 0x9fde157a9383ab1d
+            assert fpb_plain8(ple.value_proj, s) == 0x45f0cac076965b71
+            match ple._storage {
+                .Vram { _streams, _scales } => {
+                    assert _streams.len() == 64 && _scales.len() == 64
+                    assert fpb_dev_u16(_scales[0], FPB_TAKE_U16, s) == want_scale0
+                    assert fpb_dev_u32(_streams[0], FPB_TAKE_U32, s) == want_stream0
+                }
+                .HostMapped { .. } => assert false
+            }
+            assert got_rank == want_hash
+            i += 1
+        }
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen4_tp2_owned_experts_host_mapped_matches_rust_reference" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let dir = match fixture_model_dir("QWEN4_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        let n_dev = engine.hip.init()
+        assert n_dev >= 2
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.HostMapped
+        )?
+        let plans: Vec<engine.qwen.geom.ShardPlan> = []
+        let rank: u64 = 0
+        while rank < 2 {
+            plans.push(engine.qwen.geom.ShardPlan.with_moe_mode(
+                geom
+                2
+                rank
+                engine.qwen.geom.MoeShardMode.OwnedExperts
+            )?)
+            rank += 1
+        }
+        let devs = match pick_devs([11688872064, 11520166016]) {
+            .Some(d) => d
+            .None => return
+        }
+        let loaded = load_all_ranks(fq, geom, plans.view_of(), devs.view_of())?
+        defer close_loaded_ranks(move loaded)
+        assert loaded.len() == 2
+        let host_fallback = host_table_of(loaded.view_of())
+        assert host_fallback is .Some(_)
+
+        let i: u64 = 0
+        while i < loaded.len() {
+            let s = loaded[i].1
+            let w = loaded[i].2
+            let want_bytes: u64 = if i == 0 { 11688872064 } else { 11520166016 }
+            let want_hash: u64 = if i == 0 { 0xb9547fd80e7b0fcb } else { 0x39a88abb44001d40 }
+            let want_lm: u64 = if i == 0 { 0xdf1edb2807c7f200 } else { 0x0f8e5f460d37a2ed }
+            let want_moe: u64 = if i == 0 { 0x54c477cd0b38956f } else { 0x4535cefac7986fce }
+            assert w.device_bytes() == want_bytes
+            assert fpb_rank(w, host_fallback, s) == want_hash
+            assert fpb_proj(w.lm_head, s) == want_lm
+            let moe = match w.layers[0].ffn {
+                .Moe(m) => m
+                .DenseSwiGlu(_) => {
+                    assert false
+                    return
+                }
+            }
+            let want_off: u64 = if i == 0 { 0 } else { 128 }
+            assert moe.expert_offset == want_off
+            assert moe.n_local_experts == 128
+            assert moe.inter_local == 512
+            assert fpb_ffn(w.layers[0].ffn, s) == want_moe
+            if i == 0 {
+                let shared = match moe.shared {
+                    .Some(sh) => sh
+                    .None => {
+                        assert false
+                        return
+                    }
+                }
+                assert shared.inter_local == 512
+                assert fpb_shared(shared, s) == 0x253afa3e6327ce42
+            } else {
+                assert moe.shared.is_none()
+            }
+            let ple = match w.layers[1].ple {
+                .Some(p) => p
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert ple.shard_base == 0 && ple.n_local_shards == 128
+            assert !ple.needs_allreduce
+            assert fpb_ple(ple, host_fallback, s) == 0x712e5e11511bd77c
+            match ple._storage {
+                .HostMapped { _table } => {
+                    if i == 0 {
+                        assert _table is .Some(_)
+                    } else {
+                        assert _table is .None
+                    }
+                }
+                .Vram { .. } => assert false
+            }
+            match host_fallback {
+                .Some(t) => {
+                    assert fpb_host_u16(t.scales[0], FPB_TAKE_U16, s) == 0x9c2b590562898972
+                    assert fpb_host_u32(t.streams[0], FPB_TAKE_U32, s) == 0x5a2fc76d7e862620
+                }
+                .None => assert false
+            }
+            i += 1
+        }
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen38_tp1_matches_rust_reference" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let dir = match fixture_model_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        assert engine.hip.init() >= 1
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        let plans: Vec<engine.qwen.geom.ShardPlan> = [engine.qwen.geom.ShardPlan.new(geom, 1, 0)?]
+        let devs = match pick_devs([27144329728]) {
+            .Some(d) => d
+            .None => return
+        }
+        let loaded = load_all_ranks(fq, geom, plans.view_of(), devs.view_of())?
+        defer close_loaded_ranks(move loaded)
+        assert loaded.len() == 1
+        let s = loaded[0].1
+        let w = loaded[0].2
+        assert w.device_bytes() == 27144329728
+        assert fpb_rank(w, .None, s) == 0x855d33133254f02f
+        assert fpb_dev_u8(w.embed_u8, FPB_TAKE_U8, s) == 0x9b21765442cad919
+        assert fpb_dev_u16(w.embed_scale, FPB_TAKE_U16, s) == 0x64d1361482ea6b8c
+        assert fpb_proj(w.lm_head, s) == 0x04840b14ac3c745d
+        assert w.vocab0 == 0 && w.vocab_n == 248320
+        assert w.layers.len() == 64
+        let gdn = match w.layers[0].attn {
+            .Gdn(g) => g
+            .Full(_) => {
+                assert false
+                return
+            }
+        }
+        assert gdn.hk_local == 16 && gdn.hv_local == 48
+        assert gdn.in_proj_qkvz.rows() == 16384
+        assert gdn.out_proj.rows() == 5120 && proj_cols(gdn.out_proj) == 6144
+        assert fpb_attn(w.layers[0].attn, s) == 0x0b069291fdc256f4
+        let full = match w.layers[3].attn {
+            .Full(f) => f
+            .Gdn(_) => {
+                assert false
+                return
+            }
+        }
+        assert full.hq_local == 24 && full.hkv_local == 4 && full.kv_group_size == 6
+        assert full.q_proj.rows() == 12288 && proj_cols(full.q_proj) == 5120
+        assert paired_total_rows(full.kv_proj) == 2048
+        assert full.o_proj.rows() == 5120 && proj_cols(full.o_proj) == 6144
+        assert full.indexer.is_none()
+        assert fpb_attn(w.layers[3].attn, s) == 0x701143aea253d501
+        assert fpb_residual(w.layers[0].attn_res, s) == 0xcdb3b145043bdaae
+        assert fpb_final_norm(w.final_norm, s) == 0x75267ff9adaae281
+        let dense = match w.layers[0].ffn {
+            .DenseSwiGlu(d) => d
+            .Moe(_) => {
+                assert false
+                return
+            }
+        }
+        assert dense.inter_local == 17408
+        assert paired_total_rows(dense.gate_up) == 34816
+        assert fpb_ffn(w.layers[0].ffn, s) == 0x22f9d853ec4be022
+        let mtp = match w.mtp {
+            .Some(m) => m
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert fpb_mtp(mtp, s) == 0x19b38ad61de12d06
+        assert fpb_proj(mtp.fc, s) == 0xfa7dd1c64e72f307
+        assert mtp.fc.rows() == 5120
+        assert fpb_dense(mtp.layer.mlp, s) == 0x2faa3eaa34487e52
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen38_tp2_matches_rust_reference" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let dir = match fixture_model_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        assert engine.hip.init() >= 2
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        let plans: Vec<engine.qwen.geom.ShardPlan> = []
+        let rank: u64 = 0
+        while rank < 2 {
+            plans.push(engine.qwen.geom.ShardPlan.new(geom, 2, rank)?)
+            rank += 1
+        }
+        let devs = match pick_devs([14222681152, 14222681152]) {
+            .Some(d) => d
+            .None => return
+        }
+        let loaded = load_all_ranks(fq, geom, plans.view_of(), devs.view_of())?
+        defer close_loaded_ranks(move loaded)
+        assert loaded.len() == 2
+        let i: u64 = 0
+        while i < loaded.len() {
+            let s = loaded[i].1
+            let w = loaded[i].2
+            let want_hash: u64 = if i == 0 { 0xec3c377220c086f1 } else { 0x35e428ce48d76468 }
+            let want_lm: u64 = if i == 0 { 0x12422516ba112120 } else { 0x241f32a49794096c }
+            let want_gdn: u64 = if i == 0 { 0xe0dbf64a4efa47f6 } else { 0x20ccee7ba9c3604a }
+            let want_full: u64 = if i == 0 { 0xf57a3b19b9199d48 } else { 0x4bd58cbbee19aa1f }
+            let want_dense: u64 = if i == 0 { 0x35718e5937c29009 } else { 0x53716af02f37ac3e }
+            let want_mtp: u64 = if i == 0 { 0x1fcd5c53666d3110 } else { 0x53ce6391d61002d7 }
+            let want_mtp_mlp: u64 = if i == 0 { 0xda84033b6551b6a8 } else { 0x0b0b9bf5c969521f }
+            let want_vocab0: u64 = if i == 0 { 0 } else { 124160 }
+            let want_hq_start: u64 = if i == 0 { 0 } else { 12 }
+            let want_hkv_start: u64 = if i == 0 { 0 } else { 2 }
+            let want_gdn_k_start: u64 = if i == 0 { 0 } else { 8 }
+            assert w.device_bytes() == 14222681152
+            assert fpb_rank(w, .None, s) == want_hash
+            assert fpb_proj(w.lm_head, s) == want_lm
+            assert w.vocab0 == want_vocab0 && w.vocab_n == 124160
+            let gdn = match w.layers[0].attn {
+                .Gdn(g) => g
+                .Full(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert gdn.hk_local == 8 && gdn.hv_local == 24
+            assert gdn.in_proj_qkvz.rows() == 8192
+            assert gdn.out_proj.rows() == 5120 && proj_cols(gdn.out_proj) == 3072
+            assert fpb_attn(w.layers[0].attn, s) == want_gdn
+            let full = match w.layers[3].attn {
+                .Full(f) => f
+                .Gdn(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert full.hq_local == 12 && full.hkv_local == 2 && full.kv_group_size == 6
+            assert full.q_head_start == want_hq_start
+            assert full.kv_head_start == want_hkv_start
+            assert full.q_proj.rows() == 6144 && proj_cols(full.q_proj) == 5120
+            assert paired_total_rows(full.kv_proj) == 1024
+            assert full.o_proj.rows() == 5120 && proj_cols(full.o_proj) == 3072
+            assert fpb_attn(w.layers[3].attn, s) == want_full
+            let dense = match w.layers[0].ffn {
+                .DenseSwiGlu(d) => d
+                .Moe(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert dense.inter_local == 8704
+            assert fpb_ffn(w.layers[0].ffn, s) == want_dense
+            assert gdn.hk_local == (if i == 0 { 8 } else { 8 })
+            let mtp = match w.mtp {
+                .Some(m) => m
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert fpb_mtp(mtp, s) == want_mtp
+            assert fpb_proj(mtp.fc, s) == 0xfa7dd1c64e72f307
+            assert mtp.fc.rows() == 5120
+            assert fpb_dense(mtp.layer.mlp, s) == want_mtp_mlp
+            let _ = want_gdn_k_start
+            i += 1
+        }
+    }
+}
+
+@timeout(ms: 900000)
+test "qwen38_tp3_matches_rust_reference" {
+    provide { std.sys.Host, engine.hip.HipRt, std.Unsafe } {
+        let dir = match fixture_model_dir("QWEN38_MODEL_DIR") {
+            .Some(d) => d
+            .None => return
+        }
+        let gpu_lock = acquire_gpu_lock()?
+        defer std.sys.Fs.Lock.release(move gpu_lock)
+        assert engine.hip.init() >= 3
+        let fq = engine.fitq.Fitq.open(dir)?
+        let geom = engine.qwen.geom.QwenGeom.from_config_and_fitq(
+            dir
+            fq
+            engine.qwen.geom.PlePlacement.Vram
+        )?
+        let plans: Vec<engine.qwen.geom.ShardPlan> = []
+        let rank: u64 = 0
+        while rank < 3 {
+            plans.push(engine.qwen.geom.ShardPlan.new(geom, 3, rank)?)
+            rank += 1
+        }
+        let devs = match pick_devs([10348530080, 9872349232, 9871693616]) {
+            .Some(d) => d
+            .None => return
+        }
+        let loaded = load_all_ranks(fq, geom, plans.view_of(), devs.view_of())?
+        defer close_loaded_ranks(move loaded)
+        assert loaded.len() == 3
+        let i: u64 = 0
+        while i < loaded.len() {
+            let s = loaded[i].1
+            let w = loaded[i].2
+            let want_bytes: u64 = if i == 0 { 10348530080 } else if i == 1 { 9872349232 } else { 9871693616 }
+            let want_hash: u64 = if i == 0 { 0xee2823a0cf73f157 } else if i == 1 { 0x6432362e357ad9c4 } else { 0x7951caf0f76e602e }
+            let want_lm: u64 = if i == 0 { 0xf014e621b37dc4b2 } else if i == 1 { 0xece800cf578b7f5c } else { 0xf8613e9ee40d71a0 }
+            let want_gdn: u64 = if i == 0 { 0x1550fe709990117f } else if i == 1 { 0x4590caf25b0692fe } else { 0x191ba7060cc554b0 }
+            let want_full: u64 = if i == 0 { 0x79c3e9934f429aec } else if i == 1 { 0x0aa0146bb9e39602 } else { 0x854f5f84a03c6abf }
+            let want_dense: u64 = if i == 0 { 0xcf709aa8440dbcb0 } else if i == 1 { 0x343ddbd04f49d2b6 } else { 0x4da74a1eac5f6bc2 }
+            let want_mtp: u64 = if i == 0 { 0x025e80edea7f3337 } else if i == 1 { 0x38717ad1a8caaa1e } else { 0x805fbd534d1ad0bd }
+            let want_mtp_mlp: u64 = if i == 0 { 0x7829a1ba5ba310d7 } else if i == 1 { 0x2fbe717954fa1e53 } else { 0x129f6076978191f0 }
+            let want_vocab0: u64 = if i == 0 { 0 } else if i == 1 { 82816 } else { 165632 }
+            let want_vocab_n: u64 = if i == 0 { 82816 } else if i == 1 { 82816 } else { 82688 }
+            let want_q_rows: u64 = if i == 0 { 4096 } else { 4096 }
+            let want_o_cols: u64 = if i == 0 { 2048 } else { 2048 }
+            let want_inter: u64 = if i == 0 { 5888 } else { 5760 }
+            let want_hk: u64 = if i == 0 { 6 } else { 5 }
+            let want_hv: u64 = if i == 0 { 18 } else { 15 }
+            assert w.device_bytes() == want_bytes
+            assert fpb_rank(w, .None, s) == want_hash
+            assert fpb_proj(w.lm_head, s) == want_lm
+            assert w.vocab0 == want_vocab0 && w.vocab_n == want_vocab_n
+            let gdn = match w.layers[0].attn {
+                .Gdn(g) => g
+                .Full(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert gdn.hk_local == want_hk && gdn.hv_local == want_hv
+            assert gdn.out_proj.rows() == 5120 && proj_cols(gdn.out_proj) == 2304 - (if i == 0 { 0 } else { 384 })
+            assert fpb_attn(w.layers[0].attn, s) == want_gdn
+            let full = match w.layers[3].attn {
+                .Full(f) => f
+                .Gdn(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert full.hq_local == 8 && full.hkv_local == 4
+            assert full.q_proj.rows() == want_q_rows
+            assert paired_total_rows(full.kv_proj) == 2048
+            assert full.o_proj.rows() == 5120 && proj_cols(full.o_proj) == want_o_cols
+            assert fpb_attn(w.layers[3].attn, s) == want_full
+            let dense = match w.layers[0].ffn {
+                .DenseSwiGlu(d) => d
+                .Moe(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert dense.inter_local == want_inter
+            assert fpb_ffn(w.layers[0].ffn, s) == want_dense
+            let mtp = match w.mtp {
+                .Some(m) => m
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            assert fpb_mtp(mtp, s) == want_mtp
+            assert fpb_dense(mtp.layer.mlp, s) == want_mtp_mlp
+            i += 1
+        }
+    }
+}
+

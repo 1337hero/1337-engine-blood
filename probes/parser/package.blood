@@ -1,0 +1,4 @@
+Package {
+    name: "qwen_xml"
+    entry: "qwen_xml.main"
+}

@@ -1,0 +1,356 @@
+namespace engine.oracle.math
+
+priv fn naive_linear(x: Mat, w: Mat) -> Mat {
+    let out = Mat.zeros(x.rows, w.rows)
+    for t in 0..x.rows {
+        let xr = x.row(t)
+        for n in 0..w.rows {
+            let wr = w.row(n)
+            let acc: f32 = 0.0
+            for k in 0..x.cols {
+                acc += xr[k] * wr[k]
+            }
+            out.data[t * w.rows + n] = acc
+        }
+    }
+    out
+}
+
+priv fn pseudo(rows: u64, cols: u64, seed: u64) -> Mat fails { MathError } {
+    let g = Gaussian.new(seed)
+    let data: Vec<f32> = Vec.with_capacity<f32>(rows * cols)
+    for _ in 0..(rows * cols) {
+        data.push(g.sample())
+    }
+    Mat.from_vec(rows, cols, move data)?
+}
+
+priv fn check_linear_close(got: Mat, want: Mat, t: u64, n: u64) {
+    assert got.rows == t && got.cols == n
+    assert got.data.len() == want.data.len()
+    for i in 0..got.data.len() {
+        let a = got.data[i]
+        let b = want.data[i]
+        assert std.f32.abs(a - b) <= 1e-4 * (1.0 + std.f32.abs(b))
+    }
+}
+
+test "linear_matches_naive_on_ragged_tiles" {
+    let cases: [(u64, u64, u64); 4] = [(1, 1, 1), (7, 5, 13), (4, 70, 16), (9, 33, 37)]
+    for (t, n, k) in cases {
+        let x = pseudo(t, k, 1)?
+        let w = pseudo(n, k, 2)?
+        let want = naive_linear(x, w)
+        check_linear_close(linear(x, w), want, t, n)
+        check_linear_close(linear_serial(x, w), want, t, n)
+    }
+}
+
+test "f16_rounding_matches_ieee_round_to_nearest_even" {
+    let cases: [(f32, u16); 12] = [
+        (0.0, 0x0000),
+        (-0.0, 0x8000),
+        (1.0, 0x3C00),
+        (-2.0, 0xC000),
+        (65504.0, 0x7BFF),
+        (65520.0, 0x7C00),
+        (1000000000.0, 0x7C00),
+        (std.f32.NEG_INFINITY, 0xFC00),
+        (1.0 + 1.0 / 2048.0, 0x3C00),
+        (1.0 + 3.0 / 2048.0, 0x3C02),
+        (1.0 / 16777216.0, 0x0001),
+        (1.0 / 33554432.0, 0x0000),
+    ]
+    for (x, bits) in cases {
+        assert f32_to_f16_rne_bits(x) == bits
+    }
+    assert f32_to_f16_rne_bits(3.0 / 33554432.0) == 0x0002
+    assert f32_to_f16_rne_bits((1.0 / 16384.0) * (1.0 - 1.0 / 4096.0)) == 0x0400
+    assert f32_to_f16_rne_bits(std.f32.NAN) & 0x7E00 == 0x7E00
+}
+
+test "torch_sign_keeps_zero" {
+    assert sign_zero_preserving(-0.5) == -1.0
+    assert sign_zero_preserving(0.0) == 0.0
+    assert sign_zero_preserving(-0.0) == 0.0
+    assert sign_zero_preserving(3.0) == 1.0
+}
+
+test "argsort_desc_breaks_ties_by_index" {
+    let idx = argsort_desc([0.0, 2.0, 0.0, 2.0, 1.0])
+    let want: [u64; 5] = [1, 3, 4, 0, 2]
+    assert idx.len() == 5
+    for i in 0..5 {
+        assert idx[i] == want[i]
+    }
+}
+
+test "dot_panics_when_rhs_is_longer" {
+    // Rust's `#[should_panic]` has no Blood counterpart: `dot` traps through
+    // `assert`, which a test cannot catch, so assert the guard it traps on.
+    assert !dot_lengths_ok([1.0, 2.0], [1.0, 2.0, 3.0])
+    assert dot_lengths_ok([1.0, 2.0], [3.0, 4.0])
+}
+
+test "par_chunks_handles_empty_and_single_chunk" {
+    let empty: [u32; 0] = []
+    par_chunks_mut(mut empty, 4, { _, _ => assert false })
+    let single: [u32; 3] = [1, 2, 3]
+    par_chunks_mut(mut single, 4, { i, c => {
+        assert i == 0
+        c[0] = 9
+    } })
+    assert single[0] == 9 && single[1] == 2 && single[2] == 3
+}
+
+// Differential checks against ground truth printed by a throwaway Rust binary
+// that compiles a verbatim copy of `src/oracle/math.rs`. Each value is an
+// order-sensitive 64-bit hash (mix = (h ^ v) * PRIME) over the raw f32 bits,
+// so matching hashes mean the two implementations agree bit for bit.
+
+priv const HASH_SEED: u64 = 0xCBF2_9CE4_8422_2325
+priv const HASH_PRIME: u64 = 0x100000001B3
+
+priv fn hash_mix(h: u64, v: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ v, HASH_PRIME)
+}
+
+// Distance in representable f32 steps between two positive values.
+priv fn ulp_distance(a: f32, b: u32) -> u32 {
+    let ka = std.f32.to_bits(a)
+    if ka > b { ka - b } else { b - ka }
+}
+
+priv fn hash_f32s(xs: [f32]) -> u64 {
+    let h = HASH_SEED
+    for i in 0..xs.len() {
+        h = hash_mix(h, std.f32.to_bits(xs[i]).to_u64())
+    }
+    h
+}
+
+test "linear outputs match the Rust reference bit for bit" {
+    let cases: [(u64, u64, u64); 4] = [(1, 1, 1), (7, 5, 13), (4, 70, 16), (9, 33, 37)]
+    let want: [[u64; 5]; 4] = [
+        [0x528FBDCC77457D92, 0x1E9D15D804002A1A, 0x8DA11AAD27A3FCE6, 0x8DA11AAD27A3FCE6, 0x8DA11AAD27A3FCE6],
+        [0x87B3199896CB0A78, 0x53DA90E4F88D9BC4, 0xE63929B5BC775626, 0x17F6588BD2913D7B, 0x17F6588BD2913D7B],
+        [0x7EA56960642F5A4B, 0xC3E349298B17BF69, 0xDA66CCCF82B4DABD, 0x36CAC73545AA663D, 0x36CAC73545AA663D],
+        [0xC09FE2FE6F0C5FB3, 0x85A2633D3F61FC92, 0x9EAEEC7F8A73D71A, 0x2B439302357D2343, 0x2B439302357D2343],
+    ]
+    for i in 0..4 {
+        let (t, n, k) = cases[i]
+        let x = pseudo(t, k, 1)?
+        let w = pseudo(n, k, 2)?
+        let naive = naive_linear(x, w)
+        let par = linear(x, w)
+        let ser = linear_serial(x, w)
+        assert hash_f32s(x.data.view_of()) == want[i][0]
+        assert hash_f32s(w.data.view_of()) == want[i][1]
+        assert hash_f32s(naive.data.view_of()) == want[i][2]
+        assert hash_f32s(par.data.view_of()) == want[i][3]
+        assert hash_f32s(ser.data.view_of()) == want[i][4]
+    }
+}
+
+test "f16 conversion matches the Rust reference over an exponent sweep" {
+    let h = HASH_SEED
+    for sign in 0..2 {
+        for exp in 0..256 {
+            for j in 0..2048 {
+                let bits: u32 = (sign.to_u32() << 31) | (exp.to_u32() << 23) | (j.to_u32() * 4096)
+                let v = f32_to_f16_rne_bits(std.f32.from_bits(bits)).to_u64()
+                h = hash_mix(h, v)
+            }
+        }
+    }
+    assert h == 0x72C1EE8A9EC3F325
+}
+
+test "f16 conversion matches the Rust reference on random bit patterns" {
+    let h = HASH_SEED
+    let st: u64 = 0x123456789ABCDEF0
+    for _ in 0..65536 {
+        st = std.u64.wrapping_add(st, 0x9E3779B97F4A7C15)
+        let z0 = st
+        let z1 = std.u64.wrapping_mul(z0 ^ (z0 >> 30), 0xBF58476D1CE4E5B9)
+        let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27), 0x94D049BB133111EB)
+        let z3 = z2 ^ (z2 >> 31)
+        let bits: u32 = z3.to_u32()
+        h = hash_mix(h, f32_to_f16_rne_bits(std.f32.from_bits(bits)).to_u64())
+    }
+    assert h == 0x74992B76CDFA74EE
+}
+
+test "activations stay within one ULP of the Rust reference" {
+    // Rust's `f32::exp` is libm `expf` and Blood's `std.f32.exp` is its own
+    // implementation, so the activations agree to 1 ULP rather than bit for bit.
+    let idxs: [i32; 13] = [-20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40]
+    let sig_ref: [u32; 13] = [
+        939476812, 961210446, 983638983, 1006536474, 1027752354, 1047937734, 1059786331,
+        1064138102, 1065149734, 1065320890, 1065348126, 1065352416, 1065353090,
+    ]
+    let silu_ref: [u32; 13] = [
+        3114659415, 3134774138, 3154572381, 3172617908, 3188830521, 3196950936, 1055881856,
+        1075274057, 1082857378, 1086823770, 1090621321, 1092563266, 1094503536,
+    ]
+    let softplus_ref: [u32; 13] = [
+        939477066, 961211732, 983645481, 1006601597, 1028064135, 1049417565, 1066218803,
+        1076364033, 1082994884, 1086853069, 1090624216, 1092563813, 1094503637,
+    ]
+    for i in 0..13 {
+        let x = idxs[i].to_f32() * 0.37 - 3.0
+        assert ulp_distance(sigmoid(x), sig_ref[i]) <= 1
+        assert ulp_distance(silu(x), silu_ref[i]) <= 1
+        assert ulp_distance(softplus(x), softplus_ref[i]) <= 1
+    }
+}
+
+test "rms_norm matches the Rust reference bit for bit" {
+    let gx = Gaussian.new(7)
+    let x = Vec.with_capacity<f32>(24)
+    for _ in 0..24 {
+        x.push(gx.sample())
+    }
+    let gw = Gaussian.new(8)
+    let w = Vec.with_capacity<f32>(6)
+    for _ in 0..6 {
+        w.push(gw.sample())
+    }
+    rms_norm_eps(mut x.view_of_mut(), w.view_of(), 3, NormScale.ZeroCentered, 0.000001)
+    assert hash_f32s(x.view_of()) == 0x1324797B20181906
+
+    let x2 = Vec.with_capacity<f32>(24)
+    for _ in 0..24 {
+        let fresh = Gaussian.new(9)
+        x2.push(fresh.sample())
+    }
+    rms_norm_eps(mut x2.view_of_mut(), w.view_of(), 2, NormScale.Plain, 0.00001)
+    assert hash_f32s(x2.view_of()) == 0xC3A61377D27B3F1D
+}
+
+test "softmax stays within one ULP of the Rust reference" {
+    let v = Vec.with_capacity<f32>(20)
+    let i: i32 = -8
+    while i <= 11 {
+        v.push(i.to_f32() * 0.61 + 0.25)
+        i += 1
+    }
+    softmax_in_place(mut v.view_of_mut())
+    let want: [u32; 20] = [
+        915266635, 922913496, 930103569, 937235945, 944468561, 951793395, 959203101, 966690914,
+        974250597, 981876413, 989270436, 996367179, 1003566999, 1010861666, 1018243609,
+        1025705868, 1033242038, 1040846219, 1048449970, 1055510069,
+    ]
+    for i in 0..20 {
+        assert ulp_distance(v[i], want[i]) <= 1
+    }
+}
+
+test "argsort_desc orders specials like Rust total_cmp" {
+    let specials: Vec<f32> = [
+        0.0,
+        -0.0,
+        std.f32.NAN,
+        -std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        1.0,
+        -1.0,
+        std.f32.MIN_POSITIVE,
+        -std.f32.MIN_POSITIVE,
+        3.5,
+        3.5,
+    ]
+    let order = argsort_desc(specials.view_of())
+    let want: [u64; 12] = [2, 4, 10, 11, 6, 8, 0, 1, 9, 7, 5, 3]
+    assert order.len() == 12
+    for i in 0..12 {
+        assert order[i] == want[i]
+    }
+}
+
+test "gaussian samples match the Rust reference bit for bit" {
+    let g = Gaussian.new(42)
+    let h = HASH_SEED
+    for _ in 0..16 {
+        h = hash_mix(h, std.f32.to_bits(g.sample()).to_u64())
+    }
+    assert h == 0xFFBC6F13E046EC6C
+}
+
+test "dot matches the Rust reference bit for bit" {
+    let h = HASH_SEED
+    let lens: [u64; 9] = [1, 2, 7, 8, 9, 13, 16, 17, 37]
+    for len in lens {
+        let a = pseudo(1, len, 100 + len)?
+        let b = pseudo(1, len, 200 + len)?
+        h = hash_mix(h, std.f32.to_bits(dot(a.row(0), b.row(0))).to_u64())
+    }
+    assert h == 0x5DC84282E1A1397E
+}
+
+test "mat helpers and par_map behave like the Rust reference" {
+    let z = Mat.zeros(2, 3)
+    assert z.rows == 2 && z.cols == 3 && z.data.len() == 6
+    assert z.data[5] == 0.0
+
+    let five: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let short = try {
+        Mat.from_vec(2, 3, move five)?
+        "no error"
+    } catch {
+        e => e.format()
+    }
+    assert short == "matrix 2x3 needs 6 values, got 5"
+
+    let none: Vec<f32> = []
+    let overflow = try {
+        Mat.from_vec(std.u64.MAX, 2, move none)?
+        "no error"
+    } catch {
+        e => e.format()
+    }
+    assert overflow == "matrix 18446744073709551615x2 needs 18446744073709551615 values, got 0"
+
+    let vals: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let m = Mat.from_vec(3, 2, move vals)?
+    let r1 = m.row(1)
+    assert r1.len() == 2 && r1[0] == 3.0 && r1[1] == 4.0
+    let last = m.last_row()
+    assert last[0] == 5.0 && last[1] == 6.0
+    let tail = m.tail_rows(1)
+    assert tail.rows == 2 && tail.cols == 2 && tail.data[0] == 3.0 && tail.data[3] == 6.0
+
+    let m2 = Mat.zeros(2, 2)
+    let rm = m2.row_mut(1)
+    rm[0] = 7.0
+    assert m2.data[2] == 7.0 && m2.data[0] == 0.0
+
+    let squares = par_map(4, { i => i * i })
+    assert squares.len() == 4 && squares[0] == 0 && squares[3] == 9
+    let none_out = par_map(0, { i => i })
+    assert none_out.len() == 0
+
+    // Mat equality follows IEEE `==` (`f32` PartialEq): NaN never equals, -0.0 == 0.0.
+    let nan_a: Vec<f32> = [std.f32.NAN]
+    let nan_b: Vec<f32> = [std.f32.NAN]
+    let zero_a: Vec<f32> = [0.0]
+    let neg_zero: Vec<f32> = [-0.0]
+    let ma = Mat.from_vec(1, 1, move nan_a)?
+    let mb = Mat.from_vec(1, 1, move nan_b)?
+    let mz = Mat.from_vec(1, 1, move zero_a)?
+    let mnz = Mat.from_vec(1, 1, move neg_zero)?
+    assert !(ma == mb)
+    assert mz == mnz
+
+    // Chunks go to `f` in index order, each with its own disjoint slice.
+    let chunks: [u64; 5] = [0, 0, 0, 0, 0]
+    par_chunks_mut(mut chunks, 2, { idx, c => mark_chunk(idx, mut c) })
+    assert chunks[0] == 10 && chunks[1] == 10 && chunks[2] == 20 && chunks[3] == 20 && chunks[4] == 30
+}
+
+priv fn mark_chunk(idx: u64, mut c: [u64]) {
+    for j in 0..c.len() {
+        c[j] = 10 * (idx + 1)
+    }
+}

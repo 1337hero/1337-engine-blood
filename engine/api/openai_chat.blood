@@ -1,0 +1,498 @@
+/// Port of 1337-engine's `src/api/openai_chat.rs`: OpenAI Chat Completions API
+/// (`/v1/chat/completions`), with `<tool_call>` XML tool calling.
+namespace engine.api.openai_chat
+
+/// The HTTP status line and headers Rust writes to the `TcpStream` before any SSE frame.
+const SSE_HEADER: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+
+/// Parse a chat completions request into a GenRequest.
+pub fn parse_request(
+    req: std.json.Value,
+    template: engine.chat.ChatTemplate,
+    tok: engine.tokenizer.Tokenizer,
+    default_kwargs: std.json.Value,
+    defaults: engine.sampler.SampleParams,
+) -> engine.api.internal.GenRequest needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    match engine.api.internal.json_u64_at(req, "n") {
+        .Some(n) => {
+            if n > 1 {
+                fail engine.sched.SchedError.Unsupported {
+                    param: "n"
+                    message: "n > 1 is not supported; this model serves one completion per request"
+                }
+            }
+        }
+        .None => {}
+    }
+
+    engine.api.internal.reject_unsupported(req)?
+
+    let messages = match engine.api.internal.json_get(req, "messages") {
+        .Some(found) => found
+        .None => fail engine.sched.SchedError.Invalid {
+            param: Option.Some("messages")
+            message: "missing messages"
+        }
+    }
+
+    let tools: Option<std.json.Value> = if engine.api.internal.tools_allowed(req)? {
+        engine.api.internal.json_get(req, "tools")
+    } else {
+        .None
+    }
+
+    let kwargs = engine.api.internal.merge_kwargs(
+        default_kwargs,
+        engine.api.internal.json_get(req, "chat_template_kwargs")
+    )
+    let kwargs = if engine.api.internal.json_has(kwargs, "reasoning_effort") {
+        kwargs
+    } else {
+        match engine.api.internal.json_get(req, "reasoning_effort") {
+            .Some(effort) => engine.api.internal.json_set(move kwargs, "reasoning_effort", effort)
+            .None => kwargs
+        }
+    }
+
+    let prompt_ids = match try template.encode(tok, messages, tools, kwargs) {
+        .Ok(ids) => ids
+        .Err(e) => fail engine.api.internal.chat_error(move e)
+    }
+    let thinking_on = template.thinking_enabled(kwargs)
+
+    let sampling = engine.api.internal.parse_sampling(req, defaults)?
+    let stop = engine.api.internal.parse_stop(req, "stop")?
+    let max_tokens: u64 = match engine.api.internal.json_get(req, "max_completion_tokens") {
+        .Some(_) => engine.api.internal.json_u64_at(req, "max_completion_tokens") ?? std.u64.MAX
+        .None => engine.api.internal.json_u64_at(req, "max_tokens") ?? std.u64.MAX
+    }
+    let stream = engine.api.internal.json_bool_at(req, "stream") ?? false
+    let include_usage = match engine.api.internal.json_pointer_get(req, "/stream_options/include_usage") {
+        .Some(found) => std.json.Value.as_bool(found) ?? false
+        .None => false
+    }
+
+    let top = engine.api.internal.top_logprobs(req, "top_logprobs")?
+    let logprobs: Option<u64> = match engine.api.internal.json_get(req, "logprobs") {
+        .Some(value) => {
+            if value.is_bool() {
+                if std.json.Value.as_bool(value) ?? false {
+                    .Some(top ?? 0)
+                } else {
+                    match top {
+                        .None => .None
+                        .Some(_) => fail engine.sched.SchedError.Invalid {
+                            param: Option.Some("top_logprobs")
+                            message: "top_logprobs requires logprobs to be true"
+                        }
+                    }
+                }
+            } else if value.is_null() {
+                match top {
+                    .None => .None
+                    .Some(_) => fail engine.sched.SchedError.Invalid {
+                        param: Option.Some("top_logprobs")
+                        message: "top_logprobs requires logprobs to be true"
+                    }
+                }
+            } else {
+                fail engine.sched.SchedError.Invalid {
+                    param: Option.Some("logprobs")
+                    message: "logprobs must be a boolean"
+                }
+            }
+        }
+        .None => match top {
+            .None => .None
+            .Some(_) => fail engine.sched.SchedError.Invalid {
+                param: Option.Some("top_logprobs")
+                message: "top_logprobs requires logprobs to be true"
+            }
+        }
+    }
+
+    engine.api.internal.GenRequest {
+        prompt: engine.api.internal.Prompt.Ids(prompt_ids)
+        max_tokens
+        sampling
+        stop
+        thinking: if thinking_on {
+            engine.api.internal.Thinking.Enabled
+        } else {
+            engine.api.internal.Thinking.Disabled
+        }
+        stream
+        stream_include_usage: include_usage
+        echo: false
+        return_tokens: false
+        tools: engine.api.toolcall.ToolSchemas.new(tools)
+        logprobs
+    }
+}
+
+/// Generate response ID and timestamp for chat completion.
+priv fn gen_ids() -> (str, u64) needs { std.sys.Clock } {
+    let now = engine.api.internal.unix_nanos()
+    let hex = std.text.Builder.new()
+    hex.push_hex(now, 0, std.enc.Case.Lower)
+    ("chatcmpl-${hex.finish()}", now / 1_000_000_000)
+}
+
+/// Build usage object from Done.
+priv fn usage(d: engine.sched.Done) -> std.json.Value {
+    engine.api.internal.json_object([
+        ("prompt_tokens", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("completion_tokens", engine.api.internal.json_u64(d.completion_tokens)),
+        ("total_tokens", engine.api.internal.json_u64(d.prompt_tokens + d.completion_tokens)),
+        (
+            "prompt_tokens_details",
+            engine.api.internal.json_object([
+                ("cached_tokens", engine.api.internal.json_u64(d.cached_tokens))
+            ])
+        ),
+    ])
+}
+
+/// Build timings object from Done.
+priv fn timings(d: engine.sched.Done) -> std.json.Value {
+    let predicted_per_second: f64 = if d.decode_s > 0.0 {
+        std.u64.saturating_sub(d.completion_tokens, 1).to_f64() / d.decode_s
+    } else {
+        0.0
+    }
+    engine.api.internal.json_object([
+        ("prompt_n", engine.api.internal.json_u64(d.prompt_tokens - d.cached_tokens)),
+        ("prompt_ms", engine.api.internal.json_f64(d.prefill_s * 1e3)),
+        ("predicted_n", engine.api.internal.json_u64(d.completion_tokens)),
+        ("predicted_ms", engine.api.internal.json_f64(d.decode_s * 1e3)),
+        ("predicted_per_second", engine.api.internal.json_f64(predicted_per_second)),
+        ("draft_n", engine.api.internal.json_u64(d.drafted)),
+        ("draft_n_accepted", engine.api.internal.json_u64(d.accepted)),
+    ])
+}
+
+/// Add the per-call `index` field the streaming `tool_calls` delta requires.
+priv fn indexed_tool_calls(move value: std.json.Value) -> std.json.Value {
+    match move value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            while i < items.len() {
+                let entry = items[i].clone()
+                out.push(engine.api.internal.json_set(move entry, "index", engine.api.internal.json_u64(i)))
+                i += 1
+            }
+            std.json.Value.List { items: out }
+        }
+        other => other
+    }
+}
+
+/// Handle non-streaming chat completion. `logprobs` holds the tokenizer when the request asked
+/// for log-probabilities; they cover every generated token, reasoning and tool calls included.
+pub fn handle_sync(
+    events: [engine.sched.Event],
+    model: str,
+    mut parser: engine.api.parser.ResponseParser,
+    logprobs: Option<engine.tokenizer.Tokenizer>,
+) -> std.json.Value needs { std.sys.Clock } fails { engine.sched.SchedError } {
+    let (id, created) = gen_ids()
+
+    let total = engine.api.parser.ResponseDelta.empty()
+    let scored: Vec<std.json.Value> = Vec.new()
+    let done_info: Option<engine.sched.Done> = .None
+
+    for ev in events {
+        match ev {
+            .Text(_) => {
+                match parser.push_event(ev) {
+                    .Some(delta) => total.extend(delta)
+                    .None => {}
+                }
+            }
+            .Special { .. } => {
+                match parser.push_event(ev) {
+                    .Some(delta) => total.extend(delta)
+                    .None => {}
+                }
+            }
+            .Logprobs(list) => {
+                collect_scored(mut scored, list, logprobs)
+            }
+            .Done(d) => {
+                done_info = .Some(d.clone())
+            }
+            .Error(e) => fail e.clone()
+        }
+    }
+
+    total.extend(parser.finish())
+    let reasoning = total.reasoning.clone()
+    let content = total.content.clone()
+    let calls = total.calls.clone()
+
+    let d = match done_info {
+        .Some(done) => done
+        .None => fail engine.sched.SchedError.Stopped
+    }
+
+    let msg = engine.api.internal.json_object([("role", engine.api.internal.json_string("assistant"))])
+    let msg = if !calls.is_empty() {
+        let with_calls = engine.api.internal.json_set(
+            move msg,
+            "tool_calls",
+            engine.api.toolcall.tool_calls_to_openai(calls)
+        )
+        if !content.is_empty() {
+            engine.api.internal.json_set(move with_calls, "content", engine.api.internal.json_string(content))
+        } else {
+            engine.api.internal.json_set(move with_calls, "content", std.json.Value.Null)
+        }
+    } else {
+        engine.api.internal.json_set(move msg, "content", engine.api.internal.json_string(content))
+    }
+    let msg = if !reasoning.is_empty() {
+        engine.api.internal.json_set(move msg, "reasoning_content", engine.api.internal.json_string(reasoning))
+    } else {
+        msg
+    }
+
+    let finish_reason = if !calls.is_empty() { "tool_calls" } else { "" }
+    let finish_reason = if calls.is_empty() { d.finish_reason.clone() } else { finish_reason }
+
+    let choice_logprobs = match logprobs {
+        .Some(_) => engine.api.internal.json_object([
+            ("content", engine.api.internal.json_array(scored)),
+            ("refusal", std.json.Value.Null),
+        ])
+        .None => std.json.Value.Null
+    }
+    let choice = engine.api.internal.json_object([
+        ("index", engine.api.internal.json_u64(0)),
+        ("message", msg),
+        ("logprobs", choice_logprobs),
+        ("finish_reason", engine.api.internal.json_string(finish_reason)),
+    ])
+
+    engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(id)),
+        ("object", engine.api.internal.json_string("chat.completion")),
+        ("created", engine.api.internal.json_u64(created)),
+        ("model", engine.api.internal.json_string(model)),
+        ("choices", engine.api.internal.json_array([choice])),
+        ("usage", usage(d)),
+        ("timings", timings(d)),
+    ])
+}
+
+/// Score `list` into `scored` when the request asked for log-probabilities.
+fn collect_scored(
+    mut scored: Vec<std.json.Value>,
+    list: Vec<engine.sampler.TokenLogprob>,
+    logprobs: Option<engine.tokenizer.Tokenizer>,
+) {
+    match logprobs {
+        .Some(tok) => {
+            for lp in list {
+                scored.push(engine.api.internal.logprob_json(lp, tok))
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Streaming state mirroring the Rust `chunk` closure (plus the flushed frames).
+struct ChatStream {
+    id: str
+    created: u64
+    model: str
+    with_logprobs: bool
+    /// Tokens scored but not yet attached to a chunk.
+    scored: Vec<std.json.Value>
+    frames: Vec<str>
+}
+
+/// The chunk object, taking any tokens scored since the previous chunk.
+fn ChatStream.chunk_value(mut s: ChatStream, delta: std.json.Value, finish: std.json.Value) -> std.json.Value {
+    let choice = engine.api.internal.json_object([
+        ("index", engine.api.internal.json_u64(0)),
+        ("delta", delta.clone()),
+        ("finish_reason", finish.clone()),
+    ])
+    let choice = if s.with_logprobs {
+        let entry = if s.scored.is_empty() {
+            std.json.Value.Null
+        } else {
+            let taken = std.mem.take(mut s.scored)
+            engine.api.internal.json_object([
+                ("content", engine.api.internal.json_array(taken)),
+                ("refusal", std.json.Value.Null),
+            ])
+        }
+        engine.api.internal.json_set(move choice, "logprobs", entry)
+    } else {
+        choice
+    }
+    engine.api.internal.json_object([
+        ("id", engine.api.internal.json_string(s.id)),
+        ("object", engine.api.internal.json_string("chat.completion.chunk")),
+        ("created", engine.api.internal.json_u64(s.created)),
+        ("model", engine.api.internal.json_string(s.model)),
+        ("choices", engine.api.internal.json_array([choice])),
+    ])
+}
+
+fn ChatStream.send(mut s: ChatStream, value: std.json.Value) {
+    s.frames.push("data: ${engine.api.internal.json_text(value)}\n\n")
+}
+
+fn ChatStream.chunk(mut s: ChatStream, delta: std.json.Value, finish: std.json.Value) {
+    let value = s.chunk_value(delta, finish)
+    s.send(value)
+}
+
+/// Handle streaming chat completion. With `logprobs` (see `handle_sync`), each chunk carries the
+/// tokens scored since the previous chunk; the finishing chunk carries any that remain.
+///
+/// Blood has no socket here: the Rust writes each frame to a `TcpStream` and flushes, so this
+/// returns the frames it would write, in order (the HTTP header first, `data: [DONE]\n\n` last).
+pub fn handle_stream(
+    events: [engine.sched.Event],
+    model: str,
+    mut parser: engine.api.parser.ResponseParser,
+    include_usage: bool,
+    logprobs: Option<engine.tokenizer.Tokenizer>,
+) -> Vec<str> needs { std.sys.Clock } {
+    let (id, created) = gen_ids()
+
+    let st = ChatStream {
+        id
+        created
+        model: model.clone()
+        with_logprobs: logprobs.is_some()
+        scored: Vec.new()
+        frames: Vec.new()
+    }
+    st.frames.push(SSE_HEADER.clone())
+
+    st.chunk(
+        engine.api.internal.json_object([
+            ("role", engine.api.internal.json_string("assistant")),
+            ("content", engine.api.internal.json_string("")),
+        ]),
+        std.json.Value.Null
+    )
+
+    let all_calls: Vec<engine.api.toolcall.ToolCall> = Vec.new()
+
+    for ev in events {
+        match ev {
+            .Text(_) => {
+                match parser.push_event(ev) {
+                    .Some(delta) => {
+                        emit_delta(mut st, delta, mut all_calls)
+                    }
+                    .None => {}
+                }
+            }
+            .Special { .. } => {
+                match parser.push_event(ev) {
+                    .Some(delta) => {
+                        emit_delta(mut st, delta, mut all_calls)
+                    }
+                    .None => {}
+                }
+            }
+            .Logprobs(list) => {
+                collect_scored(mut st.scored, list, logprobs)
+            }
+            .Error(e) => {
+                let tail = parser.finish()
+                emit_delta_text(mut st, tail)
+                st.send(engine.api.internal.openai_error_body(e))
+                break
+            }
+            .Done(d) => {
+                let tail = parser.finish()
+                emit_delta_text(mut st, tail)
+                std.Vec.append_cloned(mut all_calls, tail.calls)
+
+                if !all_calls.is_empty() {
+                    let tc = indexed_tool_calls(engine.api.toolcall.tool_calls_to_openai(all_calls))
+                    st.chunk(
+                        engine.api.internal.json_object([("tool_calls", tc)]),
+                        std.json.Value.Null
+                    )
+                }
+
+                let finish_reason = if !all_calls.is_empty() {
+                    "tool_calls"
+                } else {
+                    d.finish_reason.clone()
+                }
+
+                let fin = st.chunk_value(
+                    engine.api.internal.json_object([]),
+                    engine.api.internal.json_string(finish_reason)
+                )
+                let fin = engine.api.internal.json_set(move fin, "timings", timings(d))
+                st.send(fin)
+
+                if include_usage {
+                    st.send(engine.api.internal.json_object([
+                        ("id", engine.api.internal.json_string(st.id)),
+                        ("object", engine.api.internal.json_string("chat.completion.chunk")),
+                        ("created", engine.api.internal.json_u64(st.created)),
+                        ("model", engine.api.internal.json_string(st.model)),
+                        ("choices", engine.api.internal.json_array([])),
+                        ("usage", usage(d)),
+                    ]))
+                }
+            }
+        }
+    }
+
+    st.frames.push("data: [DONE]\n\n")
+    st.frames
+}
+
+/// Send a delta's reasoning and content chunks and collect its tool calls.
+fn emit_delta(
+    mut st: ChatStream,
+    delta: engine.api.parser.ResponseDelta,
+    mut all_calls: Vec<engine.api.toolcall.ToolCall>,
+) {
+    if !delta.reasoning.is_empty() {
+        st.chunk(
+            engine.api.internal.json_object([
+                ("reasoning_content", engine.api.internal.json_string(delta.reasoning))
+            ]),
+            std.json.Value.Null
+        )
+    }
+    if !delta.content.is_empty() {
+        st.chunk(
+            engine.api.internal.json_object([("content", engine.api.internal.json_string(delta.content))]),
+            std.json.Value.Null
+        )
+    }
+    std.Vec.append_cloned(mut all_calls, delta.calls)
+}
+
+/// Send a finished delta's remaining reasoning and content chunks (tool calls ride the finish).
+fn emit_delta_text(mut st: ChatStream, delta: engine.api.parser.ResponseDelta) {
+    if !delta.reasoning.is_empty() {
+        st.chunk(
+            engine.api.internal.json_object([
+                ("reasoning_content", engine.api.internal.json_string(delta.reasoning))
+            ]),
+            std.json.Value.Null
+        )
+    }
+    if !delta.content.is_empty() {
+        st.chunk(
+            engine.api.internal.json_object([("content", engine.api.internal.json_string(delta.content))]),
+            std.json.Value.Null
+        )
+    }
+}

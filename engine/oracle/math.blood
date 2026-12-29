@@ -1,0 +1,383 @@
+namespace engine.oracle.math
+
+// fp32 CPU reference math for the oracle, ported from `src/oracle/math.rs`.
+// This is ground truth for the GPU path, so accumulation order, rounding and
+// edge cases follow the Rust code exactly (LANES-wide dot accumulators, the
+// block tiling over output rows, the row-major `out_t` layout and its transpose).
+
+// Independent fp32 accumulators in `dot_tile`'s inner loop.
+priv const LANES: u64 = 8
+
+// Weight rows per output chunk of Rust's threaded `linear`.
+priv const W_ROWS_PER_TASK: u64 = 32
+
+@derive(Copy)
+pub enum MathError {
+    ShapeMismatch { rows: u64, cols: u64, want: u64, got: u64 }
+}
+
+pub fn MathError.format(move e: MathError) -> str {
+    match e {
+        .ShapeMismatch { rows, cols, want, got } =>
+            "matrix ${rows}x${cols} needs $want values, got $got",
+    }
+}
+
+@derive(Eq)
+pub struct Mat {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f32>
+}
+
+// Rust panics when `rows * cols` overflows; `*` traps on overflow here too.
+pub fn Mat.zeros(rows: u64, cols: u64) -> Mat {
+    Mat { rows, cols, data: Vec.filled<f32>(rows * cols, 0.0) }
+}
+
+pub fn Mat.from_vec(rows: u64, cols: u64, move data: Vec<f32>) -> Mat fails { MathError } {
+    let fits = try {
+        let len = std.u64.checked_mul(rows, cols)?
+        len == data.len()
+    } catch {
+        std.Overflow { .. } => false
+    }
+    if !fits {
+        fail MathError.ShapeMismatch {
+            rows
+            cols
+            want: std.u64.saturating_mul(rows, cols)
+            got: data.len()
+        }
+    }
+    Mat { rows, cols, data }
+}
+
+pub fn Mat.row(mat: Mat, r: u64) -> [f32] {
+    assert r < mat.rows
+    mat.data.view_of()[r * mat.cols..(r + 1) * mat.cols]
+}
+
+pub fn Mat.row_mut(mut mat: Mat, r: u64) -> [f32] {
+    assert r < mat.rows
+    mat.data.slice_mut(r * mat.cols, (r + 1) * mat.cols)
+}
+
+pub fn Mat.last_row(mat: Mat) -> [f32] {
+    assert mat.rows > 0
+    mat.row(mat.rows - 1)
+}
+
+pub fn Mat.tail_rows(mat: Mat, start: u64) -> Mat {
+    assert start <= mat.rows
+    Mat {
+        rows: mat.rows - start
+        cols: mat.cols
+        data: std.slice.to_vec(mat.data.view_of()[start * mat.cols..])
+    }
+}
+
+// Rust runs this chunked loop on a thread pool. The chunk index and the chunk
+// slice handed to `f` are the same, and the calls happen in chunk order, so the
+// results are identical; only the parallelism is gone.
+pub fn par_chunks_mut<T>(mut data: [T], chunk_len: u64, f: |u64, mut [T]| -> () from {}) {
+    assert chunk_len > 0
+    std.slice.chunks_mut_each(mut data, chunk_len, f)
+}
+
+// Serial equivalent of Rust's `par_map`: `f(0) .. f(n - 1)` in index order.
+pub fn par_map<R>(n: u64, f: |u64| -> R) -> Vec<R> {
+    let out: Vec<R> = Vec.with_capacity<R>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(f(i))
+        i += 1
+    }
+    out
+}
+
+// One entry of Rust's `dot_tile`: LANES accumulators over the LANES-wide body,
+// summed lane 0..7 left to right, then the scalar tail, added last.
+priv fn dot_lane_slice(a: [f32], b: [f32]) -> f32 {
+    let k = a.len()
+    assert k == b.len()
+    let body = k - k % LANES
+    let acc: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0
+    while i < body {
+        acc[0] += a[i] * b[i]
+        acc[1] += a[i + 1] * b[i + 1]
+        acc[2] += a[i + 2] * b[i + 2]
+        acc[3] += a[i + 3] * b[i + 3]
+        acc[4] += a[i + 4] * b[i + 4]
+        acc[5] += a[i + 5] * b[i + 5]
+        acc[6] += a[i + 6] * b[i + 6]
+        acc[7] += a[i + 7] * b[i + 7]
+        i += LANES
+    }
+    let sum: f32 = 0.0
+    for l in 0..LANES {
+        sum += acc[l]
+    }
+    let tail: f32 = 0.0
+    let j = body
+    while j < k {
+        tail += a[j] * b[j]
+        j += 1
+    }
+    sum + tail
+}
+
+// The length guard Rust's `dot_tile` asserts before accumulating.
+priv fn dot_lengths_ok(a: [f32], b: [f32]) -> bool {
+    a.len() == b.len()
+}
+
+// Rust tiles the output in 4x4, 4x1, 1x4 and 1x1 blocks of `dot_tile<R, C>`.
+// Each (r, c) entry accumulates independently, so the block shape never changes
+// a value; the tiling is kept because the output indices and loop structure are
+// the same as Rust's.
+priv fn linear_block_t(x: Mat, w: Mat, n0: u64, mut out_t: [f32]) {
+    let t_len = x.rows
+    let n_rows = out_t.len() / t_len
+    let t: u64 = 0
+    while t < t_len {
+        let tr: u64 = if t + 4 <= t_len { 4 } else { 1 }
+        let n: u64 = 0
+        while n < n_rows {
+            let nc: u64 = if n + 4 <= n_rows { 4 } else { 1 }
+            let r0: u64 = 0
+            while r0 < tr {
+                let c0: u64 = 0
+                while c0 < nc {
+                    let row_x = x.row(t + r0)
+                    let row_w = w.row(n0 + n + c0)
+                    out_t[(n + c0) * t_len + t + r0] = dot_lane_slice(row_x, row_w)
+                    c0 += 1
+                }
+                r0 += 1
+            }
+            n += nc
+        }
+        t += tr
+    }
+}
+
+priv fn transpose(t_major: [f32], rows: u64, cols: u64) -> Mat {
+    let out = Mat.zeros(rows, cols)
+    for c in 0..cols {
+        for r in 0..rows {
+            out.data[r * cols + c] = t_major[c * rows + r]
+        }
+    }
+    out
+}
+
+priv fn check_linear(x: Mat, w: Mat) {
+    assert x.cols == w.cols
+}
+
+// Rust splits `out_t` into `W_ROWS_PER_TASK * x.rows` chunks and hands each chunk
+// to a worker. The chunks are disjoint slices of one buffer and each element is
+// written once, so running them in index order (serially) yields the same `out_t`.
+pub fn linear(x: Mat, w: Mat) -> Mat {
+    check_linear(x, w)
+    if x.rows == 0 || w.rows == 0 {
+        return Mat.zeros(x.rows, w.rows)
+    }
+    let total = w.rows * x.rows
+    let out_t: Vec<f32> = Vec.filled<f32>(total, 0.0)
+    let chunk_len = W_ROWS_PER_TASK * x.rows
+    let n_chunks = total / chunk_len + if total % chunk_len == 0 { 0 } else { 1 }
+    let i: u64 = 0
+    while i < n_chunks {
+        let start = i * chunk_len
+        let end = if start + chunk_len <= total { start + chunk_len } else { total }
+        let chunk = out_t.slice_mut(start, end)
+        linear_block_t(x, w, i * W_ROWS_PER_TASK, mut chunk)
+        i += 1
+    }
+    transpose(out_t.view_of(), x.rows, w.rows)
+}
+
+pub fn linear_serial(x: Mat, w: Mat) -> Mat {
+    check_linear(x, w)
+    if x.rows == 0 || w.rows == 0 {
+        return Mat.zeros(x.rows, w.rows)
+    }
+    let out_t: Vec<f32> = Vec.filled<f32>(w.rows * x.rows, 0.0)
+    linear_block_t(x, w, 0, mut out_t.view_of_mut())
+    transpose(out_t.view_of(), x.rows, w.rows)
+}
+
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    assert dot_lengths_ok(a, b)
+    dot_lane_slice(a, b)
+}
+
+@derive(Copy, Eq)
+pub enum NormScale {
+    ZeroCentered
+    Plain
+}
+
+pub fn rms_norm_eps(mut x: [f32], w: [f32], group: u64, scale: NormScale, eps: f32) {
+    assert group > 0 && w.len() % group == 0 && x.len() % w.len() == 0
+    let width = w.len()
+    let rows = x.len() / width
+    for row in 0..rows {
+        let base = row * width
+        for g in 0..(width / group) {
+            let g0 = base + g * group
+            let var: f32 = 0.0
+            for j in 0..group {
+                let v = x[g0 + j]
+                var += v * v
+            }
+            var = var / group.to_f32()
+            let inv = 1.0 / std.f32.sqrt(var + eps)
+            for j in 0..group {
+                x[g0 + j] *= inv
+            }
+        }
+        for j in 0..width {
+            let wv = w[j]
+            let factor = match scale {
+                .ZeroCentered => 1.0 + wv
+                .Plain => wv
+            }
+            x[base + j] *= factor
+        }
+    }
+}
+
+// Rust's `f32::exp` is libm `expf`; `std.f32.exp` is Blood's own implementation, so
+// `sigmoid`, `silu`, `softplus` and `softmax_in_place` can differ from the Rust
+// reference by one ULP (`math_tests.blood` pins that bound). Everything else in
+// this module matches the Rust reference bit for bit.
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + std.f32.exp(-x))
+}
+
+pub fn softplus(x: f32) -> f32 {
+    let linear_threshold: f32 = 20.0
+    if x > linear_threshold { x } else { std.f32.log1p(std.f32.exp(x)) }
+}
+
+pub fn sign_zero_preserving(x: f32) -> f32 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+pub fn softmax_in_place(mut x: [f32]) {
+    let max: f32 = std.f32.NEG_INFINITY
+    for i in 0..x.len() {
+        max = std.f32.max(max, x[i])
+    }
+    for i in 0..x.len() {
+        x[i] = std.f32.exp(x[i] - max)
+    }
+    let sum: f32 = 0.0
+    for i in 0..x.len() {
+        sum += x[i]
+    }
+    for i in 0..x.len() {
+        x[i] /= sum
+    }
+}
+
+// `f32::total_cmp`'s sort key: flip every magnitude bit of a negative value so
+// signed integer order matches IEEE total order (-0.0 < +0.0 < NaN).
+priv fn total_cmp_key(x: f32) -> i32 {
+    let bits = std.f32.to_bits(x)
+    let flip: u32 = if (bits >> 31) != 0 { 0x7FFFFFFF } else { 0 }
+    (bits ^ flip).to_i32()
+}
+
+pub fn argsort_desc(values: [f32]) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity<u64>(values.len())
+    for i in 0..values.len() {
+        idx.push(i)
+    }
+    idx.sort_by { a, b => total_cmp_key(values[b]).cmp(total_cmp_key(values[a])) }
+    idx
+}
+
+priv fn round_shift(v: u32, shift: u32) -> u32 {
+    let q: u32 = v >> shift
+    let rem: u32 = v & ((1 << shift) - 1)
+    let half: u32 = 1 << (shift - 1)
+    if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+}
+
+pub fn f32_to_f16_rne_bits(x: f32) -> u16 {
+    let b = std.f32.to_bits(x)
+    let sign: u16 = ((b >> 16) & 0x8000).to_u16()
+    let exp: i32 = ((b >> 23) & 0xFF).to_i32()
+    let man: u32 = b & 0x7F_FFFF
+    if exp == 0xFF {
+        let nan: u16 = if man != 0 { 0x200 } else { 0 }
+        return sign | 0x7C00 | nan
+    }
+    let e: i32 = exp - 127 + 15
+    if e >= 0x1F {
+        return sign | 0x7C00
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign
+        }
+        let full: u32 = man | 0x80_0000
+        return sign | round_shift(full, (14 - e).to_u32()).to_u16()
+    }
+    let bits: u32 = (e.to_u32() << 10) + round_shift(man, 13)
+    let clamped: u32 = if bits < 0x7C00 { bits } else { 0x7C00 }
+    sign | clamped.to_u16()
+}
+
+// Rust's `Gaussian` is move-only; every Blood field copies, so it derives `Copy`
+// (callers still keep it in a local and pass it `mut`, as Rust does with `&mut self`).
+@derive(Copy)
+pub struct Gaussian {
+    priv state: u64
+    priv spare: Option<f32>
+}
+
+pub fn Gaussian.new(seed: u64) -> Gaussian {
+    Gaussian { state: seed, spare: .None }
+}
+
+// SplitMix64, wrapping exactly like Rust's `wrapping_add`/`wrapping_mul`.
+priv fn Gaussian.next_u64(mut g: Gaussian) -> u64 {
+    g.state = std.u64.wrapping_add(g.state, 0x9E37_79B9_7F4A_7C15)
+    let z0 = g.state
+    let z1 = std.u64.wrapping_mul(z0 ^ (z0 >> 30), 0xBF58_476D_1CE4_E5B9)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27), 0x94D0_49BB_1331_11EB)
+    z2 ^ (z2 >> 31)
+}
+
+priv fn Gaussian.unit_open(mut g: Gaussian) -> f64 {
+    let span: u64 = 1 << 53
+    let bits = Gaussian.next_u64(mut g) >> 11
+    (bits.to_f64() + 0.5) / span.to_f64()
+}
+
+pub fn Gaussian.sample(mut g: Gaussian) -> f32 {
+    if g.spare is .Some(taken) {
+        g.spare = .None
+        return taken
+    }
+    let r = std.f64.sqrt(-2.0 * std.f64.ln(Gaussian.unit_open(mut g)))
+    let theta = std.f64.TAU * Gaussian.unit_open(mut g)
+    g.spare = .Some((r * std.f64.sin(theta)).to_f32())
+    (r * std.f64.cos(theta)).to_f32()
+}

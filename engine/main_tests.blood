@@ -1,0 +1,522 @@
+namespace engine
+
+test "inspect resolves model directories and fitq paths like Rust" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fitq-main")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model = tmp.join("model.fitq")?
+        std.sys.Fs.write(model, std.bytes.of_str("x"))?
+        match resolve_model_dir(tmp.path()) {
+            .Some(path) => assert path == tmp.path()
+            .None => assert false
+        }
+        match resolve_model_dir(model) {
+            .Some(path) => assert path == tmp.path()
+            .None => assert false
+        }
+        assert resolve_model_dir(tmp.join("other.txt")?).is_none()
+    }
+}
+
+// Ports of `mod qsa_cli_tests` in `src/main.rs`. Every expected string in the message
+// checks below was read off `1337-engine <command> <model-dir> <args>`, which fails in
+// the argument parser before any engine or GPU work.
+
+priv fn vec_args(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+test "parse_qsa_options_accepts_valid_combinations" {
+    let defaults = parse_qsa_options(vec_args([]))?
+    assert defaults.mode is .Full
+    assert defaults.n_tokens == 6000
+    assert defaults.out == "/tmp/qsa_oracle"
+    assert defaults.perturb.is_none()
+
+    let custom = parse_qsa_options(vec_args([
+        "--out",
+        "/tmp/custom",
+        "parity",
+        "128",
+        "--perturb",
+        "0.05",
+    ]))?
+    assert custom.mode is .Parity
+    assert custom.n_tokens == 128
+    assert custom.out == "/tmp/custom"
+    match custom.perturb {
+        .Some(value) => assert std.f32.to_bits(value) == 0x3d4ccccd
+        .None => assert false
+    }
+
+    let zero_perturb = parse_qsa_options(vec_args(["--perturb", "0"]))?
+    assert zero_perturb.perturb.is_none()
+}
+
+test "parse_qsa_options_rejects_typos_missing_values_and_bad_bounds" {
+    let bad: Vec<Vec<str>> = Vec.new()
+    bad.push(vec_args(["--output", "/tmp/x"]))
+    bad.push(vec_args(["--raw", "full"]))
+    bad.push(vec_args(["--out"]))
+    bad.push(vec_args(["--out", ""]))
+    bad.push(vec_args(["--perturb"]))
+    bad.push(vec_args(["--perturb", "NaN"]))
+    bad.push(vec_args(["--perturb", "inf"]))
+    bad.push(vec_args(["--perturb", "-0.1"]))
+    bad.push(vec_args(["full", "0"]))
+    bad.push(vec_args(["parity", "20"]))
+    bad.push(vec_args(["full", "100", "extra"]))
+    assert bad.len() == 11
+    let i: u64 = 0
+    while i < bad.len() {
+        match try parse_qsa_options(bad[i]) {
+            .Ok(_) => assert false
+            .Err(_) => assert true
+        }
+        i += 1
+    }
+}
+
+test "bench_mode_parses_kernel_and_greedy_flags" {
+    assert parse_bench_mode([])? == BenchMode.Kernel { prefill_tokens: 2048 }
+    assert parse_bench_mode(vec_args(["--prefill", "640", "--tp", "2"]))?
+        == BenchMode.Kernel { prefill_tokens: 640 }
+    assert parse_bench_mode(vec_args(["--greedy"]))?
+        == BenchMode.Greedy(GreedyBenchOptions {
+            max_new: BENCH_GREEDY_MAX_NEW
+            runs: BENCH_GREEDY_RUNS
+            ctx: BENCH_CTX
+            enable_thinking: false
+            prompt: BENCH_GREEDY_PROMPT.clone()
+        })
+    assert parse_bench_mode(vec_args([
+        "--greedy",
+        "--n",
+        "64",
+        "--runs",
+        "4",
+        "--ctx",
+        "8192",
+        "--think",
+        "--prompt",
+        "hello",
+        "--no-draft",
+        "--tp",
+        "2",
+        "--ple-host",
+    ]))?
+        == BenchMode.Greedy(GreedyBenchOptions {
+            max_new: 64
+            runs: 4
+            ctx: 8192
+            enable_thinking: true
+            prompt: "hello"
+        })
+}
+
+test "bench_mode_rejects_invalid_and_conflicting_flags" {
+    let bad: Vec<Vec<str>> = Vec.new()
+    bad.push(vec_args(["--prefill", "0"]))
+    bad.push(vec_args(["--prefill", "-1"]))
+    bad.push(vec_args(["--prefill", "abc"]))
+    bad.push(vec_args(["--prefill", "4097"]))
+    bad.push(vec_args(["--n", "64"]))
+    bad.push(vec_args(["--runs", "4"]))
+    bad.push(vec_args(["--think"]))
+    bad.push(vec_args(["--greedy", "--prefill", "512"]))
+    bad.push(vec_args(["--greedy", "--think", "--no-think"]))
+    bad.push(vec_args(["--greedy", "--n", "0"]))
+    bad.push(vec_args(["--greedy", "--runs", "0"]))
+    bad.push(vec_args(["--greedy", "--ctx", "100"]))
+    bad.push(vec_args(["--greedy", "--prompt", ""]))
+    bad.push(vec_args(["--greedy", "--bogus"]))
+    assert bad.len() == 14
+    let i: u64 = 0
+    while i < bad.len() {
+        match try parse_bench_mode(bad[i]) {
+            .Ok(_) => assert false
+            .Err(_) => assert true
+        }
+        i += 1
+    }
+}
+
+test "token_hash_and_diff_detect_mismatches" {
+    assert fnv1a64_u32([1, 2, 3]) == fnv1a64_u32([1, 2, 3])
+    assert !(fnv1a64_u32([1, 2, 3]) == fnv1a64_u32([1, 2, 4]))
+    // Ground truth from a throwaway Rust binary running `fnv1a64_u32`.
+    assert fnv1a64_u32([1, 2, 3]) == 18239313798490686357
+    assert fnv1a64_u32([1, 2, 4]) == 2102911828157386210
+    assert fnv1a64_u32([]) == 14695981039346656037
+    assert first_token_diff([1, 2, 3], [1, 2, 3]).is_none()
+    match first_token_diff([1, 2, 3], [1, 9, 3]) {
+        .Some(diff) => {
+            assert diff.0 == 1
+            match diff.1 {
+                .Some(value) => assert value == 2
+                .None => assert false
+            }
+            match diff.2 {
+                .Some(value) => assert value == 9
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    match first_token_diff([1, 2], [1, 2, 3]) {
+        .Some(diff) => {
+            assert diff.0 == 2
+            assert diff.1.is_none()
+            match diff.2 {
+                .Some(value) => assert value == 3
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+}
+
+test "prefill_prompt_repeats_seed_to_exact_length" {
+    let seed: [u32; 3] = [7, 9, 11]
+    assert prefill_prompt(seed, 8) == [7, 9, 11, 7, 9, 11, 7, 9]
+    assert prefill_prompt(seed, 3) == seed
+    assert prefill_prompt(seed, 0).is_empty()
+}
+
+// `parse_tp`, `opt` and `ple_placement_from` have no production caller until the GPU
+// commands land; the two `--tp` messages were read off `1337-engine bench <model-dir>`.
+test "parse_tp_reads_the_flag_and_rejects_bad_values" {
+    provide { std.sys.Host } {
+        assert parse_tp(vec_args(["--tp", "1"]))? == 1
+        assert parse_tp(vec_args(["--tp", "3"]))? == 3
+        assert parse_tp(vec_args(["--tp", "+2"]))? == 2
+        match try parse_tp(vec_args(["--tp", "4"])) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.format() == "--tp 4 out of range (expected 1, 2, or 3)"
+        }
+        match try parse_tp(vec_args(["--tp", "abc"])) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.format() == "invalid --tp value \"abc\" (expected 1, 2, or 3)"
+        }
+        match opt(vec_args(["--tp", "2"]), "--tp") {
+            .Some(value) => assert value == "2"
+            .None => assert false
+        }
+        assert opt(vec_args(["--tp"]), "--tp").is_none()
+        assert opt(vec_args(["--prefill", "8"]), "--tp").is_none()
+        assert ple_placement_from(vec_args(["--ple-host"])) is .HostMapped
+        assert ple_placement_from(vec_args(["--tp", "2"])) is .Vram
+    }
+}
+
+test "cli_errors_match_the_rust_parser_messages" {
+    match try parse_qsa_options(vec_args(["--nope"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "unknown qsa-oracle flag \"--nope\""
+    }
+    match try parse_qsa_options(vec_args(["--out"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --out"
+    }
+    match try parse_qsa_options(vec_args(["--out", ""])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--out path must not be empty"
+    }
+    match try parse_qsa_options(vec_args(["--perturb", "NaN"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--perturb must be a finite non-negative float, got \"NaN\""
+    }
+    match try parse_qsa_options(vec_args(["--perturb", "abc"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--perturb \"abc\": invalid float literal"
+    }
+    match try parse_qsa_options(vec_args(["--perturb", ""])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--perturb \"\": cannot parse float from empty string"
+    }
+    match try parse_qsa_options(vec_args(["full", "0"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "token count 0 out of range (1..=2147483647) for mode full"
+    }
+    match try parse_qsa_options(vec_args(["parity", "20"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "token count 20 out of range (21..=2147483647) for mode parity"
+    }
+    match try parse_qsa_options(vec_args(["full", "100", "extra"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format()
+            == "unexpected argument \"extra\" (usage: qsa-oracle [full|parity] [N] [--out DIR] [--perturb R])"
+    }
+    match try parse_qsa_options(vec_args(["bogus"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "unknown QSA oracle mode \"bogus\" (full | parity)"
+    }
+    match try parse_qsa_options(vec_args(["parity", "abc"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "token count \"abc\": invalid digit found in string"
+    }
+    match try parse_qsa_options(vec_args(["full", "-1"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "unknown qsa-oracle flag \"-1\""
+    }
+    match try parse_qsa_options(vec_args(["full", "99999999999999999999999"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format()
+            == "token count \"99999999999999999999999\": number too large to fit in target type"
+    }
+    match try parse_bench_mode(vec_args(["--greedy", "--bogus"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "unknown bench argument \"--bogus\""
+    }
+    match try parse_bench_mode(vec_args(["--prefill", "0"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --prefill value \"0\" (expected 1..=4096)"
+    }
+    match try parse_bench_mode(vec_args(["--n", "64"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--n requires --greedy"
+    }
+    match try parse_bench_mode(vec_args(["--think"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--think/--no-think requires --greedy"
+    }
+    match try parse_bench_mode(vec_args(["--greedy", "--prefill", "512"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--prefill cannot be used with --greedy"
+    }
+    match try parse_bench_mode(vec_args(["--greedy", "--think", "--no-think"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "cannot combine --think and --no-think"
+    }
+    match try parse_bench_mode(vec_args(["--greedy", "--ctx", "100"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --ctx value \"100\" (expected 256..=131072)"
+    }
+    match try parse_bench_mode(vec_args(["--greedy", "--prompt", ""])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "--prompt must not be empty"
+    }
+    match try parse_bench_mode(vec_args(["--greedy", "--tp"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --tp"
+    }
+    match try parse_bench_mode(vec_args(["--prefill"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --prefill"
+    }
+}
+
+// Tests for the `gen`/`score`/`dump-oracle` CLI helpers added with the engine (`gen_cmd`,
+// `score_cmd`, `dump_oracle_cmd`, `think_kwargs`, `auto_drafter_path` in `src/main.rs`).
+
+test "parse_gen_options_reads_flags_and_falls_back_on_bad_numbers" {
+    // Defaults: --n 64, --ctx 4096, chat (not raw).
+    let defaults = parse_gen_options([])
+    assert defaults.max_new == 64
+    assert defaults.max_ctx == 4096
+    assert !defaults.raw
+
+    let flags = parse_gen_options(vec_args([
+        "--raw",
+        "--n",
+        "16",
+        "--ctx",
+        "8192",
+        "--tp",
+        "2",
+        "--ple-host",
+        "--no-draft",
+    ]))
+    assert flags.max_new == 16
+    assert flags.max_ctx == 8192
+    assert flags.raw
+
+    // Rust parses with `.and_then(|s| s.parse().ok()).unwrap_or(default)`: a non-number
+    // falls back to the default instead of failing, and 0 is accepted.
+    let bad = parse_gen_options(vec_args(["--n", "abc", "--ctx", "-1"]))
+    assert bad.max_new == 64
+    assert bad.max_ctx == 4096
+    let zero = parse_gen_options(vec_args(["--n", "0"]))
+    assert zero.max_new == 0
+    assert zero.max_ctx == 4096
+    // `--n` with no following value: `opt` finds no window and the default holds.
+    assert parse_gen_options(vec_args(["--n"])).max_new == 64
+}
+
+test "think_kwargs_matches_the_render_flags" {
+    // No flags: an empty object.
+    let empty = think_kwargs([])
+    match empty {
+        .Object { keys, .. } => assert keys.len() == 0
+        _ => assert false
+    }
+    // --no-think only sets enable_thinking=false.
+    let t1 = think_kwargs(vec_args(["--no-think"]))
+    match t1 {
+        .Object { keys, values } => {
+            assert keys.len() == 1
+            assert keys[0] == "enable_thinking"
+            assert values[0] is .Bool { value: false }
+        }
+        _ => assert false
+    }
+    // --no-think plus --effort sets both keys in insertion order.
+    let t2 = think_kwargs(vec_args(["--effort", "high", "--no-think"]))
+    match t2 {
+        .Object { keys, values } => {
+            assert keys.len() == 2
+            assert keys[0] == "enable_thinking"
+            assert values[0] is .Bool { value: false }
+            assert keys[1] == "reasoning_effort"
+            match values[1] {
+                .Str { value } => assert value == "high"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    // --effort alone sets only reasoning_effort.
+    let t3 = think_kwargs(vec_args(["--effort", "low"]))
+    match t3 {
+        .Object { keys, values } => {
+            assert keys.len() == 1
+            assert keys[0] == "reasoning_effort"
+            match values[0] {
+                .Str { value } => assert value == "low"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+// Tests for the `bench`, `profile` and `serve` command helpers added with the GPU
+// commands. `parse_profile_options` has no Rust `#[cfg(test)]` counterpart; every expected
+// message below was read off `1337-engine profile <model-dir> <args>`, which fails in the
+// argument parser before any engine or GPU work.
+
+test "parse_profile_options_defaults_and_full_flag_set" {
+    let defaults = parse_profile_options([])?
+    assert defaults.0 == 1
+    assert defaults.1 == 8
+    assert defaults.2 == 4096
+    assert !defaults.3
+
+    let custom = parse_profile_options(vec_args([
+        "--inner",
+        "--batch",
+        "512",
+        "--steps",
+        "64",
+        "--ctx",
+        "131072",
+        "--tp",
+        "2",
+        "--ple-host",
+    ]))?
+    assert custom.0 == 512
+    assert custom.1 == 64
+    assert custom.2 == 131072
+    assert custom.3
+    // Flags are order-insensitive and `--tp` consumes its value.
+    let reordered = parse_profile_options(vec_args([
+        "--ctx",
+        "256",
+        "--tp",
+        "3",
+        "--batch",
+        "4",
+        "--inner",
+    ]))?
+    assert reordered.0 == 4
+    assert reordered.1 == 8
+    assert reordered.2 == 256
+    assert reordered.3
+}
+
+test "parse_profile_options_rejects_like_rust" {
+    match try parse_profile_options(vec_args(["--batch", "x"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --batch value \"x\" (expected 1..=512)"
+    }
+    match try parse_profile_options(vec_args(["--batch", "0"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --batch value \"0\" (expected 1..=512)"
+    }
+    match try parse_profile_options(vec_args(["--batch", "513"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --batch value \"513\" (expected 1..=512)"
+    }
+    match try parse_profile_options(vec_args(["--steps", "0"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --steps value \"0\" (expected 1..=64)"
+    }
+    match try parse_profile_options(vec_args(["--steps", "65"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --steps value \"65\" (expected 1..=64)"
+    }
+    match try parse_profile_options(vec_args(["--ctx", "100"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --ctx value \"100\" (expected 256..=131072)"
+    }
+    match try parse_profile_options(vec_args(["--ctx", "200000"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "invalid --ctx value \"200000\" (expected 256..=131072)"
+    }
+    match try parse_profile_options(vec_args(["--bogus"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "unknown profile argument \"--bogus\""
+    }
+    match try parse_profile_options(vec_args(["--steps", "8", "--batch", "4", "--bogus"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "unknown profile argument \"--bogus\""
+    }
+    match try parse_profile_options(vec_args(["--batch"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --batch"
+    }
+    match try parse_profile_options(vec_args(["--steps"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --steps"
+    }
+    match try parse_profile_options(vec_args(["--ctx"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --ctx"
+    }
+    match try parse_profile_options(vec_args(["--tp"])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.format() == "missing value for --tp"
+    }
+}
+
+test "parse_opt_usize_falls_back_like_rust_serve_flags" {
+    assert parse_opt_usize([], "--port", 8996) == 8996
+    assert parse_opt_usize(vec_args(["--port", "9100"]), "--port", 8996) == 9100
+    assert parse_opt_usize(vec_args(["--port", "0"]), "--port", 8996) == 0
+    // A non-number or a bare flag keeps the default, as `opt(..).and_then(parse).ok()` does.
+    assert parse_opt_usize(vec_args(["--port", "abc"]), "--port", 8996) == 8996
+    assert parse_opt_usize(vec_args(["--port"]), "--port", 8996) == 8996
+    assert parse_opt_usize(vec_args(["--ctx", "65536"]), "--port", 8996) == 8996
+}
+
+test "option_u32_debug_matches_rust" {
+    assert option_u32_debug(.None) == "None"
+    match option_u32_debug(.Some(7)) {
+        "Some(7)" => assert true
+        _ => assert false
+    }
+}
+
+test "div_ceil_matches_rust" {
+    assert div_ceil(0, 512) == 0
+    assert div_ceil(1, 512) == 1
+    assert div_ceil(512, 512) == 1
+    assert div_ceil(513, 512) == 2
+    assert div_ceil(2048, 512) == 4
+}
