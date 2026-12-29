@@ -1171,6 +1171,7 @@ priv fn emit(mut d: Driver, i: u64, move toks: Vec<u32>, move logprobs: Vec<engi
         let used: u64 = 0
         let lp_next: u64 = 0
         let n_toks = toks.len()
+        let stop_at: Option<u64> = Option.None
         while used < n_toks {
             let t = toks[used]
             used += 1
@@ -1217,6 +1218,11 @@ priv fn emit(mut d: Driver, i: u64, move toks: Vec<u32>, move logprobs: Vec<engi
                 }
             }
             a.last = Option.Some(t)
+            drain_complete_utf8(mut a)
+            stop_at = earliest_stop(a)
+            if stop_at.is_some() {
+                break
+            }
             if a.n_gen >= a.job.max_tokens {
                 finish_reason = Option.Some("length")
                 break
@@ -1234,27 +1240,13 @@ priv fn emit(mut d: Driver, i: u64, move toks: Vec<u32>, move logprobs: Vec<engi
                 c += 1
             }
         }
-        drain_complete_utf8(mut a)
         let hold: u64 = 0
         for s in a.job.stop {
             if s.len() > hold {
                 hold = s.len()
             }
         }
-        let found: Option<u64> = Option.None
-        for s in a.job.stop {
-            match try { std.text.find_from(a.text, s, a.sent)? } {
-                .Ok(at) => {
-                    let rel = at - a.sent
-                    if found is .None || rel < (found ?? 0) {
-                        found = Option.Some(rel)
-                    }
-                }
-                .Err(_) => {}
-            }
-        }
-        if found is .Some(pos) {
-            let kept = a.sent + pos
+        if stop_at is .Some(kept) {
             a.text = a.text[0..kept].clone()
             a.pending.clear()
             // Held logprobs and special spans are ascending in start/end offset.
@@ -1315,6 +1307,22 @@ priv fn emit(mut d: Driver, i: u64, move toks: Vec<u32>, move logprobs: Vec<engi
             finish(mut d, i, reason)
         }
     }
+}
+
+/// Where the earliest stop string in the unsent text begins.
+priv fn earliest_stop(a: Active) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for s in a.job.stop {
+        match try { std.text.find_from(a.text, s, a.sent)? } {
+            .Ok(at) => {
+                if found is .None || at < (found ?? 0) {
+                    found = Option.Some(at)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    found
 }
 
 priv fn emit_slices(mut a: Active, upto: u64) -> bool {

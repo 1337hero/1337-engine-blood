@@ -61,12 +61,12 @@ test "pages_pinned_by_two_snapshots_stay_monopolised_until_the_last_pin" {
 }
 
 test "restore_slot_reuses_slots_own_unpinned_page_when_free_list_is_empty" {
-    // Two slots and a 32-token context: pages_total = 4.
+    // Two slots and a 32-token context: pages_total = 6, three per slot.
     let kv = KvPool.new(2, 32)
-    let p0 = kv.prepare(0, 32)?
+    let p0 = kv.prepare(0, 48)?
     assert p0 is .Some(_)
     let pinned = kv.pin_pages(0, 1)
-    let p1 = kv.prepare(1, 32)?
+    let p1 = kv.prepare(1, 48)?
     assert p1 is .Some(_)
     assert kv.free.len() == 0
     assert kv.slot_would_free_a_page(0)
@@ -95,11 +95,11 @@ test "kv_pool_prepare_reports_added_pages_and_enforces_the_context_cap" {
         .Err(e) => assert e.format() == "slot 0 position 81 exceeds the 80 token context"
     }
 
-    // Two slots and a 32-token context: three pages per slot, four in the pool.
+    // Two slots and a 32-token context: three pages per slot, six in the pool.
     let kv2 = KvPool.new(2, 32)
     assert kv2.pages_per_slot == 3
-    assert kv2.pages_total == 4
-    assert kv2.free.len() == 4
+    assert kv2.pages_total == 6
+    assert kv2.free.len() == 6
     assert kv2.slot_pages[0].len() == 0
     let r1 = kv2.prepare(0, 17)?
     assert r1 is .Some((0, 2))
@@ -107,9 +107,11 @@ test "kv_pool_prepare_reports_added_pages_and_enforces_the_context_cap" {
     let r2 = kv2.prepare(0, 33)?
     assert r2 is .Some((2, 3))
     // Slot 1 needs two pages but only one is left in the pool.
+    assert kv2.take_page() is .Some(_)
+    assert kv2.take_page() is .Some(_)
     match try kv2.prepare(1, 17) {
         .Ok(_) => assert false
-        .Err(e) => assert e.format() == "KV cache pool exhausted (4 pages)"
+        .Err(e) => assert e.format() == "KV cache pool exhausted (6 pages)"
     }
 }
 
@@ -547,4 +549,14 @@ test "qwen38_tp1_loads_and_prefills" {
         let first = QwenEngine.prefill(mut eng, ids.view_of())?
         assert first.to_u64() < eng.geom().vocab
     }
+}
+
+test "kv_pool_covers_rows_stranded_by_rejected_drafts" {
+    // Three slots each keep 10 tokens but hold two pages, because their last verify step wrote
+    // 9 + 8 rows and accepted one. The scheduler sees 226 of 256 tokens free.
+    let kv = KvPool.new(4, 256)
+    for slot in 0..3 {
+        assert kv.prepare(slot, 17)? is .Some((0, 2))
+    }
+    assert kv.prepare(3, 225)? is .Some((0, 15))
 }

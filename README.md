@@ -27,7 +27,8 @@ Against `../1337-engine`'s release binary on this machine (3x Radeon AI PRO R970
 `dump-oracle` on Qwen4-35B-A3B at `--tp 2` writes 21/21 checkpoint files byte-identical to
 Rust (`prompt_nll=6.815777`, `top1=57590`); greedy `gen` is text- and id-identical at tp 2
 and on Qwen3.8 at tp 1/2, with and without the DFlash2 drafter; `score` prints the same line;
-`kbench --verify-only` is byte-identical; `serve` matches Rust's bodies on all 11 routes;
+`kbench --verify-only` is byte-identical; `serve` matches Rust's bodies on all 11 routes, except
+the intentional divergences listed in `PORTING.md`;
 weight-loader device fingerprints match a Rust harness bit for bit. `blood test`: 617 passed,
 3 skipped, 0 failed. See `PORTING.md` for the full evidence and the known residual items.
 

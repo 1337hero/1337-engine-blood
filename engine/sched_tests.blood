@@ -456,7 +456,12 @@ pub layer TestEngine() : ServeBackend, EngineSpy, EngineControl needs { TokenScr
                     match g.mode {
                         .PrefillOnly | .PrefillLast(_) => te_advance(mut s, g.slot, ntok)
                         .DecodeOne(_) => te_advance(mut s, g.slot, 1)
-                        .VerifyAll(_) => {}
+                        .VerifyAll(_) => {
+                            let end = s.slot_pos[g.slot] + ntok
+                            if !te_prepare(mut s, g.slot, end) {
+                                s.pool_exhausted = true
+                            }
+                        }
                     }
                 }
                 let scored = match g.mode {
@@ -1151,6 +1156,45 @@ test "verify stops at the first mismatching draft" {
         assert done.completion_tokens == 4
         assert done.drafted == 4
         assert done.accepted == 1
+    }
+}
+
+test "drafting changes neither the stop text nor completion_tokens" {
+    provide { ScriptBoard, TestEngine, std.sys.Clock.Fixed } {
+        for draft_n in [0u64, 7u64] {
+            EngineControl.reset_state()
+            ScriptControl.set(bytes_ids("abcdefghijklmnop").view_of())
+            let tok = engine.tokenizer.Tokenizer.from_byte_vocab()
+            let driver = Driver.new(move tok, 1, cfg(draft_n, 8))
+            let queue = job_queue(4)
+            // "cd" completes one token before "bcde", although "bcde" starts earlier.
+            let flag = send_job(mut queue, job_of(prompt_of([1, 2]), 16, stop_of(["bcde", "cd"]), Option.None))
+            let result = outcome_for(driver.run(move queue), flag.id)
+            assert text_of(result) == "ab"
+            let done = done_of(result)
+            assert done.finish_reason == "stop"
+            assert done.completion_tokens == 4
+        }
+    }
+}
+
+test "pages stranded by rejected drafts still leave room for an admitted prompt" {
+    provide { ScriptBoard, TestEngine, std.sys.Clock.Fixed } {
+        EngineControl.reset_state()
+        ScriptControl.set(Vec.filled(200, 97u32).view_of())
+        let pages = engine.qwen.engine.KvPool.new(4, 256).pages_total
+        EngineControl.configure_pool(0, 0, 16, pages, 4)
+        let tok = engine.tokenizer.Tokenizer.from_byte_vocab()
+        let driver = Driver.new(move tok, 4, Config { draft_n: 7, ctx: 256, chunk: 512 })
+        for first in [10u32, 11u32, 12u32, 13u32] {
+            let prompt: Vec<u32> = Vec.filled(if first == 13 { 225 } else { 9 }, 1)
+            prompt[0] = first
+            let queue = job_queue(4)
+            let flag = send_job(mut queue, job_of(prompt, 2, [], Option.None))
+            assert error_of(outcome_for(driver.run(move queue), flag.id)) is .None
+        }
+        assert EngineSpy.accept_count() > 0
+        assert !EngineSpy.pool_exhausted()
     }
 }
 

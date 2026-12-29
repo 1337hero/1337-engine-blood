@@ -740,7 +740,7 @@ test "anthropic_messages_sync_and_stream_match_rust" {
             sse_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"B"}}"#)
             sse_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"C"}}"#)
             sse_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#)
-            sse_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":3}}"#)
+            sse_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"input_tokens":127,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#)
             sse_event("message_stop", r#"{"type":"message_stop"}"#)
         ]
         assert_frames(resp.frames, expected)
@@ -750,11 +750,53 @@ test "anthropic_messages_sync_and_stream_match_rust" {
 test "count_tokens_matches_anthropic_usage" {
     provide { TestEngine, std.sys.Clock.Fixed } {
         let srv = server_of(8)
-        assert post_to(mut srv, "/v1/messages/count_tokens", r#"{"messages":[{"role":"user","content":"A"}]}"#) == cors_body(200, "OK", r#"{"input_tokens":120}"#)
+        assert post_to(mut srv, "/v1/messages/count_tokens", r#"{"messages":[{"role":"user","content":"A"}]}"#) == cors_body(200, "OK", r#"{"input_tokens":127}"#)
         // Counting tokens never reaches the engine.
         assert EngineControl.steps() == 0
         // A request the template cannot render is an Anthropic error.
         assert post_to(mut srv, "/v1/messages/count_tokens", r#"{"messages":[{"role":"wizard","content":"A"}]}"#) == cors_body(400, "Bad Request", r#"{"type":"error","error":{"type":"invalid_request_error","message":"unsupported message role: \"wizard\", expected system, user, assistant, or tool"}}"#)
+    }
+}
+
+/// The first `"input_tokens"` a response reports.
+fn input_tokens_of(response: str) -> str {
+    let key = "\"input_tokens\":"
+    let at = std.text.find(response, key) ?? response.len()
+    let rest = response[at..].clone()
+    let end = std.text.find(rest, ",") ?? (std.text.find(rest, "}") ?? rest.len())
+    let field = rest[0..end].clone()
+    field.replace("}", "")
+}
+
+test "count_tokens_agrees_with_the_usage_of_the_same_request" {
+    provide { TestEngine, std.sys.Clock.Fixed } {
+        for fields in [
+            "",
+            r#","thinking":{"type":"enabled","budget_tokens":1024}"#,
+            r#","thinking":{"type":"disabled"}"#,
+            r#","tools":[{"name":"f","input_schema":{"type":"object"}}]"#,
+            r#","tool_choice":{"type":"none"},"tools":[{"name":"f","input_schema":{"type":"object"}}]"#
+        ] {
+            let srv = server_of(8)
+            abc_engine()
+            let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"}],\"max_tokens\":1$fields}"
+            let counted = input_tokens_of(post_to(mut srv, "/v1/messages/count_tokens", body))
+            assert counted.len() > 15
+            assert counted == input_tokens_of(post_to(mut srv, "/v1/messages", body))
+        }
+    }
+}
+
+test "anthropic_usage_counts_cached_tokens_once" {
+    provide { TestEngine, std.sys.Clock.Fixed } {
+        for stream in ["false", "true"] {
+            let srv = server_of(8)
+            abc_engine()
+            let _ = post_to(mut srv, "/v1/messages", r#"{"messages":[{"role":"user","content":"A"}],"max_tokens":3}"#)
+            let second = post_to(mut srv, "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"assistant\",\"content\":\"ABC\"},{\"role\":\"user\",\"content\":\"B\"}],\"max_tokens\":3,\"stream\":$stream}")
+            // A 207-token prompt, 129 of them already in the slot.
+            assert second.contains(r#""usage":{"input_tokens":78,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":129}"#)
+        }
     }
 }
 
@@ -1062,6 +1104,21 @@ test "a_connection_answers_one_request_and_closes" {
         // `serve` drains the step lines once the connection is answered; with the real clock
         // they carry the measured timings.
         assert srv.step_stats.len() == 0
+        close_fd(listener)
+    }
+}
+
+test "read_request_gives_up_on_a_silent_client" {
+    provide { TestEngine, std.sys.Host, std.os.Libc } {
+        let listener = listen_local()
+        let client = connect_local(local_port_of(listener))
+        let conn = accept_local(listener)
+        assert read_request(conn, 20).len() == 0
+        // Half a request followed by silence is given up on too.
+        send_bytes(client, std.bytes.of_str("POST /completion HTTP/1.1\r\nContent-Length: 9\r\n\r\n{"))
+        assert parse_request(read_request(conn, 20).view_of()) is .Err(_)
+        close_fd(client)
+        close_fd(conn)
         close_fd(listener)
     }
 }

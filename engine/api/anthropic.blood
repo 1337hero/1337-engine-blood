@@ -21,21 +21,7 @@ pub fn parse_request(
         .None
     }
 
-    // The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
-    // request without a `thinking` field gets none, whatever the server's own default is.
-    let kwargs = engine.api.internal.json_remove(default_kwargs.clone(), "reasoning_effort")
-    let wants_thinking = match engine.api.internal.json_pointer_get(req, "/thinking/type") {
-        .Some(found) => match std.json.Value.as_str(found) {
-            .Some(name) => name == "enabled"
-            .None => false
-        }
-        .None => false
-    }
-    let kwargs = engine.api.internal.json_set(
-        move kwargs,
-        "enable_thinking",
-        engine.api.internal.json_bool(wants_thinking)
-    )
+    let kwargs = template_kwargs(req, default_kwargs)
 
     let prompt_ids = match try template.encode(tok, messages, tools, kwargs) {
         .Ok(ids) => ids
@@ -66,6 +52,24 @@ pub fn parse_request(
         tools: engine.api.toolcall.ToolSchemas.new(tools)
         logprobs: .None
     }
+}
+
+priv fn template_kwargs(req: std.json.Value, default_kwargs: std.json.Value) -> std.json.Value {
+    // The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
+    // request without a `thinking` field gets none, whatever the server's own default is.
+    let kwargs = engine.api.internal.json_remove(default_kwargs.clone(), "reasoning_effort")
+    let wants_thinking = match engine.api.internal.json_pointer_get(req, "/thinking/type") {
+        .Some(found) => match std.json.Value.as_str(found) {
+            .Some(name) => name == "enabled"
+            .None => false
+        }
+        .None => false
+    }
+    engine.api.internal.json_set(
+        move kwargs,
+        "enable_thinking",
+        engine.api.internal.json_bool(wants_thinking)
+    )
 }
 
 /// The text blocks of `content` (which may be a string, or an array of `{"type": "text"}` parts).
@@ -342,9 +346,10 @@ priv fn gen_id() -> str needs { std.sys.Clock } {
     "msg_${hex.finish()}"
 }
 
+/// Anthropic counts cached prompt tokens apart from `input_tokens`, not inside it.
 priv fn usage(d: engine.sched.Done) -> std.json.Value {
     engine.api.internal.json_object([
-        ("input_tokens", engine.api.internal.json_u64(d.prompt_tokens)),
+        ("input_tokens", engine.api.internal.json_u64(d.prompt_tokens - d.cached_tokens)),
         ("output_tokens", engine.api.internal.json_u64(d.completion_tokens)),
         ("cache_creation_input_tokens", engine.api.internal.json_u64(0)),
         ("cache_read_input_tokens", engine.api.internal.json_u64(d.cached_tokens)),
@@ -617,12 +622,7 @@ fn StreamBlocks.finish(mut b: StreamBlocks, mut frames: Vec<str>, d: engine.sche
                     ("stop_sequence", std.json.Value.Null),
                 ])
             ),
-            (
-                "usage",
-                engine.api.internal.json_object([
-                    ("output_tokens", engine.api.internal.json_u64(d.completion_tokens))
-                ])
-            ),
+            ("usage", usage(d)),
         ])
     )
     push_sse(
@@ -712,23 +712,12 @@ pub fn count_tokens(
     default_kwargs: std.json.Value,
 ) -> std.json.Value fails { engine.sched.SchedError } {
     let messages = convert_messages_to_openai(req)?
-    let tools = convert_tools(engine.api.internal.json_get(req, "tools"))
-
-    let kwargs = default_kwargs.clone()
-    let kwargs = match engine.api.internal.json_get(req, "thinking") {
-        .Some(thinking) => match engine.api.internal.json_bool_at(thinking, "enabled") {
-            .Some(enabled) => {
-                let stripped = engine.api.internal.json_remove(move kwargs, "reasoning_effort")
-                engine.api.internal.json_set(
-                    move stripped,
-                    "enable_thinking",
-                    engine.api.internal.json_bool(enabled)
-                )
-            }
-            .None => kwargs
-        }
-        .None => kwargs
+    let tools: Option<std.json.Value> = if engine.api.internal.tools_allowed(req)? {
+        convert_tools(engine.api.internal.json_get(req, "tools"))
+    } else {
+        .None
     }
+    let kwargs = template_kwargs(req, default_kwargs)
 
     let tokens = match try template.encode(tok, messages, tools, kwargs) {
         .Ok(ids) => ids

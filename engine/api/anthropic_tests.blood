@@ -146,7 +146,7 @@ test "anthropic_stream_tool" {
         expected.push("event: content_block_delta\ndata: ${f5}\n\n")
         let f6 = r#"{"type":"content_block_stop","index":1}"#
         expected.push("event: content_block_stop\ndata: ${f6}\n\n")
-        let f7 = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":1}}"#
+        let f7 = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#
         expected.push("event: message_delta\ndata: ${f7}\n\n")
         let f8 = r#"{"type":"message_stop"}"#
         expected.push("event: message_stop\ndata: ${f8}\n\n")
@@ -168,7 +168,7 @@ test "anthropic_stream_text" {
         expected.push("event: content_block_delta\ndata: ${f2}\n\n")
         let f3 = r#"{"type":"content_block_stop","index":0}"#
         expected.push("event: content_block_stop\ndata: ${f3}\n\n")
-        let f4 = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#
+        let f4 = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#
         expected.push("event: message_delta\ndata: ${f4}\n\n")
         let f5 = r#"{"type":"message_stop"}"#
         expected.push("event: message_stop\ndata: ${f5}\n\n")

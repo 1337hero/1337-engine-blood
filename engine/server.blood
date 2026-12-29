@@ -47,6 +47,8 @@
 ///     `std.os.term_poll` because the port has no read timeout to set on a socket.
 /// 11. A `logprobs` request clones the tokenizer into the owned `Option<Tokenizer>` the
 ///     adapters take where Rust passes `Option<&Tokenizer>`'s reference.
+/// 12. `read_request` drops a client that stays silent for `REQUEST_IDLE_TIMEOUT_MS`. Rust
+///     waits for ever, which only holds that connection's thread; here it would hold the server.
 namespace engine.server
 
 // --- constants ---
@@ -57,6 +59,8 @@ pub const MAX_BODY_BYTES: u64 = 67108864
 pub const MAX_HEAD_BYTES: u64 = 65536
 /// Nanoseconds between two client-hangup probes (Rust: `Duration::from_millis(250)`).
 pub const HANGUP_CHECK_INTERVAL: u64 = 250000000
+/// How long a client may stay silent mid-request before the one-at-a-time server drops it.
+const REQUEST_IDLE_TIMEOUT_MS: i32 = 5000
 /// The `Unsupported` message every image-bearing request is refused with.
 const IMAGE_UNSUPPORTED: str = "image input is not supported; this model is text-only"
 /// `\n` (10); headers end at the first one.
@@ -1094,14 +1098,17 @@ pub fn refuse(fd: std.os.Fd, err: engine.sched.SchedError) needs { std.os.Libc }
 }
 
 /// Read one request's bytes from a connection: until the bytes decide the request, or the
-/// client stops sending.
-priv fn read_request(fd: std.os.Fd) -> std.bytes.Bytes needs { std.os.Libc } {
+/// client stops sending or stays silent for `idle_timeout_ms`.
+priv fn read_request(fd: std.os.Fd, idle_timeout_ms: i32) -> std.bytes.Bytes needs { std.os.Libc } {
     let buf = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(65536, 0u8)
     loop {
         match request_progress(buf.view_of()) {
             .Decided => break
             .Incomplete => {}
+        }
+        if std.os.term_poll(raw_fd(fd), std.os.POLLIN, idle_timeout_ms) <= 0 {
+            break
         }
         match try std.os.Fd.read(fd, mut chunk.items.slice_mut(0, 65536)) {
             .Ok(n) => {
@@ -1154,7 +1161,7 @@ pub fn serve_connection(move conn: std.os.Fd, mut server: Server) needs { std.os
         .Ok(_) => {}
         .Err(_) => {}
     }
-    let bytes = read_request(conn)
+    let bytes = read_request(conn, REQUEST_IDLE_TIMEOUT_MS)
     let since = std.sys.Clock.now()
     match parse_request(bytes.view_of()) {
         .Ok(req) => {
