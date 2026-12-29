@@ -4,8 +4,8 @@ Make-or-break probe: can Blood drive HIP on a R9700 as 1337-engine's host does?
 
 ## Layout
 
-- `kernels/probe.cpp` — HIP kernels + C ABI (`extern "C"`), built by hipcc into `vendor/lib/libprobe_kernels.a`
-- `vendor/lib/libamdhip64.so` — linker script (`INPUT(/opt/rocm/lib/libamdhip64.so.7)`), since `lib_dirs` must stay in-package
+- `kernels/probe.cpp` — HIP kernels + C ABI (`extern "C"`), built by `build.sh` into `vendor/lib/libprobe_kernels.a`
+- `build.sh` — hipcc + `ar rcs`, and writes the `vendor/lib/libamdhip64.so` linker script (`INPUT(/opt/rocm/lib/libamdhip64.so.7)`), since `lib_dirs` must stay in-package
 - `probe.blood` — `extern service HipRt` (direct `libamdhip64` calls) + `extern service Kernels` (the hipcc archive), `main`
 - `handle_probe.blood` — the `fitq.cpp` call shape: raw device pointers, stream handle, `mut err` out-param
 - `probe_tests.blood` — `blood test` over real GPU execution
@@ -13,8 +13,7 @@ Make-or-break probe: can Blood drive HIP on a R9700 as 1337-engine's host does?
 ## Build
 
 ```sh
-/opt/rocm/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 -fPIC -c kernels/probe.cpp -o build/probe.o
-ar rcs vendor/lib/libprobe_kernels.a build/probe.o
+sh build.sh
 blood check && blood test && blood build && ./hip_probe
 ```
 

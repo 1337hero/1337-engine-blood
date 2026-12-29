@@ -50,8 +50,12 @@ Use Blood 0.0.25. On this machine, the executable is `/home/mikekey/.blood/bin/b
 The GPU tests run on the machine's cards; the raised test timeout covers contention when
 other work shares them (the default is 30 s per test).
 
+In a fresh clone, run `sh engine/kernels/build.sh` once first: it compiles the native kernels
+into `engine/vendor/lib/`, which is not in git and which the Blood build and tests link against.
+
 ```sh
 cd /home/mikekey/Experiments/1337-engine-blood
+sh engine/kernels/build.sh
 BLOOD_TEST_TIMEOUT_MS=180000 /home/mikekey/.blood/bin/blood test
 /home/mikekey/.blood/bin/blood check
 /home/mikekey/.blood/bin/blood lint
